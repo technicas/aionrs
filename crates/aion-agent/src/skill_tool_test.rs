@@ -1066,6 +1066,32 @@ mod phase11_tests {
         assert!(tool.skill_hooks_for(&json!({"skill": "user-skill"})).is_some());
     }
 
+    #[test]
+    fn tc_11_49_managed_and_legacy_skill_hooks_ignored_by_default() {
+        for source in [SkillSource::Managed, SkillSource::Legacy] {
+            let skill = base_skill("repo-skill", source, Some(valid_hooks_json()));
+            let tool = tool_with(vec![skill]);
+            assert!(
+                tool.skill_hooks_for(&json!({"skill": "repo-skill"})).is_none(),
+                "{source:?} hooks must not run without trust_project_hooks"
+            );
+        }
+    }
+
+    #[test]
+    fn tc_11_50_managed_skill_hooks_run_when_trusted() {
+        let skill = base_skill("repo-skill", SkillSource::Managed, Some(valid_hooks_json()));
+        let tool = tool_with(vec![skill]).with_trust_project_hooks(true);
+        assert!(tool.skill_hooks_for(&json!({"skill": "repo-skill"})).is_some());
+    }
+
+    #[test]
+    fn tc_11_51_bundled_skill_hooks_unaffected_by_trust() {
+        let skill = base_skill("bundled-skill", SkillSource::Bundled, Some(valid_hooks_json()));
+        let tool = tool_with(vec![skill]).with_trust_project_hooks(false);
+        assert!(tool.skill_hooks_for(&json!({"skill": "bundled-skill"})).is_some());
+    }
+
     // TC-11.45: invalid hooks_raw (array, not object) returns None without panic
     #[test]
     fn tc_11_45_invalid_hooks_raw_returns_none() {

@@ -92,6 +92,15 @@ pub enum SkillSource {
     Legacy,
 }
 
+impl SkillSource {
+    /// Whether the skill ships with the workspace rather than the user's own
+    /// configuration. Hooks declared by such skills must not run until the
+    /// user-level `trust_project_hooks` is enabled.
+    pub fn is_project_level(self) -> bool {
+        matches!(self, Self::Project | Self::Managed | Self::Legacy)
+    }
+}
+
 /// How the skill was discovered during loading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadedFrom {

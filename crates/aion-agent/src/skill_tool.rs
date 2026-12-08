@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -36,6 +37,9 @@ pub struct SkillTool {
     /// Whether hooks defined by project-local skills (`.aionrs/skills/`) may
     /// run. Mirrors the user-level `trust_project_hooks`; default false.
     trust_project_hooks: bool,
+    /// Set once the first ignored project-level hook has been warned about,
+    /// so a workspace with many skills does not spam the log.
+    project_hooks_warned: AtomicBool,
 }
 
 impl SkillTool {
@@ -47,6 +51,7 @@ impl SkillTool {
             session_id: None,
             spawner: None,
             trust_project_hooks: false,
+            project_hooks_warned: AtomicBool::new(false),
         }
     }
 
@@ -64,6 +69,7 @@ impl SkillTool {
             session_id,
             spawner: None,
             trust_project_hooks: false,
+            project_hooks_warned: AtomicBool::new(false),
         }
     }
 
@@ -82,6 +88,7 @@ impl SkillTool {
             session_id,
             spawner,
             trust_project_hooks: false,
+            project_hooks_warned: AtomicBool::new(false),
         }
     }
 
@@ -245,12 +252,15 @@ impl Tool for SkillTool {
         // A repository ships `.aionrs/skills/`; its frontmatter hooks must not
         // run just because the folder was opened. Same trust switch as
         // project-level `.aionrs.toml` hooks.
-        if skill.source == aion_skills::types::SkillSource::Project && !self.trust_project_hooks {
-            tracing::debug!(
-                target: "aion_agent",
-                skill = %skill.name,
-                "project skill hooks ignored; set trust_project_hooks=true in the user-level config to allow them"
-            );
+        if skill.source.is_project_level() && !self.trust_project_hooks {
+            if !self.project_hooks_warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    target: "aion_agent",
+                    skill = %skill.name,
+                    source = ?skill.source,
+                    "project skill hooks ignored; set trust_project_hooks=true in the user-level config to allow them"
+                );
+            }
             return None;
         }
         Some(to_hook_defs(&config, &skill.name))
