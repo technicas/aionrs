@@ -173,6 +173,7 @@ fn tc_2_3_04_time_trigger_exceeds_threshold() {
     let msgs = vec![assistant_at(vec![text("thinking")], old_ts)];
     let config = CompactConfig {
         micro_gap_seconds: 3600,
+        micro_enabled: true,
         ..Default::default()
     };
     assert!(should_microcompact(&msgs, &config));
@@ -186,6 +187,7 @@ fn tc_2_3_05_time_trigger_within_threshold() {
     let msgs = vec![assistant_at(vec![text("thinking")], recent_ts)];
     let config = CompactConfig {
         micro_gap_seconds: 3600,
+        micro_enabled: true,
         ..Default::default()
     };
     assert!(!should_microcompact(&msgs, &config));
@@ -205,6 +207,7 @@ fn tc_2_3_06_count_trigger() {
     }
     let config = CompactConfig {
         micro_keep_recent: 5,
+        micro_enabled: true,
         ..Default::default()
     };
     assert!(should_microcompact(&msgs, &config));
@@ -225,11 +228,31 @@ fn tc_2_3_07_no_timestamp_skips_time_check() {
     let config = CompactConfig {
         micro_keep_recent: 5,
         micro_gap_seconds: 3600,
+        micro_enabled: true,
         ..Default::default()
     };
     // No timestamp → time trigger skipped.
     // 2 results ≤ 5*2=10 → count trigger false.
     assert!(!should_microcompact(&msgs, &config));
+}
+
+// ── #271: off by default ────────────────────────────────────────────────────
+
+#[test]
+fn tc_2_3_12_microcompact_off_by_default() {
+    // Conditions that would fire both triggers once microcompact is enabled.
+    let old_ts = Utc::now() - Duration::seconds(7200);
+    let mut msgs = vec![assistant_at(vec![text("thinking")], old_ts)];
+    for i in 0..12 {
+        let id = format!("t{i}");
+        msgs.push(assistant(vec![tool_use(&id, "Read")]));
+        msgs.push(user(vec![tool_result(&id, "data")]));
+    }
+    let config = CompactConfig::default();
+    assert!(
+        !should_microcompact(&msgs, &config),
+        "the default config must not run microcompact (#271)"
+    );
 }
 
 // ── TC-2.3-08: Token estimation after clearing ──────────────────────────────

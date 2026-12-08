@@ -33,6 +33,14 @@ pub struct CompactConfig {
     #[serde(default = "default_micro_keep_recent")]
     pub micro_keep_recent: usize,
 
+    /// Whether microcompact may run at all, independent of `enabled`.
+    ///
+    /// Default: false. Clearing early tool results made models repeat work
+    /// they had already done (upstream aionrs #271); the time/count triggers
+    /// and their settings remain available for users who opt in.
+    #[serde(default)]
+    pub micro_enabled: bool,
+
     /// Microcompact: gap threshold in seconds for time-based trigger.
     /// When the last assistant message is older than this, microcompact fires.
     #[serde(default = "default_micro_gap_seconds")]
@@ -76,6 +84,7 @@ impl Default for CompactConfig {
             emergency_buffer: default_emergency_buffer(),
             max_failures: default_max_failures(),
             micro_keep_recent: default_micro_keep_recent(),
+            micro_enabled: false,
             micro_gap_seconds: default_micro_gap_seconds(),
             compactable_tools: default_compactable_tools(),
             autocompact_threshold_pct: None,

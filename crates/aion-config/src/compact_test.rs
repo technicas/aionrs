@@ -15,6 +15,7 @@ mod tests {
         assert_eq!(cfg.micro_keep_recent, 5);
         assert_eq!(cfg.micro_gap_seconds, 3600);
         assert!(cfg.enabled);
+        assert!(!cfg.micro_enabled, "microcompact is off by default (#271)");
         assert_eq!(cfg.autocompact_threshold_pct, None);
         assert_eq!(
             cfg.compactable_tools,
@@ -45,6 +46,17 @@ enabled = false
         assert_eq!(cfg.micro_gap_seconds, 1800);
         assert_eq!(cfg.compactable_tools, vec!["Read", "ExecCommand"]);
         assert!(!cfg.enabled);
+        assert!(
+            !cfg.micro_enabled,
+            "an old config without the key keeps microcompact off"
+        );
+    }
+
+    #[test]
+    fn toml_micro_enabled_opt_in() {
+        let cfg: CompactConfig = toml::from_str("micro_enabled = true").unwrap();
+        assert!(cfg.micro_enabled);
+        assert!(cfg.enabled, "the system switch stays independent");
     }
 
     #[test]
@@ -62,6 +74,7 @@ context_window = 128000
         assert_eq!(cfg.micro_keep_recent, 5);
         assert_eq!(cfg.micro_gap_seconds, 3600);
         assert!(cfg.enabled);
+        assert!(!cfg.micro_enabled);
     }
 
     #[test]
@@ -76,6 +89,7 @@ context_window = 128000
         assert_eq!(cfg.micro_keep_recent, default.micro_keep_recent);
         assert_eq!(cfg.micro_gap_seconds, default.micro_gap_seconds);
         assert_eq!(cfg.enabled, default.enabled);
+        assert_eq!(cfg.micro_enabled, default.micro_enabled);
     }
 
     #[test]

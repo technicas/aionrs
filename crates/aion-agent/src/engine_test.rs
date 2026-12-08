@@ -1180,6 +1180,7 @@ mod tests_compact {
 
         let config = CompactConfig {
             micro_keep_recent: 3,
+            micro_enabled: true,
             ..Default::default()
         };
         let state = CompactState::new();
@@ -1218,6 +1219,7 @@ mod tests_compact {
             emergency_buffer: 3_000,
             max_failures: 3,
             micro_keep_recent: 1,
+            micro_enabled: true,
             ..Default::default()
         };
         let mut state = CompactState::new();

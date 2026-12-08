@@ -26,13 +26,17 @@ pub struct MicrocompactResult {
 
 /// Decide whether microcompact should run.
 ///
-/// Returns `true` if **either** trigger fires:
+/// Off unless `config.micro_enabled` is set: clearing early tool results made
+/// models repeat work (upstream aionrs #271). `enabled` still gates the whole
+/// compaction system.
+///
+/// With microcompact enabled, returns `true` if **either** trigger fires:
 /// - **Time**: the most recent assistant message is older than
 ///   `config.micro_gap_seconds`.
 /// - **Count**: total compactable (non-cleared) tool results exceed
 ///   `config.micro_keep_recent * 2`.
 pub fn should_microcompact(messages: &[Message], config: &CompactConfig) -> bool {
-    if !config.enabled {
+    if !config.enabled || !config.micro_enabled {
         return false;
     }
     time_trigger(messages, config) || count_trigger(messages, config)

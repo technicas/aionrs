@@ -362,6 +362,40 @@ mod tests {
         assert!(!should_microcompact(&msgs, &config));
     }
 
+    // #271: microcompact clears early tool results, so models lose earlier
+    // output and repeat work. It must stay off unless explicitly enabled.
+    #[test]
+    fn should_stays_off_by_default_even_with_time_trigger() {
+        let old_ts = Utc::now() - Duration::seconds(7200);
+        let msgs = vec![assistant_msg_at(vec![text_block("hi")], old_ts)];
+        assert!(
+            !should_microcompact(&msgs, &default_config()),
+            "the default config must not run microcompact"
+        );
+    }
+
+    #[test]
+    fn should_stays_off_by_default_even_with_count_trigger() {
+        let mut msgs = Vec::new();
+        for i in 0..12 {
+            msgs.push(assistant_msg(vec![tool_use_block(&format!("t{i}"), "Read")]));
+            msgs.push(user_msg(vec![tool_result_block(&format!("t{i}"), "data")]));
+        }
+        assert!(!should_microcompact(&msgs, &default_config()));
+    }
+
+    #[test]
+    fn should_runs_when_micro_enabled() {
+        let old_ts = Utc::now() - Duration::seconds(7200);
+        let msgs = vec![assistant_msg_at(vec![text_block("hi")], old_ts)];
+        let config = CompactConfig {
+            micro_enabled: true,
+            micro_gap_seconds: 3600,
+            ..default_config()
+        };
+        assert!(should_microcompact(&msgs, &config));
+    }
+
     #[test]
     fn keep_recent_floored_at_one() {
         // Even with keep_recent=0, we never clear everything.

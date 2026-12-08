@@ -363,13 +363,13 @@ A three-tier automatic compaction strategy that prevents context window overflow
 
 | Tier | Trigger | Method | LLM Call |
 |------|---------|--------|----------|
-| **Microcompact** | Tool result count exceeds threshold or time gap | Clears old tool result content, keeping the N most recent | No |
+| **Microcompact** | Tool result count exceeds threshold or time gap (opt-in, off by default) | Clears old tool result content, keeping the N most recent | No |
 | **Autocompact** | Input tokens approach context limit | LLM summarizes the conversation | Yes |
 | **Emergency** | Input tokens near absolute limit | Blocks further API calls, asks user to start fresh | No |
 
 ### How It Works
 
-- **Microcompact** runs automatically: replaces old Read/ExecCommand/Grep/Glob/Write/Edit results with `[Tool result cleared]`, keeping the 5 most recent results intact. Triggered by count (>10 compactable results) or time (>1 hour since last assistant message).
+- **Microcompact** is **off by default** (`micro_enabled = false`): clearing early tool results made models lose earlier output and repeat work (aionrs #271). When `micro_enabled = true`, it replaces old Read/ExecCommand/Grep/Glob/Write/Edit results with `[Tool result cleared]`, keeping the 5 most recent results intact, triggered by count (>10 compactable results) or time (>1 hour since last assistant message).
 
 - **Autocompact** triggers when input tokens reach a threshold. By default this is `context_window - output_reserve - autocompact_buffer` (200,000 - 20,000 - 13,000 = 167,000 tokens). Alternatively, set `autocompact_threshold_pct` to trigger at a percentage of the context window (e.g. `50` = 50% of 200k = 100k tokens). The agent calls the LLM to produce a conversation summary, then replaces history with a compact boundary marker. A circuit breaker stops retrying after 3 consecutive failures.
 
@@ -385,6 +385,7 @@ output_reserve = 20000      # Reserved for output generation
 autocompact_buffer = 13000  # Buffer before autocompact triggers
 emergency_buffer = 3000     # Buffer before emergency block
 max_failures = 3            # Circuit breaker threshold
+micro_enabled = false       # Opt in to microcompact (default: false)
 micro_keep_recent = 5       # Keep N most recent tool results
 # autocompact_threshold_pct = 50  # Override: trigger at N% of context_window
 ```
