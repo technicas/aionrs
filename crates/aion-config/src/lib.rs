@@ -9,4 +9,5 @@ pub mod hooks;
 pub mod logging;
 pub mod plan;
 pub mod schema;
+mod secure_fs;
 pub mod shell;

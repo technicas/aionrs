@@ -246,15 +246,21 @@ impl OAuthManager {
     fn save_credentials(&self, creds: &OAuthCredentials) -> anyhow::Result<()> {
         if let Some(parent) = self.credentials_path.parent() {
             std::fs::create_dir_all(parent)?;
+            crate::secure_fs::harden_private_dir(parent);
         }
         let json = serde_json::to_string_pretty(creds)?;
         std::fs::write(&self.credentials_path, json)?;
+        // Tokens must not be group/world readable. Applied after the write so
+        // the file never exists with default permissions longer than needed.
+        crate::secure_fs::harden_private_file(&self.credentials_path);
         Ok(())
     }
 
     fn load_credentials(&self) -> anyhow::Result<OAuthCredentials> {
         let json = std::fs::read_to_string(&self.credentials_path)
             .map_err(|_| anyhow::anyhow!("No saved credentials. Run 'aionrs auth login'"))?;
+        // Repair permissions on files created by older versions.
+        crate::secure_fs::harden_private_file(&self.credentials_path);
         let creds: OAuthCredentials = serde_json::from_str(&json)?;
         Ok(creds)
     }

@@ -341,7 +341,13 @@ impl Config {
     /// Load and merge config from all sources
     pub fn resolve(cli: &CliArgs) -> anyhow::Result<Self> {
         // 1. Load global config
-        let global = load_config_file(&global_config_path());
+        let global_path = global_config_path();
+        let global = load_config_file(&global_path);
+        // The global file may hold an api_key; repair permissions left loose
+        // by older versions.
+        if global_path.exists() {
+            crate::secure_fs::harden_private_file(&global_path);
+        }
 
         // 2. Load project config (from project_dir if specified, else CWD)
         let project_path = cli
@@ -920,8 +926,10 @@ pub fn init_config() -> anyhow::Result<()> {
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        crate::secure_fs::harden_private_dir(parent);
     }
     std::fs::write(&path, DEFAULT_CONFIG_TEMPLATE)?;
+    crate::secure_fs::harden_private_file(&path);
     tracing::info!(target: "aion_config", path = %path.display(), "config file created");
     Ok(())
 }

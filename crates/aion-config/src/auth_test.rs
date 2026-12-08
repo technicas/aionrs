@@ -113,4 +113,40 @@ mod tests {
         assert_eq!(reloaded.access_token, "new-token");
         assert_eq!(reloaded.refresh_token, Some("new-refresh".to_string()));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_credentials_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let manager = test_manager(dir.path());
+        manager.save_credentials(&make_credentials(1)).unwrap();
+
+        let mode = std::fs::metadata(dir.path().join("auth.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "auth.json must not be group/other readable");
+        let dir_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        assert_eq!(dir_mode & 0o077, 0, "the credential directory must be private");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_repairs_loose_permissions_on_an_old_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let manager = test_manager(dir.path());
+        manager.save_credentials(&make_credentials(1)).unwrap();
+        let path = dir.path().join("auth.json");
+        // Simulate a file written by an older version.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        manager.load_credentials().unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "loading must repair loose permissions");
+    }
 }

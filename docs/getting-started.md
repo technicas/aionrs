@@ -73,6 +73,12 @@ Security-sensitive trust settings are the exception: `[tools] auto_approve`,
 are taken from the **user-level** config only. A project's `.aionrs.toml`
 cannot disable confirmations for itself.
 
+Credentials are stored owner-only where the OS allows it: `auth.json` and the
+global `config.toml` are set to `0600` (and their directory to `0700`) on Unix.
+**Do not put an `api_key` in a project's `.aionrs.toml`** — that file is meant
+to be committed and shared. Prefer the provider env var (`ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, ...) or the global config.
+
 ### Generate Default Config
 
 ```bash
