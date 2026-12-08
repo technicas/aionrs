@@ -109,6 +109,14 @@ pub struct ConfigFile {
     #[serde(default)]
     pub hooks: HooksConfig,
 
+    /// Trust hooks defined in a project's `.aionrs.toml`.
+    ///
+    /// Only the user-level config can enable this. A project file cannot
+    /// trust itself, otherwise simply opening a repository would execute its
+    /// hooks. Default: false (project hooks are ignored).
+    #[serde(default)]
+    pub trust_project_hooks: bool,
+
     pub bedrock: Option<BedrockConfig>,
     pub vertex: Option<VertexConfig>,
     pub auth: Option<AuthConfig>,
@@ -644,6 +652,10 @@ fn load_config_file(path: &Path) -> ConfigFile {
 
 /// Merge two config files. Project overrides global.
 fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
+    // Read from the user-level config only: a project file must not be able
+    // to trust its own hooks.
+    let trust_project_hooks = global.trust_project_hooks;
+
     let default = DefaultConfig {
         provider: if project.default.provider != default_provider() {
             project.default.provider
@@ -716,11 +728,17 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
         }
     };
 
-    // Hooks: combine hooks from both configs (project hooks appended after global)
-    let hooks = HooksConfig {
-        pre_tool_use: [global.hooks.pre_tool_use, project.hooks.pre_tool_use].concat(),
-        post_tool_use: [global.hooks.post_tool_use, project.hooks.post_tool_use].concat(),
-        stop: [global.hooks.stop, project.hooks.stop].concat(),
+    // Hooks: the user-level hooks always apply. Project hooks run only when
+    // the user-level config opts in (`trust_project_hooks = true`), because a
+    // repository's `.aionrs.toml` arrives with the repository itself.
+    let hooks = if trust_project_hooks {
+        HooksConfig {
+            pre_tool_use: [global.hooks.pre_tool_use, project.hooks.pre_tool_use].concat(),
+            post_tool_use: [global.hooks.post_tool_use, project.hooks.post_tool_use].concat(),
+            stop: [global.hooks.stop, project.hooks.stop].concat(),
+        }
+    } else {
+        global.hooks
     };
 
     // MCP: merge servers from both configs, project overrides global
@@ -780,6 +798,7 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
         shell,
         file_cache,
         hooks,
+        trust_project_hooks,
         bedrock,
         vertex,
         auth,
@@ -1002,6 +1021,10 @@ default = "auto"                 # auto, powershell, pwsh, cmd, bash, zsh, sh, o
 auto_approve = false             # --auto-approve overrides
 # Tools that skip confirmation even when auto_approve = false
 allow_list = ["Read", "Grep", "Glob"]
+
+# Hooks in a project's .aionrs.toml are ignored unless this user-level config
+# sets trust_project_hooks = true. A project file cannot enable this itself.
+# trust_project_hooks = false
 
 # Context compaction settings
 # [compact]

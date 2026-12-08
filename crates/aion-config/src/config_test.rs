@@ -1070,6 +1070,75 @@ enabled = false
         );
     }
 
+    fn hook_def(name: &str) -> crate::hooks::HookDef {
+        crate::hooks::HookDef {
+            name: name.to_string(),
+            tool_match: vec![],
+            file_match: vec![],
+            command: "echo ok".to_string(),
+            timeout_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn project_hooks_are_ignored_by_default() {
+        let global = ConfigFile::default();
+        let project = ConfigFile {
+            hooks: crate::hooks::HooksConfig {
+                pre_tool_use: vec![hook_def("repo-hook")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = merge_config_files(global, project);
+        assert!(
+            merged.hooks.pre_tool_use.is_empty(),
+            "a repository's hooks must not run by default"
+        );
+        assert!(!merged.trust_project_hooks);
+    }
+
+    #[test]
+    fn project_hooks_run_when_the_user_opts_in() {
+        let global = ConfigFile {
+            trust_project_hooks: true,
+            hooks: crate::hooks::HooksConfig {
+                pre_tool_use: vec![hook_def("global-hook")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let project = ConfigFile {
+            hooks: crate::hooks::HooksConfig {
+                pre_tool_use: vec![hook_def("repo-hook")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = merge_config_files(global, project);
+        let names: Vec<&str> = merged.hooks.pre_tool_use.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["global-hook", "repo-hook"],
+            "user hooks first, then trusted project hooks"
+        );
+    }
+
+    #[test]
+    fn a_project_cannot_trust_its_own_hooks() {
+        let project = ConfigFile {
+            trust_project_hooks: true,
+            hooks: crate::hooks::HooksConfig {
+                pre_tool_use: vec![hook_def("repo-hook")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = merge_config_files(ConfigFile::default(), project);
+        assert!(!merged.trust_project_hooks, "only the user-level config may opt in");
+        assert!(merged.hooks.pre_tool_use.is_empty());
+    }
+
     #[test]
     fn test_resolve_with_project_dir_loads_project_config() {
         let tmp = tempfile::tempdir().unwrap();

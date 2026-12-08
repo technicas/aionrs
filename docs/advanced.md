@@ -48,20 +48,20 @@ Event-driven hooks execute shell commands at specific points in the tool lifecyc
 name = "rustfmt"
 tool_match = ["Write", "Edit"]
 file_match = ["*.rs"]
-command = "rustfmt ${TOOL_INPUT_FILE_PATH}"
+command = "rustfmt \"$TOOL_INPUT_FILE_PATH\""
 
 # Auto-format TypeScript files after modification
 [[hooks.post_tool_use]]
 name = "prettier"
 tool_match = ["Write", "Edit"]
 file_match = ["*.ts", "*.tsx"]
-command = "npx prettier --write ${TOOL_INPUT_FILE_PATH}"
+command = "npx prettier --write \"$TOOL_INPUT_FILE_PATH\""
 
 # Audit ExecCommand commands
 [[hooks.post_tool_use]]
 name = "audit-log"
 tool_match = ["ExecCommand"]
-command = "echo \"$(date): ${TOOL_INPUT_COMMAND}\" >> .aionrs/audit.log"
+command = "echo \"$(date): $TOOL_INPUT_COMMAND\" >> .aionrs/audit.log"
 
 # Run lint on session end
 [[hooks.stop]]
@@ -71,7 +71,14 @@ command = "cargo clippy --quiet 2>&1 | tail -5"
 
 ### Environment Variables
 
-Hook commands can reference these variables via `${VAR}` syntax:
+Hook variables are passed as **environment variables**. They are never
+substituted into the command text, so a value containing `;`, `|`, `&&` or
+`$()` is plain data and cannot inject commands. Reference them with your
+shell's own syntax and always quote the value:
+
+- POSIX shells (`sh`/`bash`/`zsh`): `"$TOOL_INPUT_FILE_PATH"`
+- cmd: `"%TOOL_INPUT_FILE_PATH%"`
+- PowerShell: `"$env:TOOL_INPUT_FILE_PATH"`
 
 | Variable | Description |
 |----------|-------------|
@@ -81,6 +88,19 @@ Hook commands can reference these variables via `${VAR}` syntax:
 | `TOOL_INPUT_COMMAND` | Command (if the tool has a command parameter) |
 | `TOOL_INPUT_PATTERN` | Search pattern (if the tool has a pattern parameter) |
 | `TOOL_OUTPUT` | Tool output (post_tool_use only) |
+
+### Project hooks are opt-in
+
+Hooks defined in a project's `.aionrs.toml` travel with the repository, so they
+are **ignored by default**. Hooks in the user-level config
+(`<config dir>/aionrs/config.toml`) always run. To trust a repository's hooks,
+set this in the **user-level** config only:
+
+```toml
+trust_project_hooks = true
+```
+
+A project file cannot enable this for itself.
 
 ### Matching Rules
 

@@ -345,4 +345,27 @@ mod phase11_tests {
             "TC-11.38: different-name hooks must both be appended"
         );
     }
+
+    // Tool input is DATA, never command text: a model-controlled path full of
+    // shell metacharacters must not execute anything.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tc_11_39_tool_input_metacharacters_are_not_executed() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pwned");
+        let config = HooksConfig {
+            pre_tool_use: vec![make_hook("echo-path", vec![], "echo $TOOL_INPUT_FILE_PATH")],
+            post_tool_use: vec![],
+            stop: vec![],
+        };
+        let engine = HookEngine::new(config, dir.path().to_path_buf());
+        let input = json!({ "file_path": format!("x; touch {}", marker.display()) });
+
+        engine.run_pre_tool_use("Read", &input).await.unwrap();
+
+        assert!(
+            !marker.exists(),
+            "a metacharacter in TOOL_INPUT_FILE_PATH must never reach the shell as syntax"
+        );
+    }
 }
