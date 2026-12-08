@@ -93,6 +93,44 @@ mod tests {
         );
     }
 
+    // Some OpenAI-compatible gateways omit the optional space after `data:`.
+    #[test]
+    fn test_sse_line_framer_accepts_data_without_space() {
+        let mut framer = SseLineFramer::default();
+
+        let frames = framer.push_text("data:{\"type\":\"chunk\"}\r\ndata:[DONE]\r\n", "[DONE]");
+
+        assert_eq!(
+            frames,
+            vec![
+                Frame {
+                    event: None,
+                    data: "{\"type\":\"chunk\"}".to_string(),
+                    kind: FrameKind::Data,
+                },
+                Frame {
+                    event: None,
+                    data: "[DONE]".to_string(),
+                    kind: FrameKind::Done,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_sse_line_framer_empty_data_value_is_a_data_frame() {
+        let mut framer = SseLineFramer::default();
+
+        assert_eq!(
+            framer.push_text("data:\n", "[DONE]"),
+            vec![Frame {
+                event: None,
+                data: String::new(),
+                kind: FrameKind::Data,
+            }]
+        );
+    }
+
     #[test]
     fn test_sse_block_framer_extracts_event_and_data() {
         let mut framer = SseBlockFramer::default();
@@ -141,6 +179,20 @@ mod tests {
             vec![Frame {
                 event: Some("message_delta".to_string()),
                 data: "body ".to_string(),
+                kind: FrameKind::Data,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_sse_block_framer_accepts_data_without_space() {
+        let mut framer = SseBlockFramer::default();
+
+        assert_eq!(
+            framer.push_text("event: message_delta\ndata:{\"x\":1}\n\n"),
+            vec![Frame {
+                event: Some("message_delta".to_string()),
+                data: "{\"x\":1}".to_string(),
                 kind: FrameKind::Data,
             }]
         );

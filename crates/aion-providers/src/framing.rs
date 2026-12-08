@@ -95,6 +95,15 @@ pub(crate) fn bedrock_payload_to_frame(payload: &[u8]) -> Option<Frame> {
     })
 }
 
+/// Value of an SSE `data` field line, tolerating both `data: value` and
+/// `data:value`.
+///
+/// The SSE spec makes the single space after the colon optional, and some
+/// OpenAI-compatible gateways omit it. A bare `data:` yields an empty value.
+fn sse_data_value(line: &str) -> Option<&str> {
+    line.strip_prefix("data:").map(str::trim_start)
+}
+
 impl SseLineFramer {
     pub(crate) fn push_text(&mut self, text: &str, done_sentinel: &str) -> Vec<Frame> {
         self.buffer.push_str(text);
@@ -108,7 +117,7 @@ impl SseLineFramer {
                 continue;
             }
 
-            if let Some(data) = line.strip_prefix("data: ") {
+            if let Some(data) = sse_data_value(line) {
                 frames.push(Frame {
                     event: None,
                     data: data.to_string(),
@@ -138,7 +147,7 @@ impl SseBlockFramer {
                 let line = line.strip_suffix('\r').unwrap_or(line);
                 if let Some(event_type) = line.strip_prefix("event: ") {
                     self.current_event_type = Some(event_type.to_string());
-                } else if let Some(data) = line.strip_prefix("data: ") {
+                } else if let Some(data) = sse_data_value(line) {
                     frames.push(Frame {
                         event: self.current_event_type.clone(),
                         data: data.to_string(),
