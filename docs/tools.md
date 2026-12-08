@@ -30,6 +30,9 @@ Write content to a file atomically.
 
 - Atomic write: writes to a temp file first, then renames
 - Auto-creates parent directories
+- **Confined to the workspace**: `..`, absolute paths outside it, and symlinks
+  pointing out are rejected. Add a root to `[tools] write_allow_paths` in the
+  user-level config to permit an outside location.
 
 ## Edit
 
@@ -38,6 +41,7 @@ Find and replace exact strings in a file.
 - Matches `old_string` exactly and replaces with `new_string`
 - Requires a unique match by default; errors on multiple matches
 - Use `replace_all` to replace all occurrences
+- **Confined to the workspace** (same rule as Write)
 
 ## ExecCommand
 

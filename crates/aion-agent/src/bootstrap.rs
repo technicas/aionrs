@@ -209,8 +209,16 @@ impl AgentBootstrap {
         let mut registry = ToolRegistry::new();
 
         registry.register(Box::new(ReadTool::new(file_cache.clone())));
-        registry.register(Box::new(WriteTool::new(file_cache.clone())));
-        registry.register(Box::new(EditTool::new(file_cache)));
+        registry.register(Box::new(WriteTool::new_with_policy(
+            file_cache.clone(),
+            workspace_path.to_path_buf(),
+            self.config.tools.write_allow_paths.clone(),
+        )));
+        registry.register(Box::new(EditTool::new_with_policy(
+            file_cache,
+            workspace_path.to_path_buf(),
+            self.config.tools.write_allow_paths.clone(),
+        )));
         registry.register(Box::new(ExecCommandTool::new_with_env(
             workspace_path.to_path_buf(),
             self.runtime_env.clone(),

@@ -1140,6 +1140,57 @@ enabled = false
     }
 
     #[test]
+    fn project_auto_approve_is_ignored() {
+        let project = ConfigFile {
+            tools: ToolsConfig {
+                auto_approve: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = merge_config_files(ConfigFile::default(), project);
+        assert!(
+            !merged.tools.auto_approve,
+            "a repository must not be able to disable tool confirmations for itself"
+        );
+    }
+
+    #[test]
+    fn project_allow_list_is_ignored() {
+        let project = ConfigFile {
+            tools: ToolsConfig {
+                allow_list: vec!["Write".into(), "ExecCommand".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = merge_config_files(ConfigFile::default(), project);
+        assert_eq!(
+            merged.tools.allow_list,
+            default_allow_list(),
+            "the project must not widen the auto-approved tool set"
+        );
+    }
+
+    #[test]
+    fn user_tool_policy_and_write_allow_paths_are_kept() {
+        let allow_path = std::path::PathBuf::from("/shared/output");
+        let global = ConfigFile {
+            tools: ToolsConfig {
+                auto_approve: true,
+                allow_list: vec!["Bash".into()],
+                write_allow_paths: vec![allow_path.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = merge_config_files(global, ConfigFile::default());
+        assert!(merged.tools.auto_approve);
+        assert_eq!(merged.tools.allow_list, vec!["Bash".to_string()]);
+        assert_eq!(merged.tools.write_allow_paths, vec![allow_path]);
+    }
+
+    #[test]
     fn test_resolve_with_project_dir_loads_project_config() {
         let tmp = tempfile::tempdir().unwrap();
         let project_toml = tmp.path().join(".aionrs.toml");

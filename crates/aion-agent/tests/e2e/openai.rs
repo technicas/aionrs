@@ -33,6 +33,7 @@ fn openai_config(api_key: &str) -> Config {
         tools: ToolsConfig {
             auto_approve: true,
             allow_list: vec![],
+            write_allow_paths: vec![],
             skills: aion_config::config::SkillsPermissionConfig::default(),
         },
         session: SessionConfig {

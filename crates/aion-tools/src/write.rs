@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -12,6 +12,10 @@ use crate::file_cache::{FileStateCache, update_cache_after_write};
 
 pub struct WriteTool {
     file_cache: Option<Arc<RwLock<FileStateCache>>>,
+    /// When set, writes are confined to this root (plus `write_allow_paths`).
+    workspace: Option<PathBuf>,
+    /// Extra roots the user explicitly allowed for writes.
+    write_allow_paths: Vec<PathBuf>,
 }
 
 impl WriteTool {
@@ -24,8 +28,29 @@ impl WriteTool {
     /// or complete rewrites.
     ///
     /// Pass `None` to disable cache integration (legacy behavior).
+    ///
+    /// This constructor does not enforce a workspace boundary; embedders
+    /// should use [`WriteTool::new_with_policy`].
     pub fn new(file_cache: Option<Arc<RwLock<FileStateCache>>>) -> Self {
-        Self { file_cache }
+        Self {
+            file_cache,
+            workspace: None,
+            write_allow_paths: Vec::new(),
+        }
+    }
+
+    /// Create a WriteTool that only writes inside `workspace` (or one of
+    /// `write_allow_paths`).
+    pub fn new_with_policy(
+        file_cache: Option<Arc<RwLock<FileStateCache>>>,
+        workspace: PathBuf,
+        write_allow_paths: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            file_cache,
+            workspace: Some(workspace),
+            write_allow_paths,
+        }
     }
 }
 
@@ -79,7 +104,21 @@ impl Tool for WriteTool {
             };
         };
 
-        let path = Path::new(file_path);
+        let path = match &self.workspace {
+            Some(workspace) => {
+                match crate::path_policy::resolve_write_target(workspace, &self.write_allow_paths, Path::new(file_path))
+                {
+                    Ok(path) => path,
+                    Err(message) => {
+                        return ToolResult {
+                            content: message,
+                            is_error: true,
+                        };
+                    }
+                }
+            }
+            None => PathBuf::from(file_path),
+        };
         let existed = path.exists();
 
         // Create parent directories
@@ -96,7 +135,9 @@ impl Tool for WriteTool {
         }
 
         // Write atomically: write to temp file, then rename
-        let tmp_path = format!("{}.tmp.{}", file_path, std::process::id());
+        let mut tmp_name = path.clone().into_os_string();
+        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_name);
         if let Err(e) = std::fs::write(&tmp_path, content) {
             return ToolResult {
                 content: format!("Failed to write file: {}", e),
@@ -104,17 +145,17 @@ impl Tool for WriteTool {
             };
         }
 
-        if let Err(e) = std::fs::rename(&tmp_path, file_path) {
+        if let Err(e) = std::fs::rename(&tmp_path, &path) {
             // Fallback: direct write if rename fails (cross-device)
             let _ = std::fs::remove_file(&tmp_path);
-            if let Err(e) = std::fs::write(file_path, content) {
+            if let Err(e) = std::fs::write(&path, content) {
                 return ToolResult {
                     content: format!("Failed to write file: {}", e),
                     is_error: true,
                 };
             }
             if let Some(cache_arc) = &self.file_cache {
-                update_cache_after_write(cache_arc, path, content);
+                update_cache_after_write(cache_arc, &path, content);
             }
 
             return ToolResult {
@@ -124,7 +165,7 @@ impl Tool for WriteTool {
         }
 
         if let Some(cache_arc) = &self.file_cache {
-            update_cache_after_write(cache_arc, path, content);
+            update_cache_after_write(cache_arc, &path, content);
         }
 
         let line_count = content.lines().count();

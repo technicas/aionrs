@@ -196,4 +196,46 @@ mod tests {
 
         assert!(mtime2 >= mtime1, "cache mtime should update after overwrite");
     }
+
+    // -- Workspace boundary --
+
+    #[tokio::test]
+    async fn policy_rejects_a_write_outside_the_workspace() {
+        let ws = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let target = outside.path().join("pwned.txt");
+        let tool = WriteTool::new_with_policy(None, ws.path().to_path_buf(), Vec::new());
+
+        let result = tool
+            .execute(json!({ "file_path": target.to_str().unwrap(), "content": "x" }))
+            .await;
+
+        assert!(result.is_error, "outside writes must be rejected");
+        assert!(
+            result.content.contains("outside the workspace"),
+            "got: {}",
+            result.content
+        );
+        assert!(!target.exists(), "nothing may be created outside the workspace");
+    }
+
+    #[tokio::test]
+    async fn policy_allows_inside_and_explicitly_allowed_roots() {
+        let ws = tempdir().unwrap();
+        let allowed = tempdir().unwrap();
+        let tool = WriteTool::new_with_policy(None, ws.path().to_path_buf(), vec![allowed.path().to_path_buf()]);
+
+        let inside = ws.path().join("a.txt");
+        let result = tool
+            .execute(json!({ "file_path": inside.to_str().unwrap(), "content": "ok" }))
+            .await;
+        assert!(!result.is_error, "inside writes must succeed: {}", result.content);
+
+        let shared = allowed.path().join("b.txt");
+        let result = tool
+            .execute(json!({ "file_path": shared.to_str().unwrap(), "content": "ok" }))
+            .await;
+        assert!(!result.is_error, "an allowed root must be writable: {}", result.content);
+        assert!(shared.exists());
+    }
 }

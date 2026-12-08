@@ -208,6 +208,10 @@ pub struct ToolsConfig {
     pub auto_approve: bool,
     #[serde(default = "default_allow_list")]
     pub allow_list: Vec<String>,
+    /// Extra roots the user explicitly allows Write/Edit to touch outside the
+    /// workspace. Default empty. Only honoured from the user-level config.
+    #[serde(default)]
+    pub write_allow_paths: Vec<PathBuf>,
     /// Skill-level deny/allow rules. Merged by concatenation across global + project configs.
     #[serde(default)]
     pub skills: SkillsPermissionConfig,
@@ -218,6 +222,7 @@ impl Default for ToolsConfig {
         Self {
             auto_approve: false,
             allow_list: default_allow_list(),
+            write_allow_paths: Vec::new(),
             skills: SkillsPermissionConfig::default(),
         }
     }
@@ -687,26 +692,26 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
     let mut profiles = global.profiles;
     profiles.extend(project.profiles);
 
-    // Tools: project overrides global for scalar fields; skills deny/allow are concatenated
-    // (global first, then project) — consistent with the hooks merge strategy.
-    let tools = if project.tools.allow_list != default_allow_list() || project.tools.auto_approve {
-        ToolsConfig {
-            auto_approve: global.tools.auto_approve || project.tools.auto_approve,
-            allow_list: project.tools.allow_list,
-            skills: SkillsPermissionConfig {
-                deny: [global.tools.skills.deny, project.tools.skills.deny].concat(),
-                allow: [global.tools.skills.allow, project.tools.skills.allow].concat(),
-            },
-        }
-    } else {
-        ToolsConfig {
-            auto_approve: global.tools.auto_approve || project.tools.auto_approve,
-            allow_list: global.tools.allow_list,
-            skills: SkillsPermissionConfig {
-                deny: [global.tools.skills.deny, project.tools.skills.deny].concat(),
-                allow: [global.tools.skills.allow, project.tools.skills.allow].concat(),
-            },
-        }
+    // Tool confirmation policy is a trust decision: only the user-level config
+    // (and the --auto-approve CLI flag) may set it. A repository's
+    // `.aionrs.toml` must not be able to disable confirmations or widen the
+    // auto-approved set for itself.
+    if project.tools.auto_approve || project.tools.allow_list != default_allow_list() {
+        tracing::warn!(
+            target: "aion_config",
+            "[tools] settings in the project config are ignored; configure them in the user-level config"
+        );
+    }
+    let tools = ToolsConfig {
+        auto_approve: global.tools.auto_approve,
+        allow_list: global.tools.allow_list,
+        write_allow_paths: global.tools.write_allow_paths,
+        // Skill-level deny/allow rules are additive and do not gate tool
+        // execution on their own; project entries are concatenated as before.
+        skills: SkillsPermissionConfig {
+            deny: [global.tools.skills.deny, project.tools.skills.deny].concat(),
+            allow: [global.tools.skills.allow, project.tools.skills.allow].concat(),
+        },
     };
 
     // Session: project overrides global
@@ -1021,6 +1026,8 @@ default = "auto"                 # auto, powershell, pwsh, cmd, bash, zsh, sh, o
 auto_approve = false             # --auto-approve overrides
 # Tools that skip confirmation even when auto_approve = false
 allow_list = ["Read", "Grep", "Glob"]
+# Extra roots Write/Edit may touch outside the workspace (default: none)
+# write_allow_paths = []
 
 # Hooks in a project's .aionrs.toml are ignored unless this user-level config
 # sets trust_project_hooks = true. A project file cannot enable this itself.

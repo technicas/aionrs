@@ -68,6 +68,11 @@ subcommand runs its action and exits — it does not start the agent main flow.
 CLI parameters / env vars        (highest priority)
 ```
 
+Security-sensitive trust settings are the exception: `[tools] auto_approve`,
+`[tools] allow_list`, `[tools] write_allow_paths` and `trust_project_hooks`
+are taken from the **user-level** config only. A project's `.aionrs.toml`
+cannot disable confirmations for itself.
+
 ### Generate Default Config
 
 ```bash

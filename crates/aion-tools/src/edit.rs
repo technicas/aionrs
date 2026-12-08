@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -116,6 +116,10 @@ fn convert_line_endings(text: &str, line_ending: LineEnding) -> Cow<'_, str> {
 
 pub struct EditTool {
     file_cache: Option<Arc<RwLock<FileStateCache>>>,
+    /// When set, edits are confined to this root (plus `write_allow_paths`).
+    workspace: Option<PathBuf>,
+    /// Extra roots the user explicitly allowed for writes.
+    write_allow_paths: Vec<PathBuf>,
 }
 
 impl EditTool {
@@ -127,8 +131,29 @@ impl EditTool {
     /// - Post-write cache update (mtime + content refreshed after edit)
     ///
     /// Pass `None` to disable all cache-related guards (legacy behavior).
+    ///
+    /// This constructor does not enforce a workspace boundary; embedders
+    /// should use [`EditTool::new_with_policy`].
     pub fn new(file_cache: Option<Arc<RwLock<FileStateCache>>>) -> Self {
-        Self { file_cache }
+        Self {
+            file_cache,
+            workspace: None,
+            write_allow_paths: Vec::new(),
+        }
+    }
+
+    /// Create an EditTool that only edits inside `workspace` (or one of
+    /// `write_allow_paths`).
+    pub fn new_with_policy(
+        file_cache: Option<Arc<RwLock<FileStateCache>>>,
+        workspace: PathBuf,
+        write_allow_paths: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            file_cache,
+            workspace: Some(workspace),
+            write_allow_paths,
+        }
     }
 }
 
@@ -200,13 +225,27 @@ impl Tool for EditTool {
         };
         let replace_all = input["replace_all"].as_bool().unwrap_or(false);
 
-        let path = Path::new(file_path);
+        let path = match &self.workspace {
+            Some(workspace) => {
+                match crate::path_policy::resolve_write_target(workspace, &self.write_allow_paths, Path::new(file_path))
+                {
+                    Ok(path) => path,
+                    Err(message) => {
+                        return ToolResult {
+                            content: message,
+                            is_error: true,
+                        };
+                    }
+                }
+            }
+            None => PathBuf::from(file_path),
+        };
 
         // Cache guard: "must Read first" + staleness detection.
         if let Some(cache_arc) = &self.file_cache
             && let Ok(mut cache) = cache_arc.write()
         {
-            let cached = cache.get(path);
+            let cached = cache.get(&path);
             if cached.is_none() {
                 return ToolResult {
                     content: format!(
@@ -219,7 +258,7 @@ impl Tool for EditTool {
             }
             // Staleness check: compare cached mtime with current disk mtime.
             let cached_mtime = cached.map(|s| s.mtime_ms);
-            let disk_mtime = file_mtime_ms(path);
+            let disk_mtime = file_mtime_ms(&path);
             if let (Some(cached_mt), Some(disk_mt)) = (cached_mtime, disk_mtime)
                 && cached_mt != disk_mt
             {
@@ -234,7 +273,7 @@ impl Tool for EditTool {
             }
         }
 
-        let content = match std::fs::read_to_string(file_path) {
+        let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) => {
                 return ToolResult {
@@ -282,7 +321,7 @@ impl Tool for EditTool {
             content.replacen(selected.old_string.as_ref(), new_string.as_ref(), 1)
         };
 
-        if let Err(e) = std::fs::write(file_path, &new_content) {
+        if let Err(e) = std::fs::write(&path, &new_content) {
             return ToolResult {
                 content: format!("Failed to write file: {}", e),
                 is_error: true,
@@ -291,7 +330,7 @@ impl Tool for EditTool {
 
         // Post-write cache update: refresh mtime and content.
         if let Some(cache_arc) = &self.file_cache {
-            update_cache_after_write(cache_arc, path, &new_content);
+            update_cache_after_write(cache_arc, &path, &new_content);
         }
 
         ToolResult {
