@@ -1037,6 +1037,35 @@ mod phase11_tests {
         assert!(result.is_none(), "TC-11.44: MCP source must return None");
     }
 
+    // Project skills ship with the repository; their hooks need the same
+    // user-level trust switch as project `.aionrs.toml` hooks.
+    #[test]
+    fn tc_11_46_project_skill_hooks_ignored_by_default() {
+        let skill = base_skill("repo-skill", SkillSource::Project, Some(valid_hooks_json()));
+        let tool = tool_with(vec![skill]);
+        assert!(
+            tool.skill_hooks_for(&json!({"skill": "repo-skill"})).is_none(),
+            "project skill hooks must not run without trust_project_hooks"
+        );
+    }
+
+    #[test]
+    fn tc_11_47_project_skill_hooks_run_when_trusted() {
+        let skill = base_skill("repo-skill", SkillSource::Project, Some(valid_hooks_json()));
+        let tool = tool_with(vec![skill]).with_trust_project_hooks(true);
+        let config = tool
+            .skill_hooks_for(&json!({"skill": "repo-skill"}))
+            .expect("trusted project skill hooks must be returned");
+        assert!(!config.pre_tool_use.is_empty());
+    }
+
+    #[test]
+    fn tc_11_48_user_skill_hooks_unaffected_by_trust() {
+        let skill = base_skill("user-skill", SkillSource::User, Some(valid_hooks_json()));
+        let tool = tool_with(vec![skill]).with_trust_project_hooks(false);
+        assert!(tool.skill_hooks_for(&json!({"skill": "user-skill"})).is_some());
+    }
+
     // TC-11.45: invalid hooks_raw (array, not object) returns None without panic
     #[test]
     fn tc_11_45_invalid_hooks_raw_returns_none() {

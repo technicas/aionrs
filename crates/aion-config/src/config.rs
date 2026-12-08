@@ -298,6 +298,9 @@ pub struct Config {
     pub shell: ShellConfig,
     pub file_cache: FileCacheConfig,
     pub hooks: HooksConfig,
+    /// Whether hooks from project-level config files and project skills may
+    /// run. Only the user-level config can enable it.
+    pub trust_project_hooks: bool,
     pub bedrock: Option<BedrockConfig>,
     pub vertex: Option<VertexConfig>,
     pub mcp: McpConfig,
@@ -458,6 +461,7 @@ impl Config {
             shell: merged.shell,
             file_cache: merged.file_cache,
             hooks: merged.hooks,
+            trust_project_hooks: merged.trust_project_hooks,
             bedrock: merged.bedrock,
             vertex: merged.vertex,
             mcp: merged.mcp,

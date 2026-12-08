@@ -338,11 +338,10 @@ impl AgentBootstrap {
             self.config.tools.skills.allow.clone(),
             self.config.tools.auto_approve,
         );
-        registry.register(Box::new(SkillTool::new(
-            Arc::new(skills),
-            self.workspace.to_path_buf(),
-            skill_checker,
-        )));
+        registry.register(Box::new(
+            SkillTool::new(Arc::new(skills), self.workspace.to_path_buf(), skill_checker)
+                .with_trust_project_hooks(self.config.trust_project_hooks),
+        ));
 
         let spawner = AgentSpawner::new_with_env(
             Arc::clone(provider),

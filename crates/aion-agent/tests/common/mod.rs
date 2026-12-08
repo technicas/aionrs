@@ -264,6 +264,7 @@ pub fn test_config() -> Config {
         shell: aion_config::shell::ShellConfig::default(),
         file_cache: aion_config::file_cache::FileCacheConfig::default(),
         hooks: HooksConfig::default(),
+        trust_project_hooks: false,
         bedrock: None,
         vertex: None,
         mcp: McpConfig::default(),

@@ -100,7 +100,9 @@ set this in the **user-level** config only:
 trust_project_hooks = true
 ```
 
-A project file cannot enable this for itself.
+A project file cannot enable this for itself. The same switch gates hooks
+declared in the frontmatter of project skills under `.aionrs/skills/`; hooks
+from user-level skills are unaffected.
 
 ### Matching Rules
 

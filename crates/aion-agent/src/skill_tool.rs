@@ -33,6 +33,9 @@ pub struct SkillTool {
     session_id: Option<String>,
     /// Spawner for fork-mode skills. None when SkillTool is built without fork support.
     spawner: Option<Arc<dyn Spawner>>,
+    /// Whether hooks defined by project-local skills (`.aionrs/skills/`) may
+    /// run. Mirrors the user-level `trust_project_hooks`; default false.
+    trust_project_hooks: bool,
 }
 
 impl SkillTool {
@@ -43,6 +46,7 @@ impl SkillTool {
             checker,
             session_id: None,
             spawner: None,
+            trust_project_hooks: false,
         }
     }
 
@@ -59,6 +63,7 @@ impl SkillTool {
             checker,
             session_id,
             spawner: None,
+            trust_project_hooks: false,
         }
     }
 
@@ -76,7 +81,15 @@ impl SkillTool {
             checker,
             session_id,
             spawner,
+            trust_project_hooks: false,
         }
+    }
+
+    /// Allow hooks declared by project-local skills to run. Only the
+    /// user-level `trust_project_hooks` setting may enable this.
+    pub fn with_trust_project_hooks(mut self, trust: bool) -> Self {
+        self.trust_project_hooks = trust;
+        self
     }
 
     /// Find a skill by exact name (case-sensitive, leading `/` stripped).
@@ -229,6 +242,17 @@ impl Tool for SkillTool {
         let skill_name = input["skill"].as_str()?;
         let skill = self.find_skill(skill_name)?;
         let config = parse_skill_hooks(skill.hooks_raw.as_ref(), &skill.name, skill.source)?;
+        // A repository ships `.aionrs/skills/`; its frontmatter hooks must not
+        // run just because the folder was opened. Same trust switch as
+        // project-level `.aionrs.toml` hooks.
+        if skill.source == aion_skills::types::SkillSource::Project && !self.trust_project_hooks {
+            tracing::debug!(
+                target: "aion_agent",
+                skill = %skill.name,
+                "project skill hooks ignored; set trust_project_hooks=true in the user-level config to allow them"
+            );
+            return None;
+        }
         Some(to_hook_defs(&config, &skill.name))
     }
 

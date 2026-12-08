@@ -27,6 +27,7 @@ fn minimal_config() -> Config {
         shell: Default::default(),
         file_cache: Default::default(),
         hooks: Default::default(),
+        trust_project_hooks: false,
         bedrock: None,
         vertex: None,
         mcp: Default::default(),

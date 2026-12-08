@@ -89,6 +89,7 @@ mod tests {
             shell: ShellConfig::default(),
             file_cache: FileCacheConfig::default(),
             hooks: HooksConfig::default(),
+            trust_project_hooks: false,
             bedrock,
             vertex,
             mcp: McpConfig::default(),
