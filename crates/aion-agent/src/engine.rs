@@ -587,6 +587,14 @@ impl AgentEngine {
                     // so a model that hid its tool call in reasoning can
                     // re-issue it properly instead of being forced into a
                     // tool-less finalization answer.
+                    info!(
+                        target: "aion_agent",
+                        turns = guards.counted_turns(),
+                        assistant_text_bytes = outcome.assistant_text.len(),
+                        thinking_text_bytes = outcome.thinking_text.len(),
+                        tool_call_count = outcome.tool_calls.len(),
+                        "retrying an empty final turn once with the retry prompt"
+                    );
                     let retry_blocks = vec![ContentBlock::Text {
                         text: EMPTY_FINAL_RETRY_PROMPT.to_string(),
                     }];
@@ -902,11 +910,28 @@ impl AgentEngine {
         counted_turns: usize,
         fallback_stop_reason: StopReason,
     ) -> Result<AgentResult, AgentError> {
+        info!(
+            target: "aion_agent",
+            finalization_reason = ?reason,
+            prefix_text_bytes = prefix_text.len(),
+            counted_turns,
+            "starting a finalization turn"
+        );
         let outcome = self.run_turn(TurnKind::Finalization(reason)).await?;
         let combined_text = format!("{}{}", prefix_text, outcome.assistant_text);
         let is_success = outcome.tool_calls.is_empty()
             && outcome.stop_reason == StopReason::EndTurn
             && !outcome.assistant_text.trim().is_empty();
+        info!(
+            target: "aion_agent",
+            finalization_reason = ?reason,
+            is_success,
+            assistant_text_bytes = outcome.assistant_text.len(),
+            combined_text_bytes = combined_text.len(),
+            stop_reason = ?outcome.stop_reason,
+            turns = counted_turns,
+            "finalization turn completed"
+        );
 
         if is_success {
             let assistant_content = build_assistant_content(&outcome);
