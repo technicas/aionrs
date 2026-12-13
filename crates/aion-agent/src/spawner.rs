@@ -69,12 +69,21 @@ impl AgentSpawner {
             config.system_prompt = Some(sp);
         }
         config.session.enabled = false;
+        // Sub-agents run in the background and have no approval channel: the
+        // engine is created without an approval_manager/protocol writer, so a
+        // confirmation request could never be answered. Keep auto-approval and
+        // rely on the workspace write boundary built below to limit blast radius.
         config.tools.auto_approve = true;
 
         tracing::info!(target: "aion_agent", cwd = %self.cwd.display(), "sub-agent spawned with workspace cwd");
 
         let child_policy = effective_child_tool_policy(&self.tool_policy, &[]);
-        let tools = build_tool_registry(&child_policy, &self.cwd, &self.runtime_env);
+        let tools = build_tool_registry(
+            &child_policy,
+            &self.cwd,
+            &self.runtime_env,
+            &self.base_config.tools.write_allow_paths,
+        );
         let output: Arc<dyn OutputSink> = Arc::new(NullSink);
         let mut engine = AgentEngine::new_with_provider_and_env(
             self.provider.clone(),
@@ -151,13 +160,21 @@ impl Spawner for AgentSpawner {
             config.system_prompt = Some(sp);
         }
         config.session.enabled = false;
+        // Same rationale as spawn_one: background sub-agents cannot answer
+        // approval prompts, so auto-approve stays and the write boundary
+        // enforces the workspace limit.
         config.tools.auto_approve = true;
         if let Some(model) = overrides.model.clone() {
             config.model = model;
         }
 
         let child_policy = effective_child_tool_policy(&self.tool_policy, &overrides.allowed_tools);
-        let tools = build_tool_registry(&child_policy, &self.cwd, &self.runtime_env);
+        let tools = build_tool_registry(
+            &child_policy,
+            &self.cwd,
+            &self.runtime_env,
+            &self.base_config.tools.write_allow_paths,
+        );
         let output: Arc<dyn OutputSink> = Arc::new(NullSink);
         let mut engine = AgentEngine::new_with_provider_and_env(
             self.provider.clone(),
@@ -202,11 +219,30 @@ fn effective_child_tool_policy(parent: &ToolPolicy, allowed_tools: &[String]) ->
     )
 }
 
-fn build_tool_registry(policy: &ToolPolicy, cwd: &Path, runtime_env: &[(String, String)]) -> ToolRegistry {
+fn build_tool_registry(
+    policy: &ToolPolicy,
+    cwd: &Path,
+    runtime_env: &[(String, String)],
+    write_allow_paths: &[PathBuf],
+) -> ToolRegistry {
     let all_tools: Vec<(&str, Box<dyn aion_tools::Tool>)> = vec![
         ("Read", Box::new(ReadTool::new(None))),
-        ("Write", Box::new(WriteTool::new(None))),
-        ("Edit", Box::new(EditTool::new(None))),
+        (
+            "Write",
+            Box::new(WriteTool::new_with_policy(
+                None,
+                cwd.to_path_buf(),
+                write_allow_paths.to_vec(),
+            )),
+        ),
+        (
+            "Edit",
+            Box::new(EditTool::new_with_policy(
+                None,
+                cwd.to_path_buf(),
+                write_allow_paths.to_vec(),
+            )),
+        ),
         (
             "ExecCommand",
             Box::new(ExecCommandTool::new_with_env(cwd.to_path_buf(), runtime_env.to_vec())),

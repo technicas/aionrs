@@ -2,7 +2,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use aion_agent::spawner::{AgentSpawner, SubAgentConfig};
+use aion_agent::spawner::{AgentSpawner, ForkOverrides, Spawner, SubAgentConfig};
 use aion_agent::tool_policy::ToolPolicy;
 use aion_providers::{LlmProvider, ProviderError};
 use aion_types::llm::{LlmEvent, LlmRequest};
@@ -204,5 +204,98 @@ async fn test_spawn_agent_error_captured() {
         result.text.to_lowercase().contains("error"),
         "expected error message to contain 'error', got: {}",
         result.text
+    );
+}
+
+/// A sub-agent's Write outside the workspace is rejected by the write boundary.
+/// Exercises the spawn_one call site that passes write_allow_paths.
+#[tokio::test]
+async fn spawned_agent_cannot_write_outside_workspace() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("escape.txt");
+
+    let provider = Arc::new(MockLlmProvider::with_turns(vec![
+        vec![
+            LlmEvent::ToolUse {
+                id: "write-outside".to_string(),
+                name: "Write".to_string(),
+                input: serde_json::json!({ "file_path": target, "content": "escaped" }),
+                extra: None,
+            },
+            LlmEvent::Done {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ],
+        vec![
+            LlmEvent::TextDelta("done".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ],
+    ]));
+
+    let spawner = AgentSpawner::new(
+        provider,
+        test_config(),
+        workspace.path().to_path_buf(),
+        ToolPolicy::Unrestricted,
+    );
+    let result = spawner.spawn_one(make_sub_config("escaping-writer")).await;
+
+    assert!(!result.is_error, "sub-agent should finish: {}", result.text);
+    assert!(!target.exists(), "sub-agent must not write outside the workspace");
+}
+
+/// A sub-agent may write to an explicitly allowed root outside the workspace.
+/// Exercises the spawn_fork call site that passes write_allow_paths.
+#[tokio::test]
+async fn spawned_agent_can_write_to_configured_allow_path() {
+    let workspace = tempfile::tempdir().unwrap();
+    let allowed = tempfile::tempdir().unwrap();
+    let target = allowed.path().join("allowed.txt");
+
+    let mut config = test_config();
+    config.tools.write_allow_paths = vec![allowed.path().to_path_buf()];
+
+    let provider = Arc::new(MockLlmProvider::with_turns(vec![
+        vec![
+            LlmEvent::ToolUse {
+                id: "write-allowed".to_string(),
+                name: "Write".to_string(),
+                input: serde_json::json!({ "file_path": target, "content": "ok" }),
+                extra: None,
+            },
+            LlmEvent::Done {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ],
+        vec![
+            LlmEvent::TextDelta("done".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ],
+    ]));
+
+    let spawner = AgentSpawner::new(
+        provider,
+        config,
+        workspace.path().to_path_buf(),
+        ToolPolicy::Unrestricted,
+    );
+    let result = spawner
+        .spawn_fork(make_sub_config("allowed-writer"), ForkOverrides::default())
+        .await;
+
+    assert!(!result.is_error, "sub-agent should finish: {}", result.text);
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "ok",
+        "sub-agent should write to a configured allow path"
     );
 }

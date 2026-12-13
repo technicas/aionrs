@@ -14,7 +14,7 @@ mod phase7_tests {
 
     #[test]
     fn tc_7_40_build_tool_registry_unrestricted_registers_all() {
-        let registry = build_tool_registry(&ToolPolicy::Unrestricted, &std::env::temp_dir(), &[]);
+        let registry = build_tool_registry(&ToolPolicy::Unrestricted, &std::env::temp_dir(), &[], &[]);
         for name in &["Read", "Write", "Edit", "ExecCommand", "Grep", "Glob"] {
             assert!(registry.get(name).is_some(), "tool '{name}' should be registered");
         }
@@ -23,7 +23,7 @@ mod phase7_tests {
     #[test]
     fn tc_7_43_build_tool_registry_filters_to_policy() {
         let policy = ToolPolicy::allow_only(["ExecCommand", "Read"]);
-        let registry = build_tool_registry(&policy, &std::env::temp_dir(), &[]);
+        let registry = build_tool_registry(&policy, &std::env::temp_dir(), &[], &[]);
         assert!(registry.get("ExecCommand").is_some());
         assert!(registry.get("Read").is_some());
         assert!(registry.get("Write").is_none());
@@ -62,5 +62,79 @@ mod phase7_tests {
         };
         assert_eq!(config.name, "test-agent");
         assert_eq!(config.max_turns, 5);
+    }
+
+    #[tokio::test]
+    async fn subagent_write_outside_workspace_is_rejected() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("escape.txt");
+
+        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[]);
+        let write = registry.get("Write").expect("Write should be registered");
+        let result = write
+            .execute(serde_json::json!({ "file_path": target, "content": "escaped" }))
+            .await;
+
+        assert!(result.is_error, "outside write must fail: {}", result.content);
+        assert!(result.content.contains("outside the workspace"), "{}", result.content);
+        assert!(!target.exists(), "outside file must not be created");
+    }
+
+    #[tokio::test]
+    async fn subagent_write_inside_workspace_succeeds() {
+        let workspace = tempfile::tempdir().unwrap();
+        let target = workspace.path().join("inside.txt");
+
+        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[]);
+        let write = registry.get("Write").expect("Write should be registered");
+        let result = write
+            .execute(serde_json::json!({ "file_path": target, "content": "ok" }))
+            .await;
+
+        assert!(!result.is_error, "inside write must succeed: {}", result.content);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn subagent_edit_outside_workspace_is_rejected() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("escape.txt");
+        std::fs::write(&target, "original").unwrap();
+
+        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[]);
+        let edit = registry.get("Edit").expect("Edit should be registered");
+        let result = edit
+            .execute(serde_json::json!({
+                "file_path": target,
+                "old_string": "original",
+                "new_string": "escaped",
+            }))
+            .await;
+
+        assert!(result.is_error, "outside edit must fail: {}", result.content);
+        assert!(result.content.contains("outside the workspace"), "{}", result.content);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+    }
+
+    #[tokio::test]
+    async fn subagent_edit_inside_workspace_succeeds() {
+        let workspace = tempfile::tempdir().unwrap();
+        let target = workspace.path().join("inside.txt");
+        std::fs::write(&target, "original").unwrap();
+
+        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[]);
+        let edit = registry.get("Edit").expect("Edit should be registered");
+        let result = edit
+            .execute(serde_json::json!({
+                "file_path": target,
+                "old_string": "original",
+                "new_string": "updated",
+            }))
+            .await;
+
+        assert!(!result.is_error, "inside edit must succeed: {}", result.content);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated");
     }
 }
