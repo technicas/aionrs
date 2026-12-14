@@ -885,6 +885,31 @@ mod tests {
     }
 
     #[test]
+    fn deny_policy_currently_keeps_full_guidance_even_for_denied_dedicated_tools() {
+        // P5-459 F1: records current behavior — the Deny branch returns the full
+        // unrestricted guidance regardless of which named tools are denied. If
+        // guidance is later filtered per tool, update this test accordingly.
+        let policy = ToolPolicy::deny(["Read", "ToolSearch"]);
+        let result = build_system_prompt_with_shell_and_tool_policy(
+            &mut SystemPromptCache::new(),
+            None,
+            "/tmp",
+            "test-model",
+            &default_shell(),
+            &[],
+            None,
+            None,
+            false,
+            false,
+            &policy,
+        );
+
+        assert!(result.contains("Read files: Read"));
+        assert!(result.contains("Some tools are deferred"));
+        assert!(result.contains("use ToolSearch"));
+    }
+
+    #[test]
     fn changing_tool_policy_invalidates_cached_guidance() {
         let mut cache = SystemPromptCache::new();
         let shell = default_shell();

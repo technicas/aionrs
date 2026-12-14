@@ -2824,6 +2824,82 @@ mod tests_tool_policy_enforcement {
     }
 
     #[test]
+    fn build_request_with_deny_policy_hides_spawn_and_tool_search() {
+        let mut engine = make_engine(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        engine.tools.register(Box::new(CountingTool {
+            name: "Spawn",
+            executions: Arc::new(AtomicUsize::new(0)),
+            requires_image_input: false,
+        }));
+        engine.tools.register(Box::new(CountingTool {
+            name: "ToolSearch",
+            executions: Arc::new(AtomicUsize::new(0)),
+            requires_image_input: false,
+        }));
+        engine.tool_policy = ToolPolicy::deny(["Spawn", "ToolSearch"]);
+
+        let request = engine.build_request(TurnKind::Normal);
+        let tool_names: Vec<_> = request.tools.iter().map(|tool| tool.name.as_str()).collect();
+
+        assert!(tool_names.contains(&"Read"), "{tool_names:?}");
+        assert!(tool_names.contains(&"ExecCommand"), "{tool_names:?}");
+        assert!(
+            !tool_names.contains(&"Spawn"),
+            "denied Spawn must not be advertised: {tool_names:?}"
+        );
+        assert!(
+            !tool_names.contains(&"ToolSearch"),
+            "denied ToolSearch must not be advertised: {tool_names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_tool_round_rejects_denied_spawn_and_tool_search_and_runs_other_tools() {
+        let read_executions = Arc::new(AtomicUsize::new(0));
+        let exec_executions = Arc::new(AtomicUsize::new(0));
+        let spawn_executions = Arc::new(AtomicUsize::new(0));
+        let search_executions = Arc::new(AtomicUsize::new(0));
+        let mut engine = make_engine(Arc::clone(&read_executions), Arc::clone(&exec_executions));
+        engine.tools.register(Box::new(CountingTool {
+            name: "Spawn",
+            executions: Arc::clone(&spawn_executions),
+            requires_image_input: false,
+        }));
+        engine.tools.register(Box::new(CountingTool {
+            name: "ToolSearch",
+            executions: Arc::clone(&search_executions),
+            requires_image_input: false,
+        }));
+        engine.tool_policy = ToolPolicy::deny(["Spawn", "ToolSearch"]);
+        let calls = vec![
+            tool_use("denied-spawn", "Spawn"),
+            tool_use("denied-search", "ToolSearch"),
+            tool_use("allowed-read", "Read"),
+        ];
+
+        let output = engine.execute_tool_round(&calls).await.unwrap();
+
+        assert_eq!(spawn_executions.load(Ordering::SeqCst), 0);
+        assert_eq!(search_executions.load(Ordering::SeqCst), 0);
+        assert_eq!(read_executions.load(Ordering::SeqCst), 1);
+        for (index, denied_name) in [(0, "Spawn"), (1, "ToolSearch")] {
+            assert!(
+                matches!(
+                    &output.tool_results[index],
+                    ContentBlock::ToolResult { is_error: true, content, .. }
+                        if content.contains("not available") && content.contains(denied_name)
+                ),
+                "denied tool result must report {denied_name} as unavailable: {:?}",
+                output.tool_results[index]
+            );
+        }
+        assert!(matches!(
+            &output.tool_results[2],
+            ContentBlock::ToolResult { is_error: false, .. }
+        ));
+    }
+
+    #[test]
     fn build_request_only_advertises_image_tool_to_supported_models() {
         let image_executions = Arc::new(AtomicUsize::new(0));
         let mut engine = make_engine(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));

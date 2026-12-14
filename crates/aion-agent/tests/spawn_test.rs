@@ -6,7 +6,7 @@ use aion_agent::spawner::{AgentSpawner, ForkOverrides, Spawner, SubAgentConfig};
 use aion_agent::tool_policy::ToolPolicy;
 use aion_providers::{LlmProvider, ProviderError};
 use aion_types::llm::{LlmEvent, LlmRequest};
-use aion_types::message::{StopReason, TokenUsage};
+use aion_types::message::{ContentBlock, StopReason, TokenUsage};
 use async_trait::async_trait;
 use common::{MockLlmProvider, test_config};
 use tokio::sync::mpsc;
@@ -29,6 +29,94 @@ impl LlmProvider for ToolRecordingProvider {
             usage: TokenUsage::default(),
         })
         .unwrap();
+        Ok(rx)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ForkRecordedRequest {
+    tool_names: Vec<String>,
+    tool_results: Vec<(String, String, bool)>,
+}
+
+struct ForkExecutionRecordingProvider {
+    requests: Mutex<Vec<ForkRecordedRequest>>,
+    read_target: Mutex<String>,
+}
+
+impl ForkExecutionRecordingProvider {
+    fn new(read_target: &std::path::Path) -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+            read_target: Mutex::new(read_target.to_string_lossy().to_string()),
+        }
+    }
+
+    fn recorded(&self) -> Vec<ForkRecordedRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl LlmProvider for ForkExecutionRecordingProvider {
+    async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+        let mut tool_names: Vec<_> = request.tools.iter().map(|tool| tool.name.clone()).collect();
+        tool_names.sort();
+        let mut tool_results = Vec::new();
+        for message in &request.messages {
+            for block in &message.content {
+                if let ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } = block
+                {
+                    tool_results.push((tool_use_id.clone(), content.clone(), *is_error));
+                }
+            }
+        }
+        let call_index = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(ForkRecordedRequest {
+                tool_names,
+                tool_results,
+            });
+            requests.len()
+        };
+
+        let events = if call_index == 1 {
+            vec![
+                LlmEvent::ToolUse {
+                    id: "denied-skill".to_string(),
+                    name: "Skill".to_string(),
+                    input: serde_json::json!({"skill": "deny-policy-probe"}),
+                    extra: None,
+                },
+                LlmEvent::ToolUse {
+                    id: "allowed-read".to_string(),
+                    name: "Read".to_string(),
+                    input: serde_json::json!({"file_path": self.read_target.lock().unwrap().clone()}),
+                    extra: None,
+                },
+                LlmEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]
+        } else {
+            vec![
+                LlmEvent::TextDelta("child done".to_string()),
+                LlmEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                },
+            ]
+        };
+
+        let (tx, rx) = mpsc::channel(8);
+        for event in events {
+            let _ = tx.try_send(event);
+        }
         Ok(rx)
     }
 }
@@ -82,6 +170,67 @@ async fn restricted_parent_policy_limits_spawned_agent_tools() {
 
     assert!(!result.is_error, "expected restricted sub-agent to complete");
     assert_eq!(*tool_names.lock().unwrap(), vec!["Grep", "Read"]);
+}
+
+/// A fork child cannot restore a parent-denied tool through `allowed_tools`:
+/// the denied `Skill` call is rejected before execution and reported as
+/// `not available` to the child model, while `Read` still runs normally.
+#[tokio::test]
+async fn fork_child_cannot_use_parent_denied_skill_and_runs_allowed_tool() {
+    let workspace = tempfile::tempdir().unwrap();
+    let target = workspace.path().join("child-read.txt");
+    std::fs::write(&target, "CHILD_READ_OK").unwrap();
+
+    let provider = Arc::new(ForkExecutionRecordingProvider::new(&target));
+    let spawner = AgentSpawner::new(
+        provider.clone(),
+        test_config(),
+        workspace.path().to_path_buf(),
+        ToolPolicy::deny(["Skill"]),
+    );
+    let overrides = ForkOverrides {
+        allowed_tools: vec!["Skill".to_string(), "Read".to_string()],
+        ..Default::default()
+    };
+
+    let result = spawner
+        .spawn_fork(make_sub_config("denied-skill-child"), overrides)
+        .await;
+
+    assert!(!result.is_error, "child should complete: {}", result.text);
+    assert_eq!(result.text, "child done");
+
+    let requests = provider.recorded();
+    assert_eq!(requests.len(), 2, "expected one tool-call turn and one final turn");
+    assert_eq!(
+        requests[0].tool_names,
+        vec!["Read".to_string()],
+        "parent deny must win over the child allow-list"
+    );
+
+    let skill_result = requests[1]
+        .tool_results
+        .iter()
+        .find(|(id, _, _)| id == "denied-skill")
+        .expect("denied Skill tool result must be sent back to the child model");
+    assert!(skill_result.2, "denied Skill call must return an error result");
+    assert!(
+        skill_result.1.contains("not available"),
+        "denied Skill result must report not available: {}",
+        skill_result.1
+    );
+
+    let read_result = requests[1]
+        .tool_results
+        .iter()
+        .find(|(id, _, _)| id == "allowed-read")
+        .expect("allowed Read tool result must be sent back to the child model");
+    assert!(!read_result.2, "allowed Read call must succeed");
+    assert!(
+        read_result.1.contains("CHILD_READ_OK"),
+        "Read result must contain the file content: {}",
+        read_result.1
+    );
 }
 
 /// Parallel sub-agents all complete successfully and return distinct results.
