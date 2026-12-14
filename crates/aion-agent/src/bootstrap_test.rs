@@ -7,7 +7,10 @@ mod tests {
 
     use aion_config::config::{CliArgs, McpServerConfig, TransportType};
     use aion_protocol::events::ToolCategory;
+    use aion_providers::error::ProviderError;
+    use aion_providers::provider::LlmProvider;
     use aion_tools::Tool;
+    use aion_types::llm::{LlmEvent, LlmRequest};
     use aion_types::tool::ToolResult;
     use async_trait::async_trait;
     use serde_json::{Value, json};
@@ -17,6 +20,20 @@ mod tests {
     use crate::tool_policy::ToolPolicy;
 
     use super::*;
+
+    struct DummyProvider;
+
+    #[async_trait]
+    impl LlmProvider for DummyProvider {
+        async fn stream(&self, _: &LlmRequest) -> Result<tokio::sync::mpsc::Receiver<LlmEvent>, ProviderError> {
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            Ok(rx)
+        }
+    }
+
+    fn dummy_provider() -> Arc<dyn LlmProvider> {
+        Arc::new(DummyProvider)
+    }
 
     struct DeferredTestTool(&'static str);
 
@@ -129,5 +146,64 @@ mod tests {
         assert!(allowed.content.contains("AllowedDeferred"));
         assert!(denied.content.starts_with("No deferred tools matching"));
         assert!(!denied.content.contains("\"name\": \"DeniedDeferred\""));
+    }
+
+    #[tokio::test]
+    async fn deny_policy_skips_skill_tool_registration_and_keeps_other_agent_tools() {
+        let output: Arc<dyn OutputSink> = Arc::new(NullSink);
+        let bootstrap = AgentBootstrap::new(test_config(), "/tmp", output).tool_policy(ToolPolicy::deny(["Skill"]));
+        let provider = dummy_provider();
+        let mut registry = ToolRegistry::new();
+
+        bootstrap.register_agent_tools(&mut registry, &provider, Path::new("/tmp"), Vec::new());
+
+        let names = registry.tool_names();
+        assert!(
+            !names.iter().any(|name| name == "Skill"),
+            "Skill must not be registered: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "Spawn"),
+            "Spawn must stay registered: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrestricted_policy_still_registers_skill_tool() {
+        let output: Arc<dyn OutputSink> = Arc::new(NullSink);
+        let bootstrap = AgentBootstrap::new(test_config(), "/tmp", output);
+        let provider = dummy_provider();
+        let mut registry = ToolRegistry::new();
+
+        bootstrap.register_agent_tools(&mut registry, &provider, Path::new("/tmp"), Vec::new());
+
+        let names = registry.tool_names();
+        assert!(
+            names.iter().any(|name| name == "Skill"),
+            "Skill must be registered: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_search_snapshot_excludes_denied_tools_but_keeps_others() {
+        let output: Arc<dyn OutputSink> = Arc::new(NullSink);
+        let bootstrap = AgentBootstrap::new(test_config(), "/tmp", output).tool_policy(ToolPolicy::deny(["Skill"]));
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(DeferredTestTool("Skill")));
+        registry.register(Box::new(DeferredTestTool("AllowedDeferred")));
+
+        bootstrap.register_tool_search(&mut registry);
+
+        let tool_search = registry.get("ToolSearch").expect("ToolSearch should be registered");
+        let allowed = tool_search.execute(json!({"query": "AllowedDeferred"})).await;
+        let denied = tool_search.execute(json!({"query": "Skill"})).await;
+
+        assert!(allowed.content.contains("AllowedDeferred"));
+        assert!(
+            denied.content.starts_with("No deferred tools matching"),
+            "{}",
+            denied.content
+        );
+        assert!(!denied.content.contains("\"name\": \"Skill\""));
     }
 }

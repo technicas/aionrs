@@ -857,6 +857,34 @@ mod tests {
     }
 
     #[test]
+    fn deny_policy_keeps_full_tool_guidance_but_hides_skills() {
+        let skills = vec![make_test_skill("hidden-by-deny", "A skill", false, false)];
+        let policy = ToolPolicy::deny(["Skill"]);
+        let result = build_system_prompt_with_shell_and_tool_policy(
+            &mut SystemPromptCache::new(),
+            None,
+            "/tmp",
+            "test-model",
+            &default_shell(),
+            &skills,
+            None,
+            None,
+            false,
+            false,
+            &policy,
+        );
+
+        // Deny leaves the rest of the tool surface intact, so the prompt must
+        // keep the full unrestricted guidance rather than the restricted list.
+        assert!(result.contains("ExecCommand"));
+        assert!(result.contains("ToolSearch"));
+        assert!(result.contains("Some tools are deferred"));
+        // The denied Skill tool is neither advertised nor given a skill index.
+        assert!(!result.contains("hidden-by-deny"));
+        assert!(!result.contains("Skill tool"));
+    }
+
+    #[test]
     fn changing_tool_policy_invalidates_cached_guidance() {
         let mut cache = SystemPromptCache::new();
         let shell = default_shell();

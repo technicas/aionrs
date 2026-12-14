@@ -2775,6 +2775,55 @@ mod tests_tool_policy_enforcement {
     }
 
     #[test]
+    fn build_request_with_deny_policy_advertises_every_tool_except_denied() {
+        let mut engine = make_engine(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        engine.tools.register(Box::new(CountingTool {
+            name: "Skill",
+            executions: Arc::new(AtomicUsize::new(0)),
+            requires_image_input: false,
+        }));
+        engine.tool_policy = ToolPolicy::deny(["Skill"]);
+
+        let request = engine.build_request(TurnKind::Normal);
+        let tool_names: Vec<_> = request.tools.iter().map(|tool| tool.name.as_str()).collect();
+
+        assert!(tool_names.contains(&"Read"), "{tool_names:?}");
+        assert!(tool_names.contains(&"ExecCommand"), "{tool_names:?}");
+        assert!(
+            !tool_names.contains(&"Skill"),
+            "denied Skill must not be advertised: {tool_names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_tool_round_rejects_denied_skill_and_runs_other_tools() {
+        let read_executions = Arc::new(AtomicUsize::new(0));
+        let exec_executions = Arc::new(AtomicUsize::new(0));
+        let skill_executions = Arc::new(AtomicUsize::new(0));
+        let mut engine = make_engine(Arc::clone(&read_executions), Arc::clone(&exec_executions));
+        engine.tools.register(Box::new(CountingTool {
+            name: "Skill",
+            executions: Arc::clone(&skill_executions),
+            requires_image_input: false,
+        }));
+        engine.tool_policy = ToolPolicy::deny(["Skill"]);
+        let calls = vec![tool_use("denied-skill", "Skill"), tool_use("allowed-read", "Read")];
+
+        let output = engine.execute_tool_round(&calls).await.unwrap();
+
+        assert_eq!(skill_executions.load(Ordering::SeqCst), 0);
+        assert_eq!(read_executions.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            &output.tool_results[0],
+            ContentBlock::ToolResult { is_error: true, content, .. } if content.contains("not available")
+        ));
+        assert!(matches!(
+            &output.tool_results[1],
+            ContentBlock::ToolResult { is_error: false, .. }
+        ));
+    }
+
+    #[test]
     fn build_request_only_advertises_image_tool_to_supported_models() {
         let image_executions = Arc::new(AtomicUsize::new(0));
         let mut engine = make_engine(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));

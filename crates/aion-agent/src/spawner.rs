@@ -211,12 +211,24 @@ fn effective_child_tool_policy(parent: &ToolPolicy, allowed_tools: &[String]) ->
         return parent.clone();
     }
 
-    ToolPolicy::allow_only(
-        allowed_tools
-            .iter()
-            .filter(|tool_name| parent.allows(tool_name))
-            .cloned(),
-    )
+    match parent {
+        // A deny-list parent grants everything except the denied names, so an
+        // explicit child allow-list narrows to its entries minus the parent's
+        // denied names. The result is represented as an allow-list; the denied
+        // names are already excluded.
+        ToolPolicy::Deny(denied) => ToolPolicy::allow_only(
+            allowed_tools
+                .iter()
+                .filter(|tool_name| !denied.contains(*tool_name))
+                .cloned(),
+        ),
+        ToolPolicy::Unrestricted | ToolPolicy::AllowOnly(_) => ToolPolicy::allow_only(
+            allowed_tools
+                .iter()
+                .filter(|tool_name| parent.allows(tool_name))
+                .cloned(),
+        ),
+    }
 }
 
 fn build_tool_registry(

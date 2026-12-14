@@ -64,10 +64,12 @@ impl Default for SystemPromptCache {
 
 /// Return the tool-usage guidance section for the system prompt.
 ///
-/// For unrestricted agents this includes the full cross-tool guidance. For
-/// restricted agents it only names tools authorized by the runtime policy.
+/// For unrestricted or deny-only agents this includes the full cross-tool
+/// guidance: `Deny` excludes named tools but leaves the rest of the tool
+/// surface intact. For allow-list agents it only names tools authorized by the
+/// runtime policy.
 fn tool_usage_guidance(tool_policy: &ToolPolicy) -> String {
-    if matches!(tool_policy, ToolPolicy::Unrestricted) {
+    if matches!(tool_policy, ToolPolicy::Unrestricted | ToolPolicy::Deny(_)) {
         return "\
 # Using your tools
  - Do NOT use ExecCommand when a dedicated tool is available. Using dedicated tools \

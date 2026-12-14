@@ -52,6 +52,31 @@ mod phase7_tests {
     }
 
     #[test]
+    fn empty_fork_override_inherits_parent_deny_policy() {
+        let parent = ToolPolicy::deny(["Skill"]);
+
+        let child = effective_child_tool_policy(&parent, &[]);
+
+        assert_eq!(child, parent);
+        assert!(!child.allows("Skill"));
+        assert!(child.allows("Read"));
+    }
+
+    #[test]
+    fn fork_override_narrows_deny_parent_to_allowed_tools_minus_denied() {
+        let parent = ToolPolicy::deny(["Skill"]);
+        let allowed_tools = vec!["Read".to_string(), "Skill".to_string(), "team_send_message".to_string()];
+
+        let child = effective_child_tool_policy(&parent, &allowed_tools);
+
+        assert_eq!(child, ToolPolicy::allow_only(["Read", "team_send_message"]));
+        assert!(child.allows("Read"));
+        assert!(child.allows("team_send_message"));
+        assert!(!child.allows("Skill"));
+        assert!(!child.allows("Write"));
+    }
+
+    #[test]
     fn tc_7_sub_agent_config_original_fields_intact() {
         let config = SubAgentConfig {
             name: "test-agent".to_string(),

@@ -333,15 +333,24 @@ impl AgentBootstrap {
         workspace: &Path,
         skills: Vec<SkillMetadata>,
     ) {
-        let skill_checker = SkillPermissionChecker::new(
-            self.config.tools.skills.deny.clone(),
-            self.config.tools.skills.allow.clone(),
-            self.config.tools.auto_approve,
+        let skill_tool_enabled = self.tool_policy.allows("Skill");
+        info!(
+            target: "aion_agent",
+            skill_tool_enabled,
+            skills_loaded = skills.len(),
+            "agent bootstrap: agent tool registration",
         );
-        registry.register(Box::new(
-            SkillTool::new(Arc::new(skills), self.workspace.to_path_buf(), skill_checker)
-                .with_trust_project_hooks(self.config.trust_project_hooks),
-        ));
+        if skill_tool_enabled {
+            let skill_checker = SkillPermissionChecker::new(
+                self.config.tools.skills.deny.clone(),
+                self.config.tools.skills.allow.clone(),
+                self.config.tools.auto_approve,
+            );
+            registry.register(Box::new(
+                SkillTool::new(Arc::new(skills), self.workspace.to_path_buf(), skill_checker)
+                    .with_trust_project_hooks(self.config.trust_project_hooks),
+            ));
+        }
 
         let spawner = AgentSpawner::new_with_env(
             Arc::clone(provider),
