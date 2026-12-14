@@ -148,6 +148,11 @@ impl AgentBootstrap {
     ///
     /// Each directory is interpreted as a project root containing
     /// `.aionrs/skills`.
+    ///
+    /// TODO(P5-509): hosts whose skill tree is a plain skills root (for
+    /// example `{view}/skills/{name}/SKILL.md`) still need a `.aionrs/skills`
+    /// wrapper directory; a direct skill-root entry point is a separate
+    /// follow-up and is intentionally not part of this API.
     pub fn isolated_skill_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.extra_skill_dirs = dirs;
         self.isolate_skill_dirs = true;

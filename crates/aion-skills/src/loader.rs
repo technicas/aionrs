@@ -44,6 +44,32 @@ pub async fn load_all_skills(
     bare: bool,
     mcp_manager: Option<&McpManager>,
 ) -> Vec<SkillMetadata> {
+    let user_skills = user_skills_dir();
+    let user_commands = user_commands_dir();
+    load_all_skills_with_roots(
+        cwd,
+        add_dirs,
+        bare,
+        mcp_manager,
+        user_skills.as_deref(),
+        user_commands.as_deref(),
+    )
+    .await
+}
+
+/// Implementation of [`load_all_skills`] with injectable user-level roots.
+///
+/// Production callers go through [`load_all_skills`]; unit tests use this to
+/// point the user skills/commands directories at a temporary directory instead
+/// of the machine's real config dir.
+async fn load_all_skills_with_roots(
+    cwd: &Path,
+    add_dirs: &[PathBuf],
+    bare: bool,
+    mcp_manager: Option<&McpManager>,
+    user_skills: Option<&Path>,
+    user_commands: Option<&Path>,
+) -> Vec<SkillMetadata> {
     // Resolve bundled skills with file extraction (async context).
     let bundled_loaded = prepare_bundled_loaded().await;
 
@@ -65,10 +91,10 @@ pub async fn load_all_skills(
     }
 
     // 1. User-level skills (highest priority)
-    if let Some(dir) = user_skills_dir()
+    if let Some(dir) = user_skills
         && dir.is_dir()
     {
-        all.extend(load_skills_from_dir(&dir, SkillSource::User, LoadedFrom::Skills).await);
+        all.extend(load_skills_from_dir(dir, SkillSource::User, LoadedFrom::Skills).await);
     }
 
     // 2. Project-level skills (parallel across all dirs)
@@ -92,10 +118,10 @@ pub async fn load_all_skills(
     }
 
     // 4. User-level legacy commands (lowest user priority)
-    if let Some(dir) = user_commands_dir()
+    if let Some(dir) = user_commands
         && dir.is_dir()
     {
-        all.extend(load_skills_from_commands_dir(&dir, SkillSource::User).await);
+        all.extend(load_skills_from_commands_dir(dir, SkillSource::User).await);
     }
 
     // 5. Project-level legacy commands (parallel)

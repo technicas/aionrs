@@ -244,3 +244,66 @@ async fn test_load_all_skills_deduplicates() {
     let count = names.iter().filter(|&&n| n == "my-skill").count();
     assert_eq!(count, 1, "skill should appear exactly once after dedup");
 }
+
+#[tokio::test]
+async fn test_load_all_skills_bare_mode_excludes_user_and_legacy_roots() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+    let user_skills = base.join("user-skills");
+    write_skill(
+        &user_skills,
+        "user-skill/SKILL.md",
+        "---\ndescription: user skill\n---\n",
+    );
+    let user_commands = base.join("user-commands");
+    write_skill(
+        &user_commands,
+        "user-legacy/SKILL.md",
+        "---\ndescription: user legacy\n---\n",
+    );
+    let workspace = base.join("workspace");
+    fs::create_dir_all(workspace.join(".git")).unwrap();
+    write_skill(
+        &workspace.join(".aionrs").join("skills"),
+        "project-skill/SKILL.md",
+        "---\ndescription: project skill\n---\n",
+    );
+    let explicit_root = base.join("explicit");
+    write_skill(
+        &explicit_root.join(".aionrs").join("skills"),
+        "explicit-skill/SKILL.md",
+        "---\ndescription: explicit skill\n---\n",
+    );
+
+    // Bare (isolated) mode ignores user/project/legacy roots and only keeps explicit roots.
+    let bare = load_all_skills_with_roots(
+        &workspace,
+        &[explicit_root],
+        true,
+        None,
+        Some(&user_skills),
+        Some(&user_commands),
+    )
+    .await;
+    let bare_names: Vec<_> = bare.iter().map(|s| s.name.as_str()).collect();
+    assert!(
+        bare_names.contains(&"explicit-skill"),
+        "explicit root must be loaded: {bare_names:?}"
+    );
+    for excluded in ["user-skill", "user-legacy", "project-skill"] {
+        assert!(
+            !bare_names.contains(&excluded),
+            "isolated mode must exclude {excluded}: {bare_names:?}"
+        );
+    }
+
+    // Control: non-bare mode discovers the injected user/project/legacy roots too.
+    let full = load_all_skills_with_roots(&workspace, &[], false, None, Some(&user_skills), Some(&user_commands)).await;
+    let full_names: Vec<_> = full.iter().map(|s| s.name.as_str()).collect();
+    for included in ["user-skill", "user-legacy", "project-skill"] {
+        assert!(
+            full_names.contains(&included),
+            "non-bare mode must include {included}: {full_names:?}"
+        );
+    }
+}

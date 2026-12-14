@@ -4,12 +4,17 @@ use super::*;
 mod tests {
     use std::collections::HashMap;
     use std::fs;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use aion_config::config::{CliArgs, McpServerConfig, TransportType};
+    use aion_mcp::manager::McpManager;
+    use aion_mcp::protocol::{JsonRpcRequest, JsonRpcResponse};
+    use aion_mcp::transport::{McpError, McpTransport};
     use aion_protocol::events::ToolCategory;
     use aion_providers::error::ProviderError;
     use aion_providers::provider::LlmProvider;
+    use aion_skills::bundled::{BundledSkillDefinition, register_bundled_skill};
+    use aion_skills::types::SkillSource;
     use aion_tools::Tool;
     use aion_types::llm::{LlmEvent, LlmRequest};
     use aion_types::tool::ToolResult;
@@ -21,6 +26,29 @@ mod tests {
     use crate::tool_policy::ToolPolicy;
 
     use super::*;
+
+    const TEST_BUNDLED_SKILL: &str = "p5-513-bundled-probe";
+    const TEST_BUNDLED_DESCRIPTION: &str = "bundled probe description";
+
+    fn register_test_bundled_skill() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            register_bundled_skill(BundledSkillDefinition {
+                name: TEST_BUNDLED_SKILL,
+                description: TEST_BUNDLED_DESCRIPTION,
+                when_to_use: None,
+                argument_hint: None,
+                allowed_tools: &[],
+                model: None,
+                disable_model_invocation: false,
+                user_invocable: true,
+                context: None,
+                agent: None,
+                files: &[],
+                content: "bundled probe body\n",
+            });
+        });
+    }
 
     struct DummyProvider;
 
@@ -98,6 +126,81 @@ mod tests {
         fs::write(skill_dir.join("SKILL.md"), "---\ndescription: test skill\n---\n").unwrap();
     }
 
+    fn write_skill_with_content(project_root: &std::path::Path, name: &str, description: &str, body: &str) {
+        let skill_dir = project_root.join(".aionrs").join("skills").join(name);
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\ndescription: {description}\n---\n\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    fn write_legacy_command(workspace: &std::path::Path, name: &str) {
+        let command_dir = workspace.join(".aionrs").join("commands").join(name);
+        fs::create_dir_all(&command_dir).unwrap();
+        fs::write(
+            command_dir.join("SKILL.md"),
+            "---\ndescription: legacy test command\n---\n",
+        )
+        .unwrap();
+    }
+
+    struct MockMcpTransport {
+        responses: Mutex<Vec<Value>>,
+    }
+
+    impl MockMcpTransport {
+        fn new(responses: Vec<Value>) -> Self {
+            Self {
+                responses: Mutex::new(responses),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl McpTransport for MockMcpTransport {
+        async fn request(&self, _req: &JsonRpcRequest) -> Result<JsonRpcResponse, McpError> {
+            let mut responses = self.responses.lock().unwrap();
+            let result = if responses.is_empty() {
+                json!(null)
+            } else {
+                responses.remove(0)
+            };
+            Ok(JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: Some(1),
+                result: Some(result),
+                error: None,
+            })
+        }
+
+        async fn notify(&self, _req: &JsonRpcRequest) -> Result<(), McpError> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<(), McpError> {
+            Ok(())
+        }
+    }
+
+    fn mock_mcp_manager_with_skill(skill_name: &str) -> McpManager {
+        let uri = format!("skill://{skill_name}");
+        let list_response = json!({"resources": [{"uri": uri}]});
+        let read_response = json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/plain",
+                "text": format!("---\ndescription: mcp probe skill\n---\n# {skill_name}\n"),
+            }]
+        });
+        McpManager::new_for_test(vec![(
+            "mcp-probe",
+            true,
+            Box::new(MockMcpTransport::new(vec![list_response, read_response])),
+        )])
+    }
+
     #[tokio::test]
     async fn isolated_skill_dirs_excludes_workspace_skills() {
         let workspace = tempfile::TempDir::new().unwrap();
@@ -118,6 +221,225 @@ mod tests {
 
         assert!(names.iter().any(|name| name == "isolated-only"));
         assert!(!names.iter().any(|name| name == "workspace-only"));
+    }
+
+    #[tokio::test]
+    async fn isolated_skill_dirs_excludes_project_legacy_and_mcp_skills() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let isolated_root = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(workspace.path().join(".git")).unwrap();
+        write_skill(workspace.path(), "p5-513-workspace-skill");
+        write_legacy_command(workspace.path(), "p5-513-legacy-command");
+        write_skill(isolated_root.path(), "p5-513-isolated-skill");
+        let mcp = mock_mcp_manager_with_skill("p5-513-mcp-skill");
+
+        // Control: default discovery sees the workspace, legacy command and MCP skill.
+        let control = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink));
+        let control_names: Vec<String> = control
+            .load_skills(workspace.path(), Some(&mcp))
+            .await
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        for expected in [
+            "p5-513-workspace-skill",
+            "p5-513-legacy-command",
+            "mcp-probe:p5-513-mcp-skill",
+        ] {
+            assert!(
+                control_names.iter().any(|name| name == expected),
+                "non-isolated discovery must include {expected}: {control_names:?}"
+            );
+        }
+
+        // Isolated: only the explicit root and bundled skills remain.
+        let isolated = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .isolated_skill_dirs(vec![isolated_root.path().to_path_buf()]);
+        let isolated_names: Vec<String> = isolated
+            .load_skills(workspace.path(), Some(&mcp))
+            .await
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert!(
+            isolated_names.iter().any(|name| name == "p5-513-isolated-skill"),
+            "explicit isolated skill must load: {isolated_names:?}"
+        );
+        assert!(
+            isolated_names.iter().any(|name| name == TEST_BUNDLED_SKILL),
+            "bundled skill must remain available in isolated mode: {isolated_names:?}"
+        );
+        for excluded in [
+            "p5-513-workspace-skill",
+            "p5-513-legacy-command",
+            "mcp-probe:p5-513-mcp-skill",
+        ] {
+            assert!(
+                !isolated_names.iter().any(|name| name == excluded),
+                "isolated mode must exclude {excluded}: {isolated_names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_skill_dirs_keeps_bundled_priority_on_name_collision() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let isolated_root = tempfile::TempDir::new().unwrap();
+        write_skill_with_content(
+            isolated_root.path(),
+            TEST_BUNDLED_SKILL,
+            "isolated shadow attempt",
+            "isolated shadow body",
+        );
+        write_skill(isolated_root.path(), "p5-513-unique-skill");
+
+        let bootstrap = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .isolated_skill_dirs(vec![isolated_root.path().to_path_buf()]);
+        let skills = bootstrap.load_skills(workspace.path(), None).await;
+        let collisions: Vec<_> = skills.iter().filter(|skill| skill.name == TEST_BUNDLED_SKILL).collect();
+        assert_eq!(collisions.len(), 1, "bundled collision must be deduplicated");
+        assert_eq!(collisions[0].source, SkillSource::Bundled);
+        assert_eq!(collisions[0].description, TEST_BUNDLED_DESCRIPTION);
+        assert!(
+            !collisions[0].content.contains("isolated shadow body"),
+            "bundled skill must win over an isolated skill with the same name"
+        );
+        assert!(skills.iter().any(|skill| skill.name == "p5-513-unique-skill"));
+    }
+
+    #[tokio::test]
+    async fn isolated_skill_dirs_without_aionrs_skills_layout_yields_only_bundled() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let isolated_root = tempfile::TempDir::new().unwrap();
+        // View-style layout ({root}/skills/{name}/SKILL.md) is not a project root
+        // for isolated_skill_dirs, which expects {root}/.aionrs/skills.
+        let view_skill_dir = isolated_root.path().join("skills").join("p5-513-view-skill");
+        fs::create_dir_all(&view_skill_dir).unwrap();
+        fs::write(view_skill_dir.join("SKILL.md"), "---\ndescription: view skill\n---\n").unwrap();
+
+        let bootstrap = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .isolated_skill_dirs(vec![
+                isolated_root.path().to_path_buf(),
+                isolated_root.path().join("missing-root"),
+            ]);
+        let skills = bootstrap.load_skills(workspace.path(), None).await;
+        let names: Vec<_> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert!(
+            names.contains(&TEST_BUNDLED_SKILL),
+            "bundled skill must still be discovered: {names:?}"
+        );
+        assert!(
+            !names.contains(&"p5-513-view-skill"),
+            "a plain skills/ root is not interpreted as .aionrs/skills: {names:?}"
+        );
+        assert!(
+            skills.iter().all(|skill| skill.source == SkillSource::Bundled),
+            "missing .aionrs/skills must contribute no isolated skills: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_skill_dirs_load_multiple_roots_and_first_root_wins_name_collision() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root_a = tempfile::TempDir::new().unwrap();
+        let root_b = tempfile::TempDir::new().unwrap();
+        write_skill(root_a.path(), "p5-513-root-a");
+        write_skill(root_b.path(), "p5-513-root-b");
+        write_skill_with_content(root_a.path(), "p5-513-shared", "from root a", "body root a");
+        write_skill_with_content(root_b.path(), "p5-513-shared", "from root b", "body root b");
+
+        let bootstrap = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .isolated_skill_dirs(vec![root_a.path().to_path_buf(), root_b.path().to_path_buf()]);
+        let skills = bootstrap.load_skills(workspace.path(), None).await;
+        let names: Vec<_> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert!(names.contains(&"p5-513-root-a"), "{names:?}");
+        assert!(names.contains(&"p5-513-root-b"), "{names:?}");
+        let shared: Vec<_> = skills.iter().filter(|skill| skill.name == "p5-513-shared").collect();
+        assert_eq!(shared.len(), 1, "same-named isolated skills must be deduplicated");
+        assert_eq!(shared[0].description, "from root a");
+        assert_eq!(shared[0].source, SkillSource::Project);
+    }
+
+    #[tokio::test]
+    async fn isolated_skill_dirs_with_deny_policy_still_skips_skill_tool() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let isolated_root = tempfile::TempDir::new().unwrap();
+        write_skill(isolated_root.path(), "p5-513-deny-probe");
+
+        let bootstrap = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .isolated_skill_dirs(vec![isolated_root.path().to_path_buf()])
+            .tool_policy(ToolPolicy::deny(["Skill"]));
+        let loaded = bootstrap.load_skills(workspace.path(), None).await;
+        assert!(
+            loaded.iter().any(|skill| skill.name == "p5-513-deny-probe"),
+            "isolated skills should still load before registration filtering"
+        );
+        let built = bootstrap.build().await.expect("deny build should succeed");
+        let names = built.engine.tool_names();
+        assert!(
+            !names.iter().any(|name| name == "Skill"),
+            "Deny([\"Skill\"]) must skip Skill registration even with isolated skills: {names:?}"
+        );
+        assert!(names.iter().any(|name| name == "Spawn"), "{names:?}");
+        assert!(names.iter().any(|name| name == "Read"), "{names:?}");
+
+        // Control: the same isolated fixture without Deny registers Skill.
+        let control = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .isolated_skill_dirs(vec![isolated_root.path().to_path_buf()])
+            .build()
+            .await
+            .expect("control build should succeed");
+        assert!(
+            control.engine.tool_names().iter().any(|name| name == "Skill"),
+            "control build must register Skill: {:?}",
+            control.engine.tool_names()
+        );
+    }
+
+    #[tokio::test]
+    async fn default_and_extra_skill_dirs_keep_non_isolated_discovery() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let extra_root = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(workspace.path().join(".git")).unwrap();
+        write_skill(workspace.path(), "p5-513-default-workspace");
+        write_skill(extra_root.path(), "p5-513-default-extra");
+
+        let with_extra = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .extra_skill_dirs(vec![extra_root.path().to_path_buf()]);
+        let names: Vec<_> = with_extra
+            .load_skills(workspace.path(), None)
+            .await
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert!(names.iter().any(|name| name == "p5-513-default-workspace"), "{names:?}");
+        assert!(names.iter().any(|name| name == "p5-513-default-extra"), "{names:?}");
+
+        // Default constructor (isolate_skill_dirs = false) still discovers project skills.
+        let default_bootstrap =
+            AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink));
+        let default_names: Vec<_> = default_bootstrap
+            .load_skills(workspace.path(), None)
+            .await
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert!(
+            default_names.iter().any(|name| name == "p5-513-default-workspace"),
+            "{default_names:?}"
+        );
+        assert!(
+            default_names.iter().any(|name| name == TEST_BUNDLED_SKILL),
+            "{default_names:?}"
+        );
     }
 
     #[test]
