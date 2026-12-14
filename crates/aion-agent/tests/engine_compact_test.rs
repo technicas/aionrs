@@ -546,11 +546,26 @@ async fn tc_2_6_02_micro_before_auto_execution_order() {
         })
         .count();
 
-    // 7 tool results total, keep_recent=3 → 4 cleared by micro
-    // before auto received the messages.
+    // 8 tool results total (7 consumed + the latest protected round),
+    // keep_recent=3 → 4 cleared by micro before auto received the messages.
     assert_eq!(
         cleared_count, 4,
         "microcompact should have cleared 4 tool results before autocompact ran"
+    );
+
+    // The latest protected ToolResult must reach autocompact untouched.
+    let last_tool_result = msgs
+        .iter()
+        .rev()
+        .flat_map(|m| m.content.iter().rev())
+        .find_map(|b| match b {
+            aion_types::message::ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .expect("should have at least one tool result");
+    assert_eq!(
+        last_tool_result, "tool output data",
+        "the latest tool result must not be cleared by microcompact"
     );
 }
 

@@ -197,9 +197,10 @@ mod tests {
 
     #[test]
     fn count_trigger_silent_at_threshold() {
-        // keep_recent=3, threshold=6.  Create exactly 6 results.
+        // keep_recent=3, threshold=6. Seven results with the latest round
+        // protected leave 6 consumed results, exactly at the threshold (not >).
         let mut msgs = Vec::new();
-        for i in 0..6 {
+        for i in 0..7 {
             let id = format!("t{i}");
             msgs.push(assistant_msg(vec![tool_use_block(&id, "Read")]));
             msgs.push(user_msg(vec![tool_result_block(&id, "data")]));
@@ -238,6 +239,133 @@ mod tests {
         }
         let msgs = vec![assistant_msg(tool_uses), user_msg(tool_results)];
         assert!(!count_trigger(&msgs, &config));
+    }
+
+    #[test]
+    fn count_trigger_mixed_boundary_with_large_protected_round() {
+        // Protected results must neither count toward the threshold nor mask
+        // the exact consumed-results boundary (trigger is `count > keep * 2`).
+        let build = |consumed: usize, protected: usize| {
+            let mut msgs = Vec::new();
+            for i in 0..consumed {
+                let id = format!("h{i}");
+                msgs.push(assistant_msg(vec![tool_use_block(&id, "Read")]));
+                msgs.push(user_msg(vec![tool_result_block(&id, "history")]));
+            }
+            let uses: Vec<ContentBlock> = (0..protected)
+                .map(|i| tool_use_block(&format!("p{i}"), "ExecCommand"))
+                .collect();
+            let results: Vec<ContentBlock> = (0..protected)
+                .map(|i| tool_result_block(&format!("p{i}"), "current"))
+                .collect();
+            msgs.push(assistant_msg(uses));
+            msgs.push(user_msg(results));
+            msgs
+        };
+
+        let keep5 = CompactConfig {
+            micro_keep_recent: 5,
+            ..default_config()
+        };
+        assert!(!count_trigger(&build(10, 10), &keep5)); // 10 == 5 * 2
+        assert!(count_trigger(&build(11, 10), &keep5)); // 11 > 5 * 2
+
+        // Same boundary with keep=3 (threshold 6): the 6/7 split requested by
+        // the review, plus a large protected round that must not inflate count.
+        let keep3 = CompactConfig {
+            micro_keep_recent: 3,
+            ..default_config()
+        };
+        assert!(!count_trigger(&build(6, 10), &keep3)); // 6 == 3 * 2
+        assert!(count_trigger(&build(7, 10), &keep3)); // 7 > 3 * 2
+    }
+
+    #[test]
+    fn protects_mixed_compactable_and_non_compactable_tool_use_batch() {
+        let mut msgs = vec![
+            assistant_msg(vec![tool_use_block("t0", "Read")]),
+            user_msg(vec![tool_result_block("t0", "old-0")]),
+            assistant_msg(vec![tool_use_block("t1", "Read")]),
+            user_msg(vec![tool_result_block("t1", "old-1")]),
+            assistant_msg(vec![
+                tool_use_block("p-read", "Read"),
+                tool_use_block("p-skill", "Skill"),
+            ]),
+            user_msg(vec![
+                tool_result_block("p-read", "current-read"),
+                tool_result_block("p-skill", "current-skill"),
+            ]),
+        ];
+        let config = CompactConfig {
+            micro_keep_recent: 1,
+            compactable_tools: vec!["Read".into(), "ExecCommand".into()],
+            ..default_config()
+        };
+
+        let result = microcompact(&mut msgs, &config);
+        assert_eq!(result.cleared_count, 1);
+        assert_eq!(result.estimated_tokens_freed, "old-0".len() / 4);
+        // Only t0 is cleared; t1 stays within keep=1.
+        match &msgs[1].content[0] {
+            ContentBlock::ToolResult { content, .. } => assert_eq!(content, CLEARED_TOOL_RESULT),
+            _ => panic!("expected ToolResult"),
+        }
+        match &msgs[3].content[0] {
+            ContentBlock::ToolResult { content, .. } => assert_eq!(content, "old-1"),
+            _ => panic!("expected ToolResult"),
+        }
+        // Both members of the latest batch are preserved: compactable one is
+        // protected, non-compactable one is skipped by tool filter.
+        match &msgs[5].content[0] {
+            ContentBlock::ToolResult { content, .. } => assert_eq!(content, "current-read"),
+            _ => panic!("expected ToolResult"),
+        }
+        match &msgs[5].content[1] {
+            ContentBlock::ToolResult { content, .. } => assert_eq!(content, "current-skill"),
+            _ => panic!("expected ToolResult"),
+        }
+    }
+
+    #[test]
+    fn time_trigger_still_protects_unconsumed_tool_round() {
+        let old_ts = Utc::now() - Duration::seconds(7200);
+        let mut msgs = vec![
+            assistant_msg(vec![tool_use_block("t0", "Read")]),
+            user_msg(vec![tool_result_block("t0", "old-0")]),
+            assistant_msg(vec![tool_use_block("t1", "Read")]),
+            user_msg(vec![tool_result_block("t1", "old-1")]),
+            assistant_msg_at(vec![tool_use_block("current", "Read")], old_ts),
+            user_msg(vec![tool_result_block("current", "current-data")]),
+        ];
+        let config = CompactConfig {
+            micro_enabled: true,
+            micro_gap_seconds: 3600,
+            micro_keep_recent: 1,
+            ..default_config()
+        };
+
+        // Only the time trigger fires: 2 consumed results are not > 1 * 2.
+        assert!(time_trigger(&msgs, &config));
+        assert!(!count_trigger(&msgs, &config));
+        assert!(should_microcompact(&msgs, &config));
+
+        let result = microcompact(&mut msgs, &config);
+        // Even with an old timestamp on the latest assistant, its tool batch
+        // is unconsumed and must survive; of the consumed results keep 1.
+        assert_eq!(result.cleared_count, 1);
+        assert_eq!(result.estimated_tokens_freed, "old-0".len() / 4);
+        match &msgs[1].content[0] {
+            ContentBlock::ToolResult { content, .. } => assert_eq!(content, CLEARED_TOOL_RESULT),
+            _ => panic!("expected ToolResult"),
+        }
+        match &msgs[3].content[0] {
+            ContentBlock::ToolResult { content, .. } => assert_eq!(content, "old-1"),
+            _ => panic!("expected ToolResult"),
+        }
+        match &msgs[5].content[0] {
+            ContentBlock::ToolResult { content, .. } => assert_eq!(content, "current-data"),
+            _ => panic!("expected ToolResult"),
+        }
     }
 
     #[test]

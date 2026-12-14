@@ -72,8 +72,10 @@ fn count_trigger(messages: &[Message], config: &CompactConfig) -> bool {
 
 /// Clear old tool result content in-place.
 ///
-/// Keeps the `config.micro_keep_recent` most recent compactable results
-/// (minimum 1) and replaces older ones with [`CLEARED_TOOL_RESULT`].
+/// Keeps the `config.micro_keep_recent` most recent compactable, unconsumed
+/// results (minimum 1) and replaces older ones with [`CLEARED_TOOL_RESULT`].
+/// Results belonging to the latest assistant tool batch are always protected:
+/// they are excluded from both the keep budget and the clear candidates.
 /// Already-cleared results are left untouched and do not count toward
 /// the keep budget.
 pub fn microcompact(messages: &mut [Message], config: &CompactConfig) -> MicrocompactResult {

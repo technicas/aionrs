@@ -291,10 +291,14 @@ fn tc_2_3_08_token_estimation() {
 #[test]
 fn tc_2_3_09_already_cleared_not_recounted() {
     let mut msgs = vec![
+        assistant(vec![tool_use("t0", "Read")]),
+        user(vec![tool_result("t0", CLEARED_TOOL_RESULT)]),
         assistant(vec![tool_use("t1", "Read")]),
-        user(vec![tool_result("t1", CLEARED_TOOL_RESULT)]),
+        user(vec![tool_result("t1", "live-data-t1")]),
         assistant(vec![tool_use("t2", "Read")]),
-        user(vec![tool_result("t2", "live-data")]),
+        user(vec![tool_result("t2", "live-data-t2")]),
+        assistant(vec![tool_use("t3", "ExecCommand")]),
+        user(vec![tool_result("t3", "current-data-t3")]),
     ];
     let config = CompactConfig {
         micro_keep_recent: 1,
@@ -302,9 +306,15 @@ fn tc_2_3_09_already_cleared_not_recounted() {
     };
 
     let result = microcompact(&mut msgs, &config);
-    // t1 already cleared, only t2 is compactable and is the most recent → keep.
-    assert_eq!(result.cleared_count, 0);
-    assert_eq!(result.estimated_tokens_freed, 0);
+    // t0 is already cleared, so it neither counts toward the keep budget nor
+    // gets re-cleared. t1 and t2 are live consumed results (len=2 > keep=1),
+    // so the oldest (t1) is cleared and t2 is kept. t3 is protected.
+    assert_eq!(result.cleared_count, 1);
+    assert_eq!(result.estimated_tokens_freed, "live-data-t1".len() / 4);
+    assert_eq!(get_tool_result_content(&msgs[1], 0), CLEARED_TOOL_RESULT);
+    assert_eq!(get_tool_result_content(&msgs[3], 0), CLEARED_TOOL_RESULT);
+    assert_eq!(get_tool_result_content(&msgs[5], 0), "live-data-t2");
+    assert_eq!(get_tool_result_content(&msgs[7], 0), "current-data-t3");
 }
 
 // ── TC-2.3-10: Empty message list ───────────────────────────────────────────
