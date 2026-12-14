@@ -139,6 +139,11 @@ impl AgentBootstrap {
     }
 
     /// Add extra directories to scan for skills.
+    ///
+    /// Shares the directory list with [`Self::isolated_skill_dirs`]: the last
+    /// call to either method wins for the directory list. This method does not
+    /// change whether discovery is isolated; if `isolated_skill_dirs` was
+    /// called earlier, isolation stays enabled and only the roots are replaced.
     pub fn extra_skill_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.extra_skill_dirs = dirs;
         self
@@ -148,6 +153,10 @@ impl AgentBootstrap {
     ///
     /// Each directory is interpreted as a project root containing
     /// `.aionrs/skills`.
+    ///
+    /// Shares the directory list with [`Self::extra_skill_dirs`]: this method
+    /// replaces any directories set earlier and enables isolation. A later
+    /// call to `extra_skill_dirs` replaces the roots but keeps isolation on.
     ///
     /// TODO(P5-509): hosts whose skill tree is a plain skills root (for
     /// example `{view}/skills/{name}/SKILL.md`) still need a `.aionrs/skills`

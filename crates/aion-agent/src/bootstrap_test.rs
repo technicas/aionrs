@@ -147,11 +147,11 @@ mod tests {
     }
 
     struct MockMcpTransport {
-        responses: Mutex<Vec<Value>>,
+        responses: Mutex<Vec<(&'static str, Value)>>,
     }
 
     impl MockMcpTransport {
-        fn new(responses: Vec<Value>) -> Self {
+        fn new(responses: Vec<(&'static str, Value)>) -> Self {
             Self {
                 responses: Mutex::new(responses),
             }
@@ -160,16 +160,23 @@ mod tests {
 
     #[async_trait]
     impl McpTransport for MockMcpTransport {
-        async fn request(&self, _req: &JsonRpcRequest) -> Result<JsonRpcResponse, McpError> {
-            let mut responses = self.responses.lock().unwrap();
-            let result = if responses.is_empty() {
-                json!(null)
-            } else {
+        async fn request(&self, req: &JsonRpcRequest) -> Result<JsonRpcResponse, McpError> {
+            let (expected_method, result) = {
+                let mut responses = self.responses.lock().unwrap();
+                if responses.is_empty() {
+                    return Err(McpError::Transport("unexpected extra MCP request".to_string()));
+                }
                 responses.remove(0)
             };
+            if req.method != expected_method {
+                return Err(McpError::Transport(format!(
+                    "unexpected MCP request method {} (expected {expected_method})",
+                    req.method
+                )));
+            }
             Ok(JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
-                id: Some(1),
+                id: req.id,
                 result: Some(result),
                 error: None,
             })
@@ -197,7 +204,10 @@ mod tests {
         McpManager::new_for_test(vec![(
             "mcp-probe",
             true,
-            Box::new(MockMcpTransport::new(vec![list_response, read_response])),
+            Box::new(MockMcpTransport::new(vec![
+                ("resources/list", list_response),
+                ("resources/read", read_response),
+            ])),
         )])
     }
 
@@ -253,11 +263,15 @@ mod tests {
             );
         }
 
-        // Isolated: only the explicit root and bundled skills remain.
+        // Isolated: only the explicit root and bundled skills remain. Use a
+        // fresh MCP manager so a regression that still loads MCP skills in
+        // isolated mode receives fresh responses and fails the assertion
+        // instead of seeing an already-drained mock.
+        let isolated_mcp = mock_mcp_manager_with_skill("p5-513-mcp-skill");
         let isolated = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
             .isolated_skill_dirs(vec![isolated_root.path().to_path_buf()]);
         let isolated_names: Vec<String> = isolated
-            .load_skills(workspace.path(), Some(&mcp))
+            .load_skills(workspace.path(), Some(&isolated_mcp))
             .await
             .into_iter()
             .map(|skill| skill.name)
@@ -439,6 +453,95 @@ mod tests {
         assert!(
             default_names.iter().any(|name| name == TEST_BUNDLED_SKILL),
             "{default_names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_and_extra_skill_dirs_share_roots_and_last_call_wins_while_isolation_persists() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(workspace.path().join(".git")).unwrap();
+        let root_a = tempfile::TempDir::new().unwrap();
+        let root_b = tempfile::TempDir::new().unwrap();
+        let root_c = tempfile::TempDir::new().unwrap();
+        write_skill(workspace.path(), "p5-547-workspace");
+        write_skill(root_a.path(), "p5-547-root-a");
+        write_skill(root_b.path(), "p5-547-root-b");
+        write_skill(root_c.path(), "p5-547-root-c");
+
+        // isolated_skill_dirs then extra_skill_dirs: roots become b, isolation stays on.
+        let extra_after_isolated =
+            AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+                .isolated_skill_dirs(vec![root_a.path().to_path_buf()])
+                .extra_skill_dirs(vec![root_b.path().to_path_buf()]);
+        let names: Vec<String> = extra_after_isolated
+            .load_skills(workspace.path(), None)
+            .await
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert!(names.iter().any(|name| name == "p5-547-root-b"), "{names:?}");
+        assert!(names.iter().any(|name| name == TEST_BUNDLED_SKILL), "{names:?}");
+        for excluded in ["p5-547-workspace", "p5-547-root-a"] {
+            assert!(
+                !names.iter().any(|name| name == excluded),
+                "excluded {excluded}: {names:?}"
+            );
+        }
+
+        // extra_skill_dirs then isolated_skill_dirs: roots become c, isolation turns on.
+        let isolated_after_extra =
+            AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+                .extra_skill_dirs(vec![root_b.path().to_path_buf()])
+                .isolated_skill_dirs(vec![root_c.path().to_path_buf()]);
+        let names: Vec<String> = isolated_after_extra
+            .load_skills(workspace.path(), None)
+            .await
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert!(names.iter().any(|name| name == "p5-547-root-c"), "{names:?}");
+        for excluded in ["p5-547-workspace", "p5-547-root-b"] {
+            assert!(
+                !names.iter().any(|name| name == excluded),
+                "excluded {excluded}: {names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_skill_dirs_build_registers_skill_tool_that_resolves_isolated_body() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let isolated_root = tempfile::TempDir::new().unwrap();
+        write_skill_with_content(
+            isolated_root.path(),
+            "p5-547-isolated-body",
+            "isolated body skill",
+            "isolated body payload",
+        );
+
+        let mut built = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .isolated_skill_dirs(vec![isolated_root.path().to_path_buf()])
+            .build()
+            .await
+            .expect("isolated build should succeed");
+        let tool = built
+            .engine
+            .registry_mut()
+            .get("Skill")
+            .expect("Skill tool should be registered");
+        let result = tool.execute(json!({"skill": "p5-547-isolated-body"})).await;
+        assert!(
+            !result.is_error,
+            "Skill tool should resolve isolated skill: {}",
+            result.content
+        );
+        assert!(
+            result.content.contains("isolated body payload"),
+            "Skill tool should return isolated skill body: {}",
+            result.content
         );
     }
 
