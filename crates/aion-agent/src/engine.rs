@@ -64,6 +64,14 @@ pub struct AgentResult {
 /// still available lets them recover, unlike the tool-less finalization path.
 const EMPTY_FINAL_RETRY_PROMPT: &str = "The previous response contained no visible answer text. Respond again now: provide the answer as visible text, or issue the intended tool call as a proper tool call. Do not leave the answer or tool calls inside reasoning.";
 
+/// Corrective prompt injected before the single tool-enabled retry that
+/// follows a MaxTokens truncation that produced no visible answer text and no
+/// tool calls (reasoning-only output spent the whole output budget). Entering
+/// the tool-less finalization turn directly made models explain that they were
+/// forbidden from calling tools and end without delivering the work; a normal
+/// turn with tools available lets them emit the intended tool call or answer.
+const MAX_TOKENS_REASONING_RETRY_PROMPT: &str = "The previous response hit the token limit while producing reasoning only, with no visible answer and no tool call. Continue the task now with tools available: issue the intended tool call as a proper tool call, or provide a concise visible answer. Do not put tool calls or the entire answer inside reasoning.";
+
 pub struct AgentEngine {
     // Provider request configuration.
     /// Shared LLM provider used to issue model requests.
@@ -549,6 +557,55 @@ impl AgentEngine {
                     });
                 }
                 TurnOutcome::Truncated(outcome) => {
+                    let has_visible_text = !outcome.assistant_text.trim().is_empty();
+                    if !has_visible_text {
+                        // Reasoning-only truncation (BUG-168): no visible answer
+                        // and no tool call, so going straight to the tool-less
+                        // finalization turn makes the model explain why it did
+                        // not use tools and end empty-handed. Retry once as a
+                        // normal turn with tools available, mirroring the
+                        // EmptyFinal recovery path.
+                        let retry_allowed = guards.allow_max_tokens_reasoning_retry();
+                        warn!(
+                            target: "aion_agent",
+                            stop_reason = ?outcome.stop_reason,
+                            assistant_text_bytes = outcome.assistant_text.len(),
+                            thinking_text_bytes = outcome.thinking_text.len(),
+                            tool_call_count = outcome.tool_calls.len(),
+                            retried = !retry_allowed,
+                            "provider turn hit the token limit with reasoning only"
+                        );
+                        if retry_allowed {
+                            info!(
+                                target: "aion_agent",
+                                turns = guards.counted_turns(),
+                                assistant_text_bytes = outcome.assistant_text.len(),
+                                thinking_text_bytes = outcome.thinking_text.len(),
+                                tool_call_count = outcome.tool_calls.len(),
+                                "retrying a reasoning-only max-tokens turn once with tools enabled"
+                            );
+                            let retry_blocks = vec![ContentBlock::Text {
+                                text: MAX_TOKENS_REASONING_RETRY_PROMPT.to_string(),
+                            }];
+                            self.record_local_context_addition(estimate_content_tokens(&retry_blocks));
+                            self.push_history(Role::User, retry_blocks);
+                            self.save_session();
+                            continue;
+                        }
+                        // Retry spent: fall through to the tool-less
+                        // finalization turn. The reasoning-only assistant turn
+                        // is not persisted (same as the EmptyFinal retry path):
+                        // replaying a full reasoning dump adds no deliverable
+                        // and would re-fill the context window.
+                        return self
+                            .finalize_once(
+                                FinalizationReason::MaxTokens,
+                                String::new(),
+                                guards.counted_turns(),
+                                StopReason::MaxTokens,
+                            )
+                            .await;
+                    }
                     let assistant_content = build_assistant_content(&outcome);
                     self.push_history(Role::Assistant, assistant_content);
                     self.save_session();

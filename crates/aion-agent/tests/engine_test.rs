@@ -623,6 +623,175 @@ async fn empty_final_falls_back_after_one_empty_retry() {
 }
 
 #[tokio::test]
+async fn max_tokens_reasoning_only_retries_once_with_tools_enabled() {
+    // BUG-168: a turn whose entire output budget was reasoning (MaxTokens,
+    // empty visible text, no tool call) must retry as a normal turn with tools
+    // available instead of going straight to the tool-less finalization turn.
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![
+        vec![
+            LlmEvent::ThinkingDelta("reasoning that consumed the whole output budget".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::MaxTokens,
+                usage: TokenUsage::default(),
+            },
+        ],
+        vec![
+            LlmEvent::ToolUse {
+                id: "call-1".to_string(),
+                name: "mock_tool".to_string(),
+                input: json!({}),
+                extra: None,
+            },
+            LlmEvent::Done {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ],
+        vec![
+            LlmEvent::TextDelta("Recovered answer".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ],
+    ]));
+    let requests = provider.requests();
+
+    let config = test_config();
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(MockTool::new("mock_tool", "tool output", false)));
+    let output = silent_output();
+
+    let mut engine = AgentEngine::new_with_provider(provider, config, registry, output, std::env::temp_dir());
+    let result = engine
+        .run("Implement the page", "")
+        .await
+        .expect("engine should succeed");
+
+    assert_eq!(result.text, "Recovered answer");
+    assert_eq!(result.stop_reason, StopReason::EndTurn);
+    assert_eq!(
+        result.turns, 3,
+        "initial truncated turn + tool-enabled retry + post-tool answer turn"
+    );
+
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[0].tool_count > 0, "normal request should include tools");
+    assert_eq!(
+        recorded[1].tool_count, 1,
+        "reasoning-only MaxTokens retry must keep tools available"
+    );
+    let retry_message = recorded[1]
+        .messages
+        .last()
+        .expect("retry request should include the continuation prompt");
+    assert_eq!(retry_message.role, Role::User);
+    assert!(
+        matches!(
+            &retry_message.content[..],
+            [ContentBlock::Text { text }]
+                if text.contains("token limit while producing reasoning only")
+                    && text.contains("tools available")
+        ),
+        "reasoning-only retry prompt should ask to continue with tools"
+    );
+    assert!(
+        !matches!(
+            &retry_message.content[..],
+            [ContentBlock::Text { text }] if text.contains("Do not call any tools")
+        ),
+        "the tool-enabled retry must not carry the tool-less finalization prompt"
+    );
+    assert!(
+        !contains_empty_assistant_message(&recorded[1].messages),
+        "reasoning-only assistant turn must not be persisted as empty assistant content"
+    );
+}
+
+#[tokio::test]
+async fn max_tokens_reasoning_only_retry_is_bounded_to_one_attempt() {
+    // Two reasoning-only MaxTokens turns in a row: only the first gets the
+    // tool-enabled retry; the second falls back to the tool-less finalization
+    // turn (three provider requests total, no infinite retry loop).
+    let dir = tempdir().expect("tempdir should be created");
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![
+        vec![
+            LlmEvent::ThinkingDelta("first reasoning-only budget burn".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::MaxTokens,
+                usage: TokenUsage::default(),
+            },
+        ],
+        vec![
+            LlmEvent::ThinkingDelta("second reasoning-only budget burn".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::MaxTokens,
+                usage: TokenUsage::default(),
+            },
+        ],
+        vec![
+            LlmEvent::TextDelta("Final visible summary".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ],
+    ]));
+    let requests = provider.requests();
+
+    let mut config = test_config();
+    config.session.enabled = true;
+    config.session.directory = dir.path().to_string_lossy().into_owned();
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(MockTool::new("mock_tool", "tool output", false)));
+    let output = silent_output();
+
+    let mut engine = AgentEngine::new_with_provider(provider, config, registry, output, std::env::temp_dir());
+    engine
+        .init_session("test-provider", "/tmp", None)
+        .expect("init_session should succeed");
+    let result = engine
+        .run("Implement the page", "")
+        .await
+        .expect("engine should fall back successfully");
+
+    assert_eq!(result.text, "Final visible summary");
+    assert_eq!(result.stop_reason, StopReason::EndTurn);
+    assert_eq!(result.turns, 2, "truncated turn + one retry");
+
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[1].tool_count, 1, "the single retry keeps tools available");
+    assert_eq!(
+        recorded[2].tool_count, 0,
+        "after the retry is spent, finalization disables tools"
+    );
+    let finalization_message = recorded[2]
+        .messages
+        .last()
+        .expect("finalization request should include the control prompt");
+    assert!(
+        matches!(
+            &finalization_message.content[..],
+            [ContentBlock::Text { text }]
+                if text.contains("previous response was cut off")
+                    && text.contains("Do not call any tools")
+        ),
+        "the finalization turn should keep the existing MaxTokens prompt"
+    );
+    drop(recorded);
+
+    let session = SessionManager::new(dir.path().to_path_buf(), 10)
+        .load("latest")
+        .expect("session should be loadable");
+    assert!(
+        !contains_empty_assistant_message(&session.messages),
+        "reasoning-only assistant turns must not persist empty assistant content"
+    );
+}
+
+#[tokio::test]
 async fn max_tokens_continuation_does_not_increment_reported_turns() {
     let provider = Arc::new(MockLlmProvider::with_turns(vec![
         vec![

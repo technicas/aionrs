@@ -2524,6 +2524,17 @@ mod tests_loop_helpers {
     }
 
     #[test]
+    fn retry_guards_each_allow_exactly_one_attempt_per_run() {
+        let mut guards = TurnGuards::new(None, 3, DEFAULT_MAX_TOOL_CALL_FAILURE);
+        assert!(guards.allow_max_tokens_reasoning_retry());
+        assert!(!guards.allow_max_tokens_reasoning_retry());
+        // The empty-final retry budget is independent and also single-use.
+        assert!(guards.allow_empty_final_retry());
+        assert!(!guards.allow_empty_final_retry());
+        assert!(!guards.allow_max_tokens_reasoning_retry());
+    }
+
+    #[test]
     fn turn_kind_max_tokens_prompt_names_truncation() {
         let kind = TurnKind::Finalization(FinalizationReason::MaxTokens);
         let prompt = kind

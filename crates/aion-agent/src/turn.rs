@@ -137,6 +137,9 @@ pub(crate) struct TurnGuards {
     /// Whether the single tool-enabled retry after an empty final response
     /// has been spent for this run.
     empty_final_retried: bool,
+    /// Whether the single tool-enabled retry after a reasoning-only MaxTokens
+    /// truncation has been spent for this run.
+    max_tokens_reasoning_retried: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +205,7 @@ impl TurnGuards {
             tool_call_cycles: ToolCallCycleTracker::new(tool_failure_guards_enabled),
             tool_call_cycle_warning_emitted: false,
             empty_final_retried: false,
+            max_tokens_reasoning_retried: false,
         }
     }
 
@@ -213,6 +217,18 @@ impl TurnGuards {
             return false;
         }
         self.empty_final_retried = true;
+        true
+    }
+
+    /// Grant the single tool-enabled retry that follows a MaxTokens truncation
+    /// whose turn produced no visible answer text and no tool calls
+    /// (reasoning-only output exhausted the output budget). Returns `true` the
+    /// first time it is called in a run and `false` afterwards.
+    pub(crate) fn allow_max_tokens_reasoning_retry(&mut self) -> bool {
+        if self.max_tokens_reasoning_retried {
+            return false;
+        }
+        self.max_tokens_reasoning_retried = true;
         true
     }
 
