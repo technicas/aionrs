@@ -384,4 +384,99 @@ mod tests {
         assert_eq!(id1, 10, "first ID should be 10");
         assert_eq!(id2, 11, "second ID should be 11");
     }
+
+    #[tokio::test]
+    async fn read_resource_content_returns_text() {
+        let read_response = json!({
+            "contents": [{"uri": "doc://text", "mimeType": "text/plain", "text": "hello"}]
+        });
+        let manager = make_manager_with_servers(vec![(
+            "test-server",
+            true,
+            Box::new(MockTransport::new(vec![read_response])),
+        )]);
+
+        let result = manager
+            .read_resource_content("test-server", "doc://text")
+            .await
+            .unwrap();
+        assert_eq!(result, ResourceRead::Text("hello".to_string()));
+    }
+
+    #[tokio::test]
+    async fn read_resource_content_returns_binary_summary_for_blob() {
+        let read_response = json!({
+            "contents": [{
+                "uri": "doc://bin",
+                "mimeType": "application/octet-stream",
+                "blob": "aGVsbG8="
+            }]
+        });
+        let manager = make_manager_with_servers(vec![(
+            "test-server",
+            true,
+            Box::new(MockTransport::new(vec![read_response])),
+        )]);
+
+        let result = manager.read_resource_content("test-server", "doc://bin").await.unwrap();
+        assert_eq!(
+            result,
+            ResourceRead::Binary {
+                bytes: 5,
+                mime_type: Some("application/octet-stream".to_string())
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn read_resource_content_prefers_text_over_blob() {
+        let read_response = json!({
+            "contents": [
+                {"uri": "doc://mixed", "mimeType": "image/png", "blob": "aGVsbG8="},
+                {"uri": "doc://mixed", "text": "text wins"}
+            ]
+        });
+        let manager = make_manager_with_servers(vec![(
+            "test-server",
+            true,
+            Box::new(MockTransport::new(vec![read_response])),
+        )]);
+
+        let result = manager
+            .read_resource_content("test-server", "doc://mixed")
+            .await
+            .unwrap();
+        assert_eq!(result, ResourceRead::Text("text wins".to_string()));
+    }
+
+    #[tokio::test]
+    async fn read_resource_content_without_text_or_blob_errors() {
+        let read_response = json!({"contents": [{"uri": "doc://empty"}]});
+        let manager = make_manager_with_servers(vec![(
+            "test-server",
+            true,
+            Box::new(MockTransport::new(vec![read_response])),
+        )]);
+
+        let error = manager
+            .read_resource_content("test-server", "doc://empty")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no text or blob content"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn read_resource_keeps_error_for_blob_only() {
+        let read_response = json!({
+            "contents": [{"uri": "doc://bin", "mimeType": "image/png", "blob": "aGVsbG8="}]
+        });
+        let manager = make_manager_with_servers(vec![(
+            "test-server",
+            true,
+            Box::new(MockTransport::new(vec![read_response])),
+        )]);
+
+        let error = manager.read_resource("test-server", "doc://bin").await.unwrap_err();
+        assert!(error.to_string().contains("No text content in resource"), "{error}");
+    }
 }

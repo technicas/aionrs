@@ -6,6 +6,9 @@ use std::sync::{Arc, RwLock};
 use aion_config::config::{Config, McpServerConfig};
 use aion_config::shell::{ResolvedShell, resolve_shell_config};
 use aion_mcp::manager::McpManager;
+use aion_mcp::resources_tools::{
+    LIST_MCP_RESOURCES_TOOL_NAME, ListMcpResourcesTool, READ_MCP_RESOURCE_TOOL_NAME, ReadMcpResourceTool,
+};
 use aion_mcp::tool_proxy::register_mcp_tools;
 use aion_memory::paths::{ENTRYPOINT_NAME, auto_memory_dir, ensure_memory_dir};
 use aion_protocol::{PlanApprovalManager, QuestionManager};
@@ -367,7 +370,11 @@ impl AgentBootstrap {
             }
         };
 
-        register_mcp_tools(registry, &manager, builtin_names, &server_configs);
+        register_mcp_resource_tools(registry, &manager);
+        let mut reserved_names = builtin_names.to_vec();
+        reserved_names.push(LIST_MCP_RESOURCES_TOOL_NAME.to_owned());
+        reserved_names.push(READ_MCP_RESOURCE_TOOL_NAME.to_owned());
+        register_mcp_tools(registry, &manager, &reserved_names, &server_configs);
 
         McpBootstrap {
             manager: Some(Arc::clone(&manager)),
@@ -534,3 +541,10 @@ impl AgentBootstrap {
 #[cfg(test)]
 #[path = "bootstrap_test.rs"]
 mod bootstrap_test;
+
+/// Register the built-in MCP resource tools. Their names are reserved against
+/// MCP server tool collisions (same list passed to `register_mcp_tools`).
+fn register_mcp_resource_tools(registry: &mut ToolRegistry, manager: &Arc<McpManager>) {
+    registry.register(Box::new(ListMcpResourcesTool::new(Arc::clone(manager))));
+    registry.register(Box::new(ReadMcpResourceTool::new(Arc::clone(manager))));
+}

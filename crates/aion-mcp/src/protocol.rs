@@ -156,6 +156,9 @@ pub struct ResourceContent {
     /// Text content — None for blob resources (binary); skill resources are always text
     #[serde(default)]
     pub text: Option<String>,
+    /// Base64-encoded binary content for blob resources (MCP `blob` field)
+    #[serde(default)]
+    pub blob: Option<String>,
 }
 
 #[cfg(test)]

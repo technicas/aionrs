@@ -18,6 +18,29 @@ use super::transport::{McpError, McpTransport};
 
 const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 30_000;
 
+/// Result of reading one MCP resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceRead {
+    /// Text resource content.
+    Text(String),
+    /// Binary resource: decoded byte count and optional MIME type (content is
+    /// never returned to the model).
+    Binary { bytes: usize, mime_type: Option<String> },
+}
+
+/// Estimate decoded byte length from a base64 payload (ignoring whitespace).
+fn estimate_base64_decoded_len(blob: &str) -> usize {
+    let filtered: Vec<u8> = blob.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let padding = filtered.iter().rev().take_while(|b| **b == b'=').count();
+    let data = filtered.len().saturating_sub(padding);
+    (data / 4) * 3
+        + match data % 4 {
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        }
+}
+
 /// A connected MCP server with its discovered tools and capabilities
 struct McpServer {
     #[allow(dead_code)]
@@ -312,6 +335,16 @@ impl McpManager {
 
     /// Read a single resource by URI from a server. Returns the text content.
     pub async fn read_resource(&self, server_name: &str, uri: &str) -> Result<String, McpError> {
+        match self.read_resource_content(server_name, uri).await? {
+            ResourceRead::Text(text) => Ok(text),
+            ResourceRead::Binary { .. } => Err(McpError::Transport(format!("No text content in resource '{}'", uri))),
+        }
+    }
+
+    /// Read a single resource by URI, returning text or a binary summary.
+    ///
+    /// Text content wins over binary content when a response carries both.
+    pub async fn read_resource_content(&self, server_name: &str, uri: &str) -> Result<ResourceRead, McpError> {
         let server = self
             .servers
             .get(server_name)
@@ -328,12 +361,21 @@ impl McpManager {
         let read_result: ResourcesReadResult = serde_json::from_value(result_value)
             .map_err(|e| McpError::Transport(format!("Failed to parse resources/read: {}", e)))?;
 
-        // Return the first text content found
-        read_result
-            .contents
-            .into_iter()
-            .find_map(|c| c.text)
-            .ok_or_else(|| McpError::Transport(format!("No text content in resource '{}'", uri)))
+        let mut binary: Option<ResourceRead> = None;
+        for content in read_result.contents {
+            if let Some(text) = content.text {
+                return Ok(ResourceRead::Text(text));
+            }
+            if binary.is_none()
+                && let Some(blob) = content.blob
+            {
+                binary = Some(ResourceRead::Binary {
+                    bytes: estimate_base64_decoded_len(&blob),
+                    mime_type: content.mime_type.clone(),
+                });
+            }
+        }
+        binary.ok_or_else(|| McpError::Transport(format!("resource '{}' has no text or blob content", uri)))
     }
 
     /// Gracefully shutdown all servers

@@ -252,4 +252,22 @@ mod tests {
         assert!(result.contents[0].text.is_none());
         assert_eq!(result.contents[1].text.as_deref(), Some("actual content"));
     }
+
+    #[test]
+    fn tc_1_9_resource_content_blob_field() {
+        let json_str = r#"{"uri": "doc://binary", "mimeType": "image/png", "blob": "aGVsbG8="}"#;
+        let content: ResourceContent = serde_json::from_str(json_str).unwrap();
+
+        assert_eq!(content.uri, "doc://binary");
+        assert_eq!(content.mime_type.as_deref(), Some("image/png"));
+        assert!(content.text.is_none());
+        assert_eq!(content.blob.as_deref(), Some("aGVsbG8="));
+    }
+
+    #[test]
+    fn tc_1_10_resource_content_blob_defaults_to_none() {
+        let json_str = r#"{"uri": "doc://text", "text": "hello"}"#;
+        let content: ResourceContent = serde_json::from_str(json_str).unwrap();
+        assert!(content.blob.is_none());
+    }
 }

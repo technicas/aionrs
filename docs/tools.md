@@ -12,12 +12,14 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 | **BashOutput** | Read/wait for output of a background ExecCommand task | No |
 | **KillShell** | Terminate a background ExecCommand task | No |
 | **ListBackgroundTasks** | List background tasks and their status | Yes |
-| **Grep** | Regex search file contents (via ripgrep) | Yes |
-| **Glob** | Find files by pattern matching | Yes |
+| **Grep** | Regex search file contents (via ripgrep): output modes, context, multiline, type, head_limit | Yes |
+| **Glob** | Find files by pattern matching (hidden/ignore/limit, mtime-sorted) | Yes |
 | **ViewImage** | Load a local JPEG, PNG, GIF, or WebP image for model inspection | Yes |
 | **TodoWrite** | Record the task list as a full-snapshot todo update | Yes |
 | **Memory** | Read, list, write, or delete persistent memory files (maintains `MEMORY.md`) | No (read/list yes) |
 | **AskUserQuestion** | Ask the user structured multiple-choice / free-text questions (host-injected only) | No |
+| **ListMcpResources** | List resources exposed by connected MCP servers (deferred, registered with MCP) | Yes |
+| **ReadMcpResource** | Read one MCP resource by server + URI (deferred, registered with MCP) | Yes |
 | **Spawn** | Spawn sub-agents for parallel tasks | No |
 | **ToolSearch** | Load schemas for deferred tools | Yes |
 
@@ -123,17 +125,41 @@ elapsed time, command summary and output file path.
 
 Search file contents with regular expressions.
 
-- Uses `rg` (ripgrep) when available, falls back to `grep -rn`
-- Supports glob filtering and case-insensitive search
-- Results limited to 250 lines
+- Uses `rg` (ripgrep) when available; falls back to `grep -rn` / `findstr`
+- Existing parameters: `pattern` (required), `path` (default cwd), `glob`,
+  `case_insensitive`
+- New parameters:
+  - `output_mode`: `content` (default, `path:line:text`), `files_with_matches`
+    (`rg -l`), or `count` (`rg -c`, `path:count` per file)
+  - `context`: lines before/after each match, clamped to 0–20 (`rg -C`; content mode only)
+  - `multiline`: enable `rg -U` cross-line matching (`.` needs `(?s)` to cross newlines)
+  - `head_limit`: maximum result lines (default 250, clamped to 1–1000; `0` =
+    unlimited, still bounded by the 20,000-character output cap)
+  - `type`: ripgrep file type filter (e.g. `rust`), `rg --type`; requires ripgrep
+- Output is bounded to 20,000 characters; truncation appends a note such as
+  `[truncated: showing 250 of 1234 lines; raise head_limit or narrow the pattern]`
+  or `[truncated: output exceeded 20000 characters; ...]`
+- `context` / `head_limit` values outside range are clamped with a `[note: ...]` line
+- Fallback without `rg` (approximate): `content` keeps the existing behavior
+  (glob/context are ignored with notes); `files_with_matches` and `count` are
+  derived from `path:line:text` results; `multiline: true` and `type` return an
+  explicit error saying ripgrep is required
 
 ## Glob
 
 Find files matching a glob pattern.
 
 - Standard glob patterns (e.g., `**/*.rs`)
-- Results sorted by modification time (newest first)
-- Returns up to 100 files
+- `hidden`: dot-prefixed path segments are excluded by default; set `true` to
+  include them
+- `ignore`: array of glob patterns relative to the root (exclude-only, e.g.
+  `["target/**", "node_modules/**"]`, no `!` negation; slash-free patterns also
+  match file names)
+- `limit`: maximum files returned (default 100, range 1–1000)
+- Results are collected (up to a 20,000-file scan cap), sorted globally by
+  modification time (newest first), then truncated to `limit`; truncation adds
+  `[truncated: showing N of M files; ...]` / scan-cap notes
+- Only returns files, not directories
 
 ## ViewImage
 
@@ -196,6 +222,33 @@ interactive terminals and hosts without a question channel never see it.
   session history as a normal `tool_result`
 - `ToolPolicy::deny(["AskUserQuestion"])` hides and blocks it per session (e.g.
   IM channel sessions have no question card)
+
+## ListMcpResources
+
+List resources exposed by connected MCP servers (`resources/list`). Registered
+only when at least one MCP server is configured; deferred and read-only.
+
+- Optional `server` parameter filters to one server (unknown server is an error)
+- One line per resource: `server | uri | name | mime type | description`
+  (missing fields shown as `-`; descriptions truncated to 120 chars)
+- Per-server diagnostics: `[<server>] resources not supported`,
+  `[<server>] error: <McpError>`
+- Internal `skill://` resources are never listed; output is capped at 20,000 chars
+- Returns `No MCP resources found` when nothing is available
+
+## ReadMcpResource
+
+Read one resource from an MCP server (`resources/read`). Deferred and read-only.
+
+- Parameters: `server` and `uri` (required), `max_chars` (optional, default
+  20,000, clamped to 1,000–50,000)
+- Text resources are returned truncated with a note
+  `[truncated: N of M chars; ...]`
+- Binary (`blob`) resources return only `[binary resource: <mime>, <N> bytes]`
+  (base64 is never injected into the model context)
+- `skill://` URIs are rejected (`skill:// resources are internal ...`)
+- Unknown server / unsupported resources / protocol errors return explicit
+  diagnostic errors naming server and URI
 
 ## Spawn
 

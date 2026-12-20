@@ -831,3 +831,35 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod mcp_resource_tool_tests {
+    use std::sync::Arc;
+
+    use aion_mcp::manager::McpManager;
+    use aion_tools::registry::ToolRegistry;
+
+    use super::*;
+
+    #[test]
+    fn resource_tools_are_registered_deferred_info_and_policy_filterable() {
+        let manager = Arc::new(McpManager::new_for_test(vec![]));
+        let mut registry = ToolRegistry::new();
+        register_mcp_resource_tools(&mut registry, &manager);
+
+        let names = registry.tool_names();
+        assert!(names.iter().any(|name| name == "ListMcpResources"), "{names:?}");
+        assert!(names.iter().any(|name| name == "ReadMcpResource"), "{names:?}");
+
+        let defs = registry.to_tool_defs_filtered(|_| true);
+        for name in ["ListMcpResources", "ReadMcpResource"] {
+            let def = defs.iter().find(|def| def.name == name).expect("registered");
+            assert!(def.deferred, "{name} must be deferred");
+        }
+
+        let denied = ToolPolicy::deny(["ReadMcpResource"]);
+        let visible = registry.to_tool_defs_filtered(|tool| denied.allows(tool.name()));
+        assert!(!visible.iter().any(|def| def.name == "ReadMcpResource"));
+        assert!(visible.iter().any(|def| def.name == "ListMcpResources"));
+    }
+}

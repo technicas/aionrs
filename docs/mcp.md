@@ -83,6 +83,23 @@ Use `deferred = true` for MCP servers with many tools to keep the initial system
 - MCP tool names are used directly when there's no conflict
 - On conflict with built-in or other MCP tools, names are auto-prefixed: `mcp__{server}__{tool}`
 
+## MCP Resources
+
+When any MCP server is configured, two built-in deferred, read-only (`Info`)
+tools are registered so the model can inspect server resources:
+
+- `ListMcpResources` — lists resources across connected servers (optional
+  `server` filter), reports servers without the resources capability or with
+  request errors per server, and never lists internal `skill://` resources
+- `ReadMcpResource` — reads one resource by `server` + `uri`; text is truncated
+  (default 20,000 chars, `max_chars` 1,000–50,000), binary `blob` content is
+  summarized as `[binary resource: <mime>, <N> bytes]`, and `skill://` URIs are
+  rejected
+
+The tool names are reserved: an MCP server tool with the same name is
+auto-prefixed. `resources/templates/list`, resource subscriptions, and
+per-server resource opt-out are not implemented.
+
 ## Startup Flow
 
 1. Connect to all configured MCP servers
