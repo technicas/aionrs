@@ -74,7 +74,10 @@ pub(crate) async fn run(
     let mut cmd_rx = spawn_stdin_reader();
 
     let (dynamic_managers, mut pending_cmd) = match pre_message::run(&mut cmd_rx, &mut engine, &output, &writer).await {
-        PreMessageOutcome::Stop => return Ok(()),
+        PreMessageOutcome::Stop => {
+            result.subagent_manager.close_all_and_wait().await;
+            return Ok(());
+        }
         PreMessageOutcome::Continue {
             dynamic_managers,
             next_command,
@@ -119,6 +122,7 @@ pub(crate) async fn run(
     }
 
     engine.run_stop_hooks().await;
+    result.subagent_manager.close_all_and_wait().await;
     for mgr in &result.mcp_managers {
         mgr.shutdown().await;
     }

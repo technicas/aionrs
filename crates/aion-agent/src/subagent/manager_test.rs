@@ -1,0 +1,478 @@
+use std::time::Duration;
+
+use aion_config::config::Config;
+use aion_config::subagent::SubagentConfig as SubagentSettings;
+use aion_protocol::events::SubagentStatus;
+
+use super::super::test_support::{Script, fixture, task, test_config, wait_for_requests};
+use super::*;
+
+#[tokio::test]
+async fn background_spawn_runs_to_completed_and_emits_updates() {
+    let fx = fixture(vec![Script::Block], test_config());
+    let snapshot = fx
+        .manager
+        .start_background(task("worker", "summarize src/a"), Some("call_spawn".to_string()))
+        .unwrap();
+
+    assert!(snapshot.id.starts_with("sa_"), "unexpected id: {}", snapshot.id);
+    assert_eq!(snapshot.id.len(), "sa_".len() + 8);
+    assert_eq!(snapshot.name, "worker");
+    assert_eq!(snapshot.status, SubagentStatus::Running);
+
+    wait_for_requests(&fx.provider, 1).await;
+    let running = fx.manager.list(false);
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].id, snapshot.id);
+    assert_eq!(running[0].status, SubagentStatus::Running);
+
+    fx.provider.release_all();
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+    assert_eq!(done[0].result_text.as_deref(), Some("working released"));
+    assert_eq!(done[0].turns, 1);
+    assert_eq!(done[0].input_tokens, 20);
+    assert_eq!(done[0].output_tokens, 8);
+
+    let updates = fx.sink.updates();
+    let statuses: Vec<SubagentStatus> = updates.iter().map(|update| update.status).collect();
+    assert_eq!(statuses, vec![SubagentStatus::Running, SubagentStatus::Completed]);
+    assert_eq!(updates[0].subagent_id, snapshot.id);
+    assert_eq!(updates[0].parent_call_id.as_deref(), Some("call_spawn"));
+    assert_eq!(updates[0].description.as_deref(), Some("summarize src/a"));
+    assert_eq!(updates[1].turns, Some(1));
+    assert_eq!(updates[1].tokens_in, Some(20));
+    assert_eq!(updates[1].tokens_out, Some(8));
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn send_message_while_running_queues_next_turn_and_keeps_history() {
+    let fx = fixture(
+        vec![Script::Block, Script::Text("second reply".to_string())],
+        test_config(),
+    );
+    let snapshot = fx.manager.start_background(task("worker", "first task"), None).unwrap();
+    wait_for_requests(&fx.provider, 1).await;
+
+    assert_eq!(
+        fx.manager.send_message(&snapshot.id, "follow up").unwrap(),
+        SendOutcome::Queued
+    );
+
+    fx.provider.release_all();
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+    assert_eq!(done[0].result_text.as_deref(), Some("second reply"));
+    assert_eq!(done[0].turns, 2, "turns should accumulate across queued turns");
+
+    let requests = fx.provider.requests();
+    assert_eq!(requests.len(), 2);
+    let second = requests[1].all_text();
+    assert!(second.contains("first task"), "missing first prompt: {second}");
+    assert!(second.contains("working released"), "missing first reply: {second}");
+    assert!(second.contains("follow up"), "missing queued message: {second}");
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn send_message_to_completed_starts_new_turn_with_history() {
+    let fx = fixture(
+        vec![
+            Script::Text("first reply".to_string()),
+            Script::Text("second reply".to_string()),
+        ],
+        test_config(),
+    );
+    let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
+    let first = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(first[0].status, SubagentStatus::Completed);
+    assert_eq!(first[0].result_text.as_deref(), Some("first reply"));
+
+    assert_eq!(
+        fx.manager.send_message(&snapshot.id, "another thing").unwrap(),
+        SendOutcome::Resumed
+    );
+    let second = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(second[0].status, SubagentStatus::Completed);
+    assert_eq!(second[0].result_text.as_deref(), Some("second reply"));
+    assert_eq!(second[0].turns, 2);
+
+    let requests = fx.provider.requests();
+    assert_eq!(requests.len(), 2);
+    let text = requests[1].all_text();
+    assert!(text.contains("do work"), "missing original prompt: {text}");
+    assert!(text.contains("first reply"), "missing prior assistant reply: {text}");
+    assert!(text.contains("another thing"), "missing new message: {text}");
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn send_and_resume_reject_closed_unknown_and_invalid_messages() {
+    let fx = fixture(vec![], test_config());
+    let error = fx.manager.send_message("sa_missing", "hi").unwrap_err();
+    assert!(error.contains("Unknown subagent"), "{error}");
+
+    let snapshot = fx.manager.start_background(task("worker", "p"), None).unwrap();
+    fx.manager.close(&snapshot.id).await.unwrap();
+
+    let error = fx.manager.send_message(&snapshot.id, "hi").unwrap_err();
+    assert!(error.contains("closed"), "{error}");
+    let error = fx.manager.resume(&snapshot.id, None).unwrap_err();
+    assert!(error.contains("closed"), "{error}");
+
+    let other = fx.manager.start_background(task("worker2", "p"), None).unwrap();
+    let error = fx.manager.send_message(&other.id, "   ").unwrap_err();
+    assert!(error.contains("must not be empty"), "{error}");
+    let oversized = "x".repeat(MAX_MESSAGE_BYTES + 1);
+    let error = fx.manager.send_message(&other.id, &oversized).unwrap_err();
+    assert!(error.contains("exceeds"), "{error}");
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn interrupt_stops_running_agent_and_resume_continues() {
+    let fx = fixture(
+        vec![Script::Block, Script::Text("resumed reply".to_string())],
+        test_config(),
+    );
+    let snapshot = fx.manager.start_background(task("worker", "long task"), None).unwrap();
+    wait_for_requests(&fx.provider, 1).await;
+
+    let error = fx.manager.resume(&snapshot.id, Some("nudge")).unwrap_err();
+    assert!(error.contains("still running"), "{error}");
+
+    assert_eq!(
+        fx.manager.interrupt(&snapshot.id).await.unwrap(),
+        InterruptOutcome::Interrupted
+    );
+    let listed = fx.manager.list(false);
+    assert_eq!(listed[0].status, SubagentStatus::Interrupted);
+    assert!(listed[0].result_text.is_none());
+
+    assert_eq!(
+        fx.manager.interrupt(&snapshot.id).await.unwrap(),
+        InterruptOutcome::Was(SubagentStatus::Interrupted)
+    );
+
+    assert_eq!(fx.manager.resume(&snapshot.id, None).unwrap(), ResumeOutcome::Resumed);
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+    assert_eq!(done[0].result_text.as_deref(), Some("resumed reply"));
+
+    let requests = fx.provider.requests();
+    assert_eq!(requests.len(), 2);
+    let second = requests[1].all_text();
+    assert!(second.contains("long task"), "missing original prompt: {second}");
+    assert!(
+        second.contains(DEFAULT_RESUME_PROMPT),
+        "default resume prompt missing: {second}"
+    );
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn close_is_idempotent_and_releases_parallel_slot() {
+    let mut config = test_config();
+    config.subagent = SubagentSettings {
+        max_parallel: 1,
+        max_total: 2,
+        ..SubagentSettings::default()
+    };
+    let fx = fixture(vec![Script::Block, Script::Block], config);
+
+    let first = fx.manager.start_background(task("one", "p1"), None).unwrap();
+    wait_for_requests(&fx.provider, 1).await;
+    let error = fx.manager.start_background(task("two", "p2"), None).unwrap_err();
+    assert_eq!(error, "Too many sub-agents: 2 (max 1)");
+
+    let close = fx.manager.close(&first.id).await.unwrap();
+    assert_eq!(
+        close,
+        CloseOutcome::Closed {
+            prior: SubagentStatus::Running
+        }
+    );
+    assert_eq!(fx.manager.list(false).len(), 0);
+    let all = fx.manager.list(true);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].status, SubagentStatus::Closed);
+    assert!(all[0].result_text.is_none());
+
+    assert_eq!(fx.manager.close(&first.id).await.unwrap(), CloseOutcome::AlreadyClosed);
+
+    let second = fx.manager.start_background(task("two", "p2"), None).unwrap();
+    assert_eq!(second.status, SubagentStatus::Running);
+    fx.manager.close_all_and_wait().await;
+
+    let all = fx.manager.list(true);
+    assert!(all.iter().all(|snapshot| snapshot.status == SubagentStatus::Closed));
+    assert_eq!(fx.manager.running_count(), 0);
+    assert_eq!(fx.manager.retained_count(), 0);
+}
+
+#[tokio::test]
+async fn max_total_rejects_new_agents_until_one_is_closed() {
+    let mut config = test_config();
+    config.subagent = SubagentSettings {
+        max_parallel: 5,
+        max_total: 2,
+        ..SubagentSettings::default()
+    };
+    let provider = std::sync::Arc::new(super::super::test_support::ScriptedProvider::always_text("ok"));
+    let workspace = tempfile::tempdir().unwrap();
+    let sink = std::sync::Arc::new(super::super::test_support::RecordingSink::default());
+    let spawner = std::sync::Arc::new(crate::spawner::AgentSpawner::new(
+        provider,
+        config,
+        workspace.path().to_path_buf(),
+        crate::tool_policy::ToolPolicy::Unrestricted,
+    ));
+    let manager = SubagentManager::new(spawner, sink);
+
+    let first = manager.start_background(task("one", "p1"), None).unwrap();
+    let second = manager.start_background(task("two", "p2"), None).unwrap();
+    manager
+        .wait(
+            Some(vec![first.id.clone(), second.id.clone()]),
+            false,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+    let error = manager.start_background(task("three", "p3"), None).unwrap_err();
+    assert!(
+        error.contains("Too many retained sub-agents: 3 (max_total 2)"),
+        "{error}"
+    );
+    assert_eq!(manager.list(false).len(), 2);
+
+    manager.close(&first.id).await.unwrap();
+    let third = manager.start_background(task("three", "p3"), None).unwrap();
+    let done = manager
+        .wait(Some(vec![third.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+    manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn provider_error_marks_failed_and_send_message_can_retry() {
+    let fx = fixture(
+        vec![Script::Error("boom".to_string()), Script::Text("recovered".to_string())],
+        test_config(),
+    );
+    let snapshot = fx
+        .manager
+        .start_background(task("worker", "fail please"), None)
+        .unwrap();
+    let failed = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(failed[0].status, SubagentStatus::Failed);
+    assert!(failed[0].result_text.is_none());
+    assert!(
+        failed[0].error.as_deref().unwrap_or("").contains("boom"),
+        "unexpected error: {:?}",
+        failed[0].error
+    );
+
+    assert_eq!(
+        fx.manager.send_message(&snapshot.id, "try again").unwrap(),
+        SendOutcome::Resumed
+    );
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+    assert_eq!(done[0].result_text.as_deref(), Some("recovered"));
+    assert!(done[0].error.is_none());
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn wait_validates_targets_and_times_out_with_current_state() {
+    let fx = fixture(vec![Script::Block], test_config());
+
+    let error = fx
+        .manager
+        .wait(Some(vec!["missing".to_string()]), false, Duration::from_millis(0))
+        .await
+        .unwrap_err();
+    assert!(error.contains("Unknown subagent"), "{error}");
+    let error = fx
+        .manager
+        .wait(Some(Vec::new()), false, Duration::from_millis(0))
+        .await
+        .unwrap_err();
+    assert!(error.contains("must not be empty"), "{error}");
+    assert!(
+        fx.manager
+            .wait(None, false, Duration::from_millis(0))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let snapshot = fx.manager.start_background(task("worker", "wait"), None).unwrap();
+    wait_for_requests(&fx.provider, 1).await;
+
+    let error = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), true, Duration::from_millis(0))
+        .await
+        .unwrap_err();
+    assert!(error.contains("either 'ids' or 'all'"), "{error}");
+
+    let timed = fx.manager.wait(None, false, Duration::from_millis(30)).await.unwrap();
+    assert_eq!(timed.len(), 1);
+    assert_eq!(timed[0].status, SubagentStatus::Running);
+
+    fx.provider.release_all();
+    let done = fx.manager.wait(None, true, Duration::from_secs(2)).await.unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn batch_start_validates_limits_before_creating_entries() {
+    let mut config = test_config();
+    config.subagent = SubagentSettings {
+        max_parallel: 2,
+        ..SubagentSettings::default()
+    };
+    let fx = fixture(vec![Script::Block, Script::Block], config);
+
+    let error = fx
+        .manager
+        .start_background_batch(vec![task("a", "p"), task("b", "p"), task("c", "p")], None)
+        .unwrap_err();
+    assert_eq!(error, "Too many sub-agents: 3 (max 2)");
+    assert!(fx.manager.list(true).is_empty(), "failed batch must not create entries");
+
+    let started = fx
+        .manager
+        .start_background_batch(vec![task("a", "p"), task("b", "p")], None)
+        .unwrap();
+    assert_eq!(started.len(), 2);
+    wait_for_requests(&fx.provider, 2).await;
+
+    let error = fx.manager.start_background(task("c", "p"), None).unwrap_err();
+    assert_eq!(error, "Too many sub-agents: 3 (max 2)");
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn task_limits_are_validated_against_config() {
+    let mut config = test_config();
+    config.subagent = SubagentSettings {
+        max_turns: 10,
+        max_output_tokens: 512,
+        ..SubagentSettings::default()
+    };
+    let fx = fixture(vec![], config);
+
+    let mut bad_turns = task("a", "p");
+    bad_turns.max_turns = 11;
+    let error = fx.manager.start_background(bad_turns, None).unwrap_err();
+    assert!(error.contains("max_turns for 'a' must be between 1 and 10"), "{error}");
+
+    let mut too_few_tokens = task("a", "p");
+    too_few_tokens.max_tokens = 255;
+    let error = fx.manager.start_background(too_few_tokens, None).unwrap_err();
+    assert!(
+        error.contains("max_output_tokens for 'a' must be between 256 and 512"),
+        "{error}"
+    );
+
+    let mut too_many_tokens = task("a", "p");
+    too_many_tokens.max_tokens = 513;
+    let error = fx.manager.start_background(too_many_tokens, None).unwrap_err();
+    assert!(
+        error.contains("max_output_tokens for 'a' must be between 256 and 512"),
+        "{error}"
+    );
+
+    let mut ok = task("a", "p");
+    ok.max_turns = 10;
+    ok.max_tokens = 512;
+    let snapshot = fx.manager.start_background(ok, None).unwrap();
+    assert_eq!(snapshot.status, SubagentStatus::Running);
+    fx.manager.close_all_and_wait().await;
+}
+
+#[test]
+fn limits_are_clamped_when_config_is_out_of_range() {
+    let mut config: Config = test_config();
+    config.subagent = SubagentSettings {
+        max_parallel: 0,
+        max_turns: 5000,
+        max_output_tokens: 1,
+        max_total: 0,
+    };
+    let fx = fixture(vec![], config);
+    let limits = fx.manager.limits();
+    assert_eq!(limits.max_parallel, 1);
+    assert_eq!(limits.max_turns, 1000);
+    assert_eq!(limits.max_output_tokens, 256);
+    assert_eq!(limits.max_total, 1);
+}
+
+#[tokio::test]
+async fn close_all_and_wait_stops_running_drivers_and_emits_closed() {
+    let fx = fixture(vec![Script::Block], test_config());
+    let snapshot = fx.manager.start_background(task("worker", "long"), None).unwrap();
+    wait_for_requests(&fx.provider, 1).await;
+
+    fx.manager.close_all_and_wait().await;
+
+    let all = fx.manager.list(true);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].status, SubagentStatus::Closed);
+    assert!(all[0].result_text.is_none());
+    let updates = fx.sink.updates();
+    assert!(
+        updates
+            .iter()
+            .any(|update| update.subagent_id == snapshot.id && update.status == SubagentStatus::Closed),
+        "closed update missing: {updates:?}"
+    );
+    assert_eq!(fx.manager.running_count(), 0);
+    assert_eq!(fx.manager.retained_count(), 0);
+}

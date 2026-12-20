@@ -244,4 +244,73 @@ mod tests {
         let json = serde_json::to_value(&no_path).unwrap();
         assert!(json.get("plan_path").is_none(), "plan_path omitted when absent: {json}");
     }
+
+    #[test]
+    fn test_subagent_update_event_serialization() {
+        let event = ProtocolEvent::SubagentUpdate {
+            subagent_id: "sa_deadbeef".to_string(),
+            name: "explore".to_string(),
+            status: SubagentStatus::Running,
+            parent_call_id: Some("call_spawn".to_string()),
+            description: Some("Summarize src/a".to_string()),
+            turns: Some(2),
+            tokens_in: Some(120),
+            tokens_out: Some(45),
+            elapsed_ms: Some(1500),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "subagent_update");
+        assert_eq!(json["subagent_id"], "sa_deadbeef");
+        assert_eq!(json["name"], "explore");
+        assert_eq!(json["status"], "running");
+        assert_eq!(json["parent_call_id"], "call_spawn");
+        assert_eq!(json["description"], "Summarize src/a");
+        assert_eq!(json["turns"], 2);
+        assert_eq!(json["tokens_in"], 120);
+        assert_eq!(json["tokens_out"], 45);
+        assert_eq!(json["elapsed_ms"], 1500);
+
+        let minimal = ProtocolEvent::SubagentUpdate {
+            subagent_id: "sa_1".to_string(),
+            name: "worker".to_string(),
+            status: SubagentStatus::Closed,
+            parent_call_id: None,
+            description: None,
+            turns: None,
+            tokens_in: None,
+            tokens_out: None,
+            elapsed_ms: None,
+        };
+        let json = serde_json::to_value(&minimal).unwrap();
+        assert_eq!(json["status"], "closed");
+        for key in [
+            "parent_call_id",
+            "description",
+            "turns",
+            "tokens_in",
+            "tokens_out",
+            "elapsed_ms",
+        ] {
+            assert!(json.get(key).is_none(), "{key} omitted when absent: {json}");
+        }
+    }
+
+    #[test]
+    fn subagent_status_serializes_snake_case_and_reports_terminal() {
+        assert_eq!(serde_json::to_value(SubagentStatus::Completed).unwrap(), "completed");
+        assert_eq!(
+            serde_json::to_value(SubagentStatus::Interrupted).unwrap(),
+            "interrupted"
+        );
+        assert_eq!(SubagentStatus::Failed.to_string(), "failed");
+        assert!(!SubagentStatus::Running.is_terminal());
+        for status in [
+            SubagentStatus::Completed,
+            SubagentStatus::Failed,
+            SubagentStatus::Interrupted,
+            SubagentStatus::Closed,
+        ] {
+            assert!(status.is_terminal(), "{status} should be terminal");
+        }
+    }
 }

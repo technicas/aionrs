@@ -20,7 +20,13 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 | **AskUserQuestion** | Ask the user structured multiple-choice / free-text questions (host-injected only) | No |
 | **ListMcpResources** | List resources exposed by connected MCP servers (deferred, registered with MCP) | Yes |
 | **ReadMcpResource** | Read one MCP resource by server + URI (deferred, registered with MCP) | Yes |
-| **Spawn** | Spawn sub-agents for parallel tasks | No |
+| **Spawn** | Spawn sub-agents for parallel tasks (foreground or background) | No |
+| **ListAgents** | List session sub-agents, status, turns, token usage, prompt preview | Yes |
+| **SendMessage** | Send a message to a sub-agent (queue for running, resume for stopped) | No |
+| **WaitAgent** | Wait for sub-agents to finish (or time out) and read results | No |
+| **InterruptAgent** | Cooperatively interrupt a running sub-agent | No |
+| **ResumeAgent** | Resume a stopped sub-agent with an optional continuation message | No |
+| **CloseAgent** | Close a sub-agent and free its concurrency/retention slot | No |
 | **ToolSearch** | Load schemas for deferred tools | Yes |
 
 ---
@@ -252,7 +258,91 @@ Read one resource from an MCP server (`resources/read`). Deferred and read-only.
 
 ## Spawn
 
-See [Sub-Agent Spawning](advanced.md#sub-agent-spawning) in the Advanced Features guide.
+Spawn one or more sub-agents. See
+[Sub-Agent Spawning](advanced.md#sub-agent-spawning) for limits, lifecycle
+states, `[subagent]` configuration, and behavior.
+
+- Parameters: `tasks` (required, `[{name, prompt, max_turns?, max_output_tokens?}]`),
+  `run_in_background` (optional boolean, default `false`)
+- `max_turns` range 1..=configured `max_turns` (default 200);
+  `max_output_tokens` range 256..=configured `max_output_tokens` (default 4096)
+- Foreground (`run_in_background` false/omitted): blocks until all tasks finish
+  and returns the existing
+  `## {name} [OK|ERROR]\n{text}\n[turns: N | tokens: X in / Y out]` output
+- Background (`run_in_background: true`): starts each task in its own driver
+  task and returns one line per task: `Started subagent <id> (<name>)`
+- Limits are checked before any task starts: parallel overflow returns
+  `Too many sub-agents: N (max M)`; background retention overflow returns
+  `Too many retained sub-agents: N (max_total M); close unused sub-agents with CloseAgent`
+- Deferred, category `exec`; sub-agents cannot invoke `Spawn` or the lifecycle
+  tools (their tool registry contains only Read, Write, Edit, ExecCommand, Grep,
+  and Glob)
+
+## ListAgents
+
+List session-scoped sub-agents (deferred, category `info`, concurrency-safe).
+
+- Parameters: `include_closed` (optional boolean, default `false`)
+- Output: `No subagents` or one line per entry
+  `id | name | status | turns | in/out tokens | elapsed_ms | prompt_preview`
+  (prompt preview ≤ 80 characters)
+
+## SendMessage
+
+Send a follow-up message to a sub-agent (deferred, category `exec`).
+
+- Parameters: `id` (required), `message` (required, non-empty, ≤ 32 KiB)
+- Running sub-agent → `accepted: queued for the next turn` (does not interrupt
+  the current turn; runs after it finishes)
+- Completed / failed / interrupted sub-agent → `resumed: new turn started`
+  (reuses the same engine history)
+- Closed or unknown id → error
+
+## WaitAgent
+
+Wait for sub-agents to reach a terminal state (deferred, category `exec`).
+
+- Parameters: `ids` (optional string array), `all` (optional boolean),
+  `timeout_ms` (optional integer 0..=30000, default 30000)
+- `ids` and `all: true` are mutually exclusive; when neither is given, waits
+  for all running sub-agents; unknown id is an error
+- Output per target: `id | name | status | turns=N | tokens=in/out` plus the
+  result text for `completed`, or `error: ...` for `failed` (each capped at
+  16,000 chars with `[truncated]`); `interrupted` and `closed` return status
+  without content
+- Times out with the current snapshot (for example `running`)
+
+## InterruptAgent
+
+Cooperatively interrupt a running sub-agent (deferred, category `exec`).
+
+- Parameters: `id` (required)
+- Cancellation is checked at safe boundaries (provider stream wait, turn
+  start, tool-round start); the currently executing tool call finishes first
+- Output: `interrupted`, `was <status>` (not running / finished before
+  cancellation landed), or `interrupt requested; the subagent will stop after
+  its current step` when a tool is still finishing
+- History stays reusable: `ResumeAgent` / `SendMessage` continue from it
+
+## ResumeAgent
+
+Resume a completed, failed, or interrupted sub-agent (deferred, category `exec`).
+
+- Parameters: `id` (required), `message` (optional; defaults to
+  `Continue from where you stopped and complete the original task.`)
+- Output: `resumed: new turn started`
+- Running sub-agents are rejected (use `SendMessage`); closed sub-agents
+  cannot be resumed
+
+## CloseAgent
+
+Close a sub-agent permanently (deferred, category `exec`).
+
+- Parameters: `id` (required)
+- Interrupts a running sub-agent, waits for its driver task to exit, drops its
+  engine/buffers, and frees its concurrency and retention slots
+- Output: `closed` or `was closed` (idempotent); closing an unknown id is an
+  error
 
 ## ToolSearch
 

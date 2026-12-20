@@ -44,6 +44,10 @@ use crate::session::Session;
 use crate::skill_tool::SkillTool;
 use crate::spawn_tool::SpawnTool;
 use crate::spawner::AgentSpawner;
+use crate::subagent::{
+    CloseAgentTool, InterruptAgentTool, ListAgentsTool, ResumeAgentTool, SUBAGENT_TOOL_NAMES, SendMessageTool,
+    SubagentManager, WaitAgentTool,
+};
 use crate::tool_policy::ToolPolicy;
 
 /// Result of bootstrapping an agent engine with all features initialized.
@@ -57,6 +61,9 @@ pub struct BootstrapResult {
     // MCP runtime state discovered during bootstrap.
     pub mcp_managers: Vec<Arc<McpManager>>,
     pub has_mcp: bool,
+
+    // Session-scoped background sub-agent manager.
+    pub subagent_manager: Arc<SubagentManager>,
 }
 
 /// Builder for creating a fully-initialized `AgentEngine`.
@@ -233,7 +240,7 @@ impl AgentBootstrap {
         let skills = self.load_skills(&environment.workspace, mcp.manager.as_deref()).await;
         let prompt_usage = self.configure_system_prompt(&environment, &skills);
 
-        self.register_agent_tools(&mut registry, &provider, &environment.workspace, skills);
+        let subagent_manager = self.register_agent_tools(&mut registry, &provider, &environment.workspace, skills);
         let plan_active_flag = self.register_plan_tools(&mut registry);
         self.register_tool_search(&mut registry);
 
@@ -252,6 +259,7 @@ impl AgentBootstrap {
             provider,
             mcp_managers,
             has_mcp,
+            subagent_manager,
         })
     }
 
@@ -374,6 +382,9 @@ impl AgentBootstrap {
         let mut reserved_names = builtin_names.to_vec();
         reserved_names.push(LIST_MCP_RESOURCES_TOOL_NAME.to_owned());
         reserved_names.push(READ_MCP_RESOURCE_TOOL_NAME.to_owned());
+        for name in SUBAGENT_TOOL_NAMES {
+            reserved_names.push((*name).to_owned());
+        }
         register_mcp_tools(registry, &manager, &reserved_names, &server_configs);
 
         McpBootstrap {
@@ -455,7 +466,7 @@ impl AgentBootstrap {
         provider: &Arc<dyn LlmProvider>,
         workspace: &Path,
         skills: Vec<SkillMetadata>,
-    ) {
+    ) -> Arc<SubagentManager> {
         let skill_tool_enabled = self.tool_policy.allows("Skill");
         info!(
             target: "aion_agent",
@@ -475,14 +486,24 @@ impl AgentBootstrap {
             ));
         }
 
-        let spawner = AgentSpawner::new_with_env(
+        let spawner = Arc::new(AgentSpawner::new_with_env(
             Arc::clone(provider),
             self.config.clone(),
             workspace.to_path_buf(),
             self.runtime_env.clone(),
             self.tool_policy.clone(),
-        );
-        registry.register(Box::new(SpawnTool::new(Arc::new(spawner))));
+        ));
+        let manager = Arc::new(SubagentManager::new(Arc::clone(&spawner), Arc::clone(&self.output)));
+        registry.register(Box::new(
+            SpawnTool::new(Arc::clone(&spawner)).with_manager(Arc::clone(&manager)),
+        ));
+        registry.register(Box::new(ListAgentsTool::new(Arc::clone(&manager))));
+        registry.register(Box::new(SendMessageTool::new(Arc::clone(&manager))));
+        registry.register(Box::new(WaitAgentTool::new(Arc::clone(&manager))));
+        registry.register(Box::new(InterruptAgentTool::new(Arc::clone(&manager))));
+        registry.register(Box::new(ResumeAgentTool::new(Arc::clone(&manager))));
+        registry.register(Box::new(CloseAgentTool::new(Arc::clone(&manager))));
+        manager
     }
 
     fn register_plan_tools(&self, registry: &mut ToolRegistry) -> Arc<AtomicBool> {

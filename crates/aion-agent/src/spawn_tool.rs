@@ -3,79 +3,40 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::spawner::{AgentSpawner, SubAgentConfig};
+use aion_config::subagent::{SubagentConfig as SubagentSettings, SubagentLimits};
 use aion_protocol::events::ToolCategory;
+use aion_tools::{Tool, ToolExecutionOutput, truncate_utf8};
 use aion_types::tool::{JsonSchema, ToolResult};
 
-use aion_tools::Tool;
-
-const DEFAULT_SUB_AGENT_MAX_TURNS: usize = 200;
-const DEFAULT_SUB_AGENT_MAX_TOKENS: u32 = 4096;
-const MAX_SUB_AGENTS: usize = 5;
+use crate::spawner::{AgentSpawner, SubAgentConfig};
+use crate::subagent::SubagentManager;
 
 pub struct SpawnTool {
     spawner: Arc<AgentSpawner>,
+    manager: Option<Arc<SubagentManager>>,
+    limits: SubagentLimits,
+    description: String,
 }
 
 impl SpawnTool {
     pub fn new(spawner: Arc<AgentSpawner>) -> Self {
-        Self { spawner }
-    }
-}
-
-#[async_trait]
-impl Tool for SpawnTool {
-    fn name(&self) -> &str {
-        "Spawn"
-    }
-
-    fn description(&self) -> &str {
-        "Spawn one or more sub-agents to handle tasks in parallel. \
-         Each sub-agent has its own conversation context and tool access.\n\n\
-         - Maximum 5 sub-agents per call.\n\
-         - Each sub-agent runs up to 200 model turns with a 4096 token output limit.\n\
-         - Use for independent, parallelizable tasks (e.g., searching different modules, \
-         running separate analyses).\n\
-         - Do NOT use for tasks that need shared state or sequential coordination."
+        let limits = spawner.subagent_limits();
+        Self {
+            spawner,
+            manager: None,
+            limits,
+            description: build_description(&limits),
+        }
     }
 
-    fn input_schema(&self) -> JsonSchema {
-        json!({
-            "type": "object",
-            "properties": {
-                "tasks": {
-                    "type": "array",
-                    "description": "List of tasks for sub-agents to execute in parallel",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {
-                                "type": "string",
-                                "description": "Short descriptive name for the task"
-                            },
-                            "prompt": {
-                                "type": "string",
-                                "description": "The task description / prompt for the sub-agent"
-                            }
-                        },
-                        "required": ["name", "prompt"]
-                    }
-                }
-            },
-            "required": ["tasks"]
-        })
+    /// Attach the session sub-agent manager used by `run_in_background`.
+    pub fn with_manager(mut self, manager: Arc<SubagentManager>) -> Self {
+        self.manager = Some(manager);
+        self
     }
 
-    fn is_concurrency_safe(&self, _input: &Value) -> bool {
-        false // manages its own concurrency
-    }
-
-    fn is_deferred(&self) -> bool {
-        true
-    }
-
-    async fn execute(&self, input: Value) -> ToolResult {
-        let tasks = match parse_tasks(&input) {
+    async fn execute_inner(&self, input: Value, parent_call_id: Option<&str>) -> ToolResult {
+        let tasks = match parse_tasks(&input, &self.limits) {
             Ok(tasks) => tasks,
             Err(e) => {
                 return ToolResult {
@@ -92,10 +53,54 @@ impl Tool for SpawnTool {
             };
         }
 
-        if tasks.len() > MAX_SUB_AGENTS {
+        let run_in_background = match parse_run_in_background(&input) {
+            Ok(value) => value,
+            Err(e) => {
+                return ToolResult {
+                    content: e,
+                    is_error: true,
+                };
+            }
+        };
+
+        let running = self
+            .manager
+            .as_ref()
+            .map(|manager| manager.running_count())
+            .unwrap_or(0);
+        let parallel_total = running + tasks.len();
+        if parallel_total > self.limits.max_parallel {
             return ToolResult {
-                content: format!("Too many sub-agents: {} (max {})", tasks.len(), MAX_SUB_AGENTS),
+                content: format!(
+                    "Too many sub-agents: {} (max {})",
+                    parallel_total, self.limits.max_parallel
+                ),
                 is_error: true,
+            };
+        }
+
+        if run_in_background {
+            let Some(manager) = self.manager.as_ref() else {
+                return ToolResult {
+                    content: "Background sub-agents are not available in this runtime".to_string(),
+                    is_error: true,
+                };
+            };
+            return match manager.start_background_batch(tasks, parent_call_id.map(str::to_string)) {
+                Ok(snapshots) => {
+                    let lines: Vec<String> = snapshots
+                        .iter()
+                        .map(|snapshot| format!("Started subagent {} ({})", snapshot.id, snapshot.name))
+                        .collect();
+                    ToolResult {
+                        content: lines.join("\n"),
+                        is_error: false,
+                    }
+                }
+                Err(e) => ToolResult {
+                    content: e,
+                    is_error: true,
+                },
             };
         }
 
@@ -119,18 +124,115 @@ impl Tool for SpawnTool {
             is_error: all_error,
         }
     }
+}
+
+fn build_description(limits: &SubagentLimits) -> String {
+    format!(
+        "Spawn one or more sub-agents to handle tasks in parallel. \
+         Each sub-agent has its own conversation context and tool access.\n\n\
+         - Maximum {} sub-agents per call.\n\
+         - Each sub-agent runs up to {} model turns with a {} token output limit \
+         (override per task with max_turns / max_output_tokens).\n\
+         - Set run_in_background=true to start tasks asynchronously and return their ids immediately; \
+         manage them with ListAgents, SendMessage, WaitAgent, InterruptAgent, ResumeAgent, and CloseAgent.\n\
+         - Background sub-agents do not notify the parent when they finish; use WaitAgent or ListAgents to check.\n\
+         - Use for independent, parallelizable tasks (e.g., searching different modules, \
+         running separate analyses).\n\
+         - Do NOT use for tasks that need shared state or sequential coordination.",
+        limits.max_parallel, limits.max_turns, limits.max_output_tokens
+    )
+}
+
+#[async_trait]
+impl Tool for SpawnTool {
+    fn name(&self) -> &str {
+        "Spawn"
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn input_schema(&self) -> JsonSchema {
+        let max_turns = self.limits.max_turns;
+        let min_output_tokens = SubagentSettings::MIN_MAX_OUTPUT_TOKENS;
+        let max_output_tokens = self.limits.max_output_tokens;
+        json!({
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "description": "List of tasks for sub-agents to execute in parallel",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "Short descriptive name for the task"
+                            },
+                            "prompt": {
+                                "type": "string",
+                                "description": "The task description / prompt for the sub-agent"
+                            },
+                            "max_turns": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": max_turns,
+                                "description": "Optional max model turns for this task"
+                            },
+                            "max_output_tokens": {
+                                "type": "integer",
+                                "minimum": min_output_tokens,
+                                "maximum": max_output_tokens,
+                                "description": "Optional output token limit for this task"
+                            }
+                        },
+                        "required": ["name", "prompt"]
+                    }
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": "Start sub-agents in the background and return their ids immediately (default false)"
+                }
+            },
+            "required": ["tasks"]
+        })
+    }
+
+    fn is_concurrency_safe(&self, _input: &Value) -> bool {
+        false // manages its own concurrency
+    }
+
+    fn is_deferred(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, input: Value) -> ToolResult {
+        self.execute_inner(input, None).await
+    }
+
+    async fn execute_with_call_id(&self, input: Value, call_id: &str) -> ToolExecutionOutput {
+        self.execute_inner(input, Some(call_id)).await.into()
+    }
 
     fn category(&self) -> ToolCategory {
         ToolCategory::Exec
     }
 
     fn describe(&self, input: &Value) -> String {
-        let task = input.get("task").and_then(|v| v.as_str()).unwrap_or("sub-agent");
-        format!("Spawn: {}", aion_tools::truncate_utf8(task, 80))
+        let task = input
+            .get("tasks")
+            .and_then(|value| value.as_array())
+            .and_then(|tasks| tasks.first())
+            .and_then(|task| task.get("name"))
+            .and_then(|value| value.as_str())
+            .or_else(|| input.get("task").and_then(|value| value.as_str()))
+            .unwrap_or("sub-agent");
+        format!("Spawn: {}", truncate_utf8(task, 80))
     }
 }
 
-fn parse_tasks(input: &Value) -> Result<Vec<SubAgentConfig>, String> {
+fn parse_tasks(input: &Value, limits: &SubagentLimits) -> Result<Vec<SubAgentConfig>, String> {
     let tasks_arr = input["tasks"].as_array().ok_or("Missing or invalid 'tasks' array")?;
 
     let mut configs = Vec::new();
@@ -143,15 +245,54 @@ fn parse_tasks(input: &Value) -> Result<Vec<SubAgentConfig>, String> {
             .as_str()
             .ok_or("Each task must have a 'prompt' string")?
             .to_string();
+        let max_turns = parse_task_max_turns(task, limits)?;
+        let max_tokens = parse_task_max_output_tokens(task, limits)?;
 
         configs.push(SubAgentConfig {
             name,
             prompt,
-            max_turns: DEFAULT_SUB_AGENT_MAX_TURNS,
-            max_tokens: DEFAULT_SUB_AGENT_MAX_TOKENS,
+            max_turns,
+            max_tokens,
             system_prompt: None,
         });
     }
 
     Ok(configs)
+}
+
+fn parse_task_max_turns(task: &Value, limits: &SubagentLimits) -> Result<usize, String> {
+    match task.get("max_turns") {
+        None | Some(Value::Null) => Ok(limits.max_turns),
+        Some(value) => match value.as_u64() {
+            Some(turns) if (1..=limits.max_turns as u64).contains(&turns) => Ok(turns as usize),
+            _ => Err(format!(
+                "Task 'max_turns' must be an integer between 1 and {}",
+                limits.max_turns
+            )),
+        },
+    }
+}
+
+fn parse_task_max_output_tokens(task: &Value, limits: &SubagentLimits) -> Result<u32, String> {
+    let min = SubagentSettings::MIN_MAX_OUTPUT_TOKENS;
+    match task.get("max_output_tokens") {
+        None | Some(Value::Null) => Ok(limits.max_output_tokens),
+        Some(value) => match value.as_u64() {
+            Some(tokens) if (u64::from(min)..=u64::from(limits.max_output_tokens)).contains(&tokens) => {
+                Ok(tokens as u32)
+            }
+            _ => Err(format!(
+                "Task 'max_output_tokens' must be an integer between {} and {}",
+                min, limits.max_output_tokens
+            )),
+        },
+    }
+}
+
+fn parse_run_in_background(input: &Value) -> Result<bool, String> {
+    match input.get("run_in_background") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err("'run_in_background' must be a boolean".to_string()),
+    }
 }

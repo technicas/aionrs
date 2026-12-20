@@ -61,6 +61,23 @@ pub enum ProtocolEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         plan_path: Option<String>,
     },
+    SubagentUpdate {
+        subagent_id: String,
+        name: String,
+        status: SubagentStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turns: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokens_in: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokens_out: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+    },
     StreamEnd {
         msg_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,11 +142,46 @@ impl std::fmt::Display for ToolCategory {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolStatus {
     Success,
     Error,
+}
+
+/// Lifecycle status of a session-scoped sub-agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Interrupted,
+    Closed,
+}
+
+impl SubagentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+            Self::Closed => "closed",
+        }
+    }
+
+    /// Whether the sub-agent has stopped and will not progress without an
+    /// explicit `SendMessage` / `ResumeAgent` (or is permanently closed).
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+impl std::fmt::Display for SubagentStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Serialize)]

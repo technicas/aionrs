@@ -87,6 +87,7 @@ mod tests {
             session: SessionConfig::default(),
             compact: CompactConfig::default(),
             plan: PlanConfig::default(),
+            subagent: Default::default(),
             shell: ShellConfig::default(),
             file_cache: FileCacheConfig::default(),
             hooks: HooksConfig::default(),

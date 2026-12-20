@@ -4,6 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use aion_config::config::Config;
+use aion_config::subagent::SubagentLimits;
 use aion_providers::LlmProvider;
 use aion_tools::edit::EditTool;
 use aion_tools::exec_command::ExecCommandTool;
@@ -137,6 +138,50 @@ impl AgentSpawner {
             }
         }
         results
+    }
+
+    /// Effective `[subagent]` limits from the base config.
+    pub fn subagent_limits(&self) -> SubagentLimits {
+        SubagentLimits::from(&self.base_config.subagent)
+    }
+
+    /// Build a long-lived engine for a background sub-agent.
+    ///
+    /// Mirrors `spawn_one`'s child setup (session disabled, auto-approve,
+    /// narrowed policy, six-tool registry, NullSink) but keeps the engine
+    /// alive across multiple runs and wires cooperative cancellation.
+    pub(crate) fn build_background_engine(
+        &self,
+        max_turns: usize,
+        max_tokens: u32,
+        cancel: Arc<crate::cancel::CancelFlag>,
+    ) -> AgentEngine {
+        let mut config = self.base_config.clone();
+        config.max_turns = Some(max_turns);
+        config.max_tokens = Some(max_tokens);
+        config.session.enabled = false;
+        // Same rationale as spawn_one: sub-agents have no approval channel.
+        config.tools.auto_approve = true;
+
+        let child_policy = effective_child_tool_policy(&self.tool_policy, &[]);
+        let tools = build_tool_registry(
+            &child_policy,
+            &self.cwd,
+            &self.runtime_env,
+            &self.base_config.tools.write_allow_paths,
+        );
+        let output: Arc<dyn OutputSink> = Arc::new(NullSink);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            self.provider.clone(),
+            config,
+            tools,
+            output,
+            self.cwd.clone(),
+            self.runtime_env.clone(),
+        );
+        engine.set_tool_policy(child_policy);
+        engine.set_cancel_flag(cancel);
+        engine
     }
 
     fn clone_for_spawn(&self) -> Self {

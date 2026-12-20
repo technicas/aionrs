@@ -85,6 +85,7 @@ pub(crate) async fn run_main_flow(cli: Cli) -> anyhow::Result<()> {
     }
 
     engine.run_stop_hooks().await;
+    result.subagent_manager.close_all_and_wait().await;
 
     for mgr in &result.mcp_managers {
         mgr.shutdown().await;

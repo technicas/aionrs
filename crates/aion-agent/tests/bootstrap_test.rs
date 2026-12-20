@@ -25,6 +25,7 @@ fn minimal_config() -> Config {
         session: Default::default(),
         compact: Default::default(),
         plan: Default::default(),
+        subagent: Default::default(),
         shell: Default::default(),
         file_cache: Default::default(),
         hooks: Default::default(),

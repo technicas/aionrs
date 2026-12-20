@@ -1,3 +1,21 @@
+use aion_protocol::events::SubagentStatus;
+
+/// Lifecycle update for a session-scoped sub-agent (background `Spawn`,
+/// `ListAgents`, `WaitAgent`, `InterruptAgent`, `ResumeAgent`,
+/// `SendMessage`, `CloseAgent`).
+#[derive(Debug, Clone)]
+pub struct SubagentUpdateEvent {
+    pub subagent_id: String,
+    pub name: String,
+    pub status: SubagentStatus,
+    pub parent_call_id: Option<String>,
+    pub description: Option<String>,
+    pub turns: Option<usize>,
+    pub tokens_in: Option<u64>,
+    pub tokens_out: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+}
+
 /// Abstraction over output channels (terminal vs JSON stream protocol)
 pub trait OutputSink: Send + Sync {
     /// Stream text delta from LLM
@@ -31,4 +49,10 @@ pub trait OutputSink: Send + Sync {
 
     /// Display informational message
     fn emit_info(&self, msg: &str);
+
+    /// Report a sub-agent lifecycle status change.
+    ///
+    /// Default implementation is a no-op so existing sinks (terminal, null,
+    /// host adapters) keep working; protocol/host sinks override it.
+    fn emit_subagent_update(&self, _event: &SubagentUpdateEvent) {}
 }

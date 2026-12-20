@@ -1,0 +1,24 @@
+// Session-scoped sub-agent lifecycle: manager, driver runtime, state records,
+// and lifecycle tools (ListAgents / SendMessage / WaitAgent / InterruptAgent /
+// ResumeAgent / CloseAgent).
+
+mod manager;
+mod runtime;
+mod state;
+mod tools;
+
+pub use manager::{
+    CloseOutcome, DEFAULT_RESUME_PROMPT, InterruptOutcome, MAX_MESSAGE_BYTES, ResumeOutcome, SendOutcome,
+    SubagentManager,
+};
+pub use state::SubagentSnapshot;
+pub use tools::{
+    CLOSE_AGENT_TOOL_NAME, CloseAgentTool, INTERRUPT_AGENT_TOOL_NAME, InterruptAgentTool, LIST_AGENTS_TOOL_NAME,
+    ListAgentsTool, RESUME_AGENT_TOOL_NAME, ResumeAgentTool, SEND_MESSAGE_TOOL_NAME, SUBAGENT_TOOL_NAMES,
+    SendMessageTool, WAIT_AGENT_TOOL_NAME, WAIT_DEFAULT_TIMEOUT_MS, WAIT_MAX_TIMEOUT_MS, WAIT_RESULT_MAX_CHARS,
+    WaitAgentTool,
+};
+
+#[cfg(test)]
+#[path = "test_support.rs"]
+mod test_support;

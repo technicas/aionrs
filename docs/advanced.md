@@ -4,27 +4,84 @@
 
 The LLM can use the Spawn tool to create independent sub-agents that run tasks in parallel. Each sub-agent has its own conversation context, inherits the parent agent's runtime tool policy, and shares the parent agent's LLM provider (connection pool reuse). Fork-mode overrides can further restrict inherited tools but cannot restore tools denied to the parent.
 
+Sub-agents are session-scoped and in-process. They are distinct from team members (managed by the AionCore `team_*` MCP tools, which run as separate sessions/processes) and from fork-mode skill sub-agents (which stay blocking and do not enter the sub-agent manager).
+
 ### Use Cases
 
 - "Search these 3 files simultaneously and summarize each"
 - "Run tests and lint in parallel"
 - "Search for X in the codebase while reading Y"
 
+### Foreground vs. background
+
+- **Foreground** (`Spawn` without `run_in_background`): blocks until every task
+  finishes and returns the combined results exactly as before.
+- **Background** (`Spawn` with `run_in_background: true`): starts one driver
+  task per sub-agent, returns `Started subagent <id> (<name>)` per task
+  immediately, and is managed with:
+  - `ListAgents { include_closed? }` — list status, turns, tokens, elapsed
+    time, prompt preview (category `info`, visible in Plan Mode)
+  - `WaitAgent { ids?, all?, timeout_ms? }` — wait for terminal states and
+    read results (single result capped at 16,000 chars)
+  - `SendMessage { id, message }` — queue a message for the next turn while
+    running, or start a new turn from completed/failed/interrupted history
+  - `InterruptAgent { id }` — cooperative cancellation at the next safe
+    boundary; the currently executing tool finishes first
+  - `ResumeAgent { id, message? }` — resume a stopped sub-agent (default
+    prompt: `Continue from where you stopped and complete the original task.`)
+  - `CloseAgent { id }` — interrupt, release engine/buffers, and free the
+    concurrency and retention slots (idempotent)
+
+Background completion does **not** notify the parent turn: the parent polls
+with `WaitAgent` or `ListAgents`. Sub-agent internal tool steps are not nested
+into the parent stream; only lifecycle updates and the final result are exposed.
+
+### Lifecycle states
+
+`running → completed | failed | interrupted → (resume) running`, and `closed`
+as the terminal state. `InterruptAgent` preserves history so the sub-agent can
+be resumed; `CloseAgent` is permanent.
+
 ### Limits
 
-| Setting | Default | Description |
-|---------|---------|-------------|
-| Max parallel sub-agents | 5 | Prevents resource exhaustion |
-| Sub-agent max turns | 10 | Per sub-agent run turn limit |
-| Sub-agent max tokens | 4096 | Per sub-agent response token limit |
+| Setting | Default | Range | Description |
+|---------|---------|-------|-------------|
+| `max_parallel` | 5 | 1–16 | Running background entries plus the tasks of a foreground `Spawn` call |
+| `max_turns` | 200 | 1–1000 | Default per-sub-agent run turn limit (override per task, ≤ config) |
+| `max_output_tokens` | 4096 | 256–32768 | Default per-response output token limit (override per task, ≤ config) |
+| `max_total` | 32 | 1–128 | Non-closed entries retained per session (running/completed/failed/interrupted; closed excluded) |
+
+### Configuration
+
+Only the **user-level** config (`<config dir>/aionrs/config.toml`) may set
+`[subagent]`; a project `.aionrs.toml` section is ignored with a warning (same
+trust model as `[tools]`). Out-of-range values are clamped to the bounds above
+with a warning.
+
+```toml
+[subagent]
+max_parallel = 5
+max_turns = 200
+max_output_tokens = 4096
+max_total = 32
+```
+
+Exceeding `max_parallel` or `max_total` returns an explicit error and starts
+nothing (no queueing, no automatic eviction).
 
 ### Behavior
 
 - Sub-agents auto-approve all tool calls (no confirmation prompts)
 - Sub-agents cannot exceed the parent agent's runtime tool policy
-- Sub-agents do not save sessions
-- Sub-agents run silently (no stdout output)
-- All results are merged and returned to the parent agent
+- Sub-agents run with the existing 6-tool registry (Read, Write, Edit,
+  ExecCommand, Grep, Glob); they cannot call `Spawn` or the lifecycle tools
+- Sub-agents do not save sessions and run silently (no stdout output)
+- Background lifecycle updates are emitted through
+  `OutputSink::emit_subagent_update` (`ProtocolEvent::SubagentUpdate` with
+  `subagent_id`, `name`, `status`, optional `parent_call_id`, `description`,
+  `turns`, `tokens_in`, `tokens_out`, `elapsed_ms`)
+- Session shutdown (`close_all` / `close_all_and_wait`) cancels and closes all
+  remaining background sub-agents
 
 ---
 

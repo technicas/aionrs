@@ -4,15 +4,20 @@ use aion_config::compat::ProviderCompat;
 use aion_protocol::events::{Capabilities, ErrorInfo, ProtocolEvent, Usage};
 use aion_protocol::writer::{ProtocolEmitter, ProtocolWriter};
 
-use super::OutputSink;
+use super::{OutputSink, SubagentUpdateEvent};
 
 /// JSON stream protocol output sink
 pub struct ProtocolSink {
-    writer: Arc<ProtocolWriter>,
+    writer: Arc<dyn ProtocolEmitter>,
 }
 
 impl ProtocolSink {
     pub fn new(writer: Arc<ProtocolWriter>) -> Self {
+        Self { writer }
+    }
+
+    /// Build a sink over any protocol emitter (used by host adapters/tests).
+    pub fn with_emitter(writer: Arc<dyn ProtocolEmitter>) -> Self {
         Self { writer }
     }
 
@@ -32,8 +37,8 @@ impl ProtocolSink {
         });
     }
 
-    /// Access the underlying writer for custom events
-    pub fn writer(&self) -> &Arc<ProtocolWriter> {
+    /// Access the underlying emitter for custom events
+    pub fn writer(&self) -> &Arc<dyn ProtocolEmitter> {
         &self.writer
     }
 
@@ -136,4 +141,28 @@ impl OutputSink for ProtocolSink {
             message: msg.to_string(),
         });
     }
+
+    fn emit_subagent_update(&self, event: &SubagentUpdateEvent) {
+        if self
+            .writer
+            .emit(&ProtocolEvent::SubagentUpdate {
+                subagent_id: event.subagent_id.clone(),
+                name: event.name.clone(),
+                status: event.status,
+                parent_call_id: event.parent_call_id.clone(),
+                description: event.description.clone(),
+                turns: event.turns,
+                tokens_in: event.tokens_in,
+                tokens_out: event.tokens_out,
+                elapsed_ms: event.elapsed_ms,
+            })
+            .is_err()
+        {
+            tracing::debug!(target: "aion_agent", "failed to emit subagent_update event");
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "protocol_sink_test.rs"]
+mod protocol_sink_test;

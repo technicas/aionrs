@@ -3,6 +3,7 @@
 pub mod agents_md;
 pub mod bootstrap;
 pub mod cache_diagnostics;
+pub mod cancel;
 pub mod commands;
 pub mod compact;
 pub mod confirm;
@@ -19,6 +20,7 @@ pub mod skill_tool;
 pub mod spawn_tool;
 pub mod spawner;
 mod stream;
+pub mod subagent;
 mod tool_call;
 pub mod tool_policy;
 mod turn;

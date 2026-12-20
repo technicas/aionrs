@@ -11,6 +11,7 @@ use crate::hooks::HooksConfig;
 use crate::logging::LoggingConfig;
 use crate::plan::PlanConfig;
 use crate::shell::ShellConfig;
+use crate::subagent::SubagentConfig;
 use aion_types::llm::ThinkingConfig;
 
 // ---------------------------------------------------------------------------
@@ -99,6 +100,10 @@ pub struct ConfigFile {
 
     #[serde(default)]
     pub plan: PlanConfig,
+
+    /// Sub-agent limits and defaults. Only the user-level config is honored.
+    #[serde(default)]
+    pub subagent: SubagentConfig,
 
     #[serde(default)]
     pub shell: ShellConfig,
@@ -298,6 +303,7 @@ pub struct Config {
     pub session: SessionConfig,
     pub compact: CompactConfig,
     pub plan: PlanConfig,
+    pub subagent: SubagentConfig,
     pub shell: ShellConfig,
     pub file_cache: FileCacheConfig,
     pub hooks: HooksConfig,
@@ -462,6 +468,7 @@ impl Config {
             session: merged.session,
             compact: merged.compact,
             plan: merged.plan,
+            subagent: merged.subagent.clamped(),
             shell: merged.shell,
             file_cache: merged.file_cache,
             hooks: merged.hooks,
@@ -772,6 +779,17 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
         global.plan
     };
 
+    // Sub-agent limits: only the user-level config may configure them, the
+    // same trust model as [tools]. A repository's .aionrs.toml travels with
+    // the repository and must not be able to widen its own limits.
+    if project.subagent != SubagentConfig::default() {
+        tracing::warn!(
+            target: "aion_config",
+            "[subagent] settings in the project config are ignored; configure them in the user-level config"
+        );
+    }
+    let subagent = global.subagent;
+
     // File cache: project overrides global if any field differs from default.
     let file_cache = if !project.file_cache.enabled
         || project.file_cache.max_entries != FileCacheConfig::default().max_entries
@@ -814,6 +832,7 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
         session,
         compact,
         plan,
+        subagent,
         shell,
         file_cache,
         hooks,
@@ -1073,7 +1092,14 @@ enabled = true
 directory = ".aionrs/sessions"  # relative to project root
 max_sessions = 20                # auto-cleanup oldest
 
-# Hook system: run shell commands at tool lifecycle events
+# Sub-agent limits (user-level config only; project [subagent] is ignored)
+# [subagent]
+# max_parallel = 5               # concurrent sub-agents (1-16)
+# max_turns = 200                # default model turns per sub-agent run (1-1000)
+# max_output_tokens = 4096       # default output token limit per response (256-32768)
+# max_total = 32                 # retained sub-agent entries per session, excluding closed (1-128)
+
+# hook system: run shell commands at tool lifecycle events
 # [[hooks.post_tool_use]]
 # name = "rustfmt"
 # tool_match = ["Write", "Edit"]

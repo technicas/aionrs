@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cache_diagnostics::{CacheBreakDetector, CacheDiagnostic, CacheStats};
+use crate::cancel::CancelFlag;
 use crate::commands::{CommandContext, CommandRegistry, CommandResult, SlashCommand, default_registry};
 use crate::compact::auto::{CompactError, autocompact, should_autocompact};
 use crate::compact::emergency::is_at_emergency_limit;
@@ -148,6 +149,8 @@ pub struct AgentEngine {
     plan_directory: PathBuf,
     /// Optional protocol emitter used to send structured host events.
     protocol_writer: Option<Arc<dyn ProtocolEmitter>>,
+    /// Optional cooperative cancellation flag (used by background sub-agents).
+    cancel_flag: Option<Arc<CancelFlag>>,
 
     // Compaction and plan-mode state.
     /// Static compaction thresholds, flags, and sizing configuration.
@@ -252,6 +255,7 @@ impl AgentEngine {
             workspace,
             plan_directory,
             protocol_writer: None,
+            cancel_flag: None,
             compact_config,
             compact_state: CompactState::new(),
             context_state: ContextState::default(),
@@ -355,6 +359,7 @@ impl AgentEngine {
             workspace,
             plan_directory,
             protocol_writer: None,
+            cancel_flag: None,
             compact_config,
             compact_state,
             context_state,
@@ -446,6 +451,21 @@ impl AgentEngine {
 
     pub fn set_protocol_writer(&mut self, writer: Arc<dyn ProtocolEmitter>) {
         self.protocol_writer = Some(writer);
+    }
+
+    /// Attach a cooperative cancellation flag. The engine checks it at safe
+    /// boundaries (stream wait, turn start, tool-round start) and returns
+    /// [`AgentError::Interrupted`] when it is set.
+    pub fn set_cancel_flag(&mut self, flag: Arc<CancelFlag>) {
+        self.cancel_flag = Some(flag);
+    }
+
+    pub fn clear_cancel_flag(&mut self) {
+        self.cancel_flag = None;
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.as_ref().is_some_and(|flag| flag.is_cancelled())
     }
 
     /// Set the initial reasoning effort override (used by sub-agents spawned with an effort override).
@@ -551,6 +571,10 @@ impl AgentEngine {
             self.max_tool_call_failure_turns,
         );
         loop {
+            if self.is_cancelled() {
+                self.save_session();
+                return Err(AgentError::Interrupted);
+            }
             if let Some(limit) = guards.turn_budget_reached() {
                 self.save_session();
                 let message = format!(
@@ -806,6 +830,13 @@ impl AgentEngine {
     /// A `Quit` from tool execution is surfaced as `AgentError::UserAborted`
     /// after saving the session.
     async fn execute_tool_round(&mut self, tool_calls: &[ContentBlock]) -> Result<ToolRoundOutput, AgentError> {
+        if self.is_cancelled() {
+            // The assistant tool_use message is already in history; the
+            // caller is expected to run `abort_current_turn` after this error
+            // so the pending tool_use blocks get synthetic results.
+            self.save_session();
+            return Err(AgentError::Interrupted);
+        }
         let tool_call_malformed_reasons: Vec<_> = tool_calls
             .iter()
             .map(|call| {
@@ -1026,6 +1057,37 @@ impl AgentEngine {
         }
     }
 
+    /// Open the provider stream, racing stream creation against cancellation.
+    async fn start_provider_stream(&self, request: &LlmRequest) -> Result<Receiver<LlmEvent>, AgentError> {
+        let Some(cancel) = self.cancel_flag.as_ref() else {
+            return Ok(self.provider.stream(request).await?);
+        };
+        if cancel.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(AgentError::Interrupted),
+            result = self.provider.stream(request) => Ok(result?),
+        }
+    }
+
+    /// Receive the next provider event, racing against cancellation so a
+    /// cancelled stream drops its receiver promptly.
+    async fn next_stream_event(&self, rx: &mut Receiver<LlmEvent>) -> Result<Option<LlmEvent>, AgentError> {
+        let Some(cancel) = self.cancel_flag.as_ref() else {
+            return Ok(rx.recv().await);
+        };
+        if cancel.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(AgentError::Interrupted),
+            event = rx.recv() => Ok(event),
+        }
+    }
+
     async fn run_turn(&mut self, kind: TurnKind) -> Result<StreamOutcome, AgentError> {
         let span = info_span!(
             target: "aion_agent",
@@ -1039,7 +1101,7 @@ impl AgentEngine {
             // autocompact nor emergency will fire.
             self.run_compaction().await?;
             let request = self.build_request(kind);
-            let mut rx = self.provider.stream(&request).await?;
+            let mut rx = self.start_provider_stream(&request).await?;
             let outcome = self.consume_stream(&mut rx).await?;
             let has_provider_usage = self.record_turn_usage(&outcome.usage);
             if !has_provider_usage {
@@ -1140,7 +1202,7 @@ impl AgentEngine {
         let mut stop_reason = StopReason::EndTurn;
         let mut usage = TokenUsage::default();
 
-        while let Some(event) = rx.recv().await {
+        while let Some(event) = self.next_stream_event(rx).await? {
             match event {
                 LlmEvent::TextDelta(text) => {
                     self.output.emit_text_delta(&text, &self.msg_id);

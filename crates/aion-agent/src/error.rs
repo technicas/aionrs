@@ -16,6 +16,8 @@ pub enum AgentError {
     Provider(#[from] ProviderError),
     #[error("User aborted the session")]
     UserAborted,
+    #[error("Agent execution interrupted")]
+    Interrupted,
     #[error("Context window nearly full ({input_tokens} tokens used, limit {limit})")]
     ContextTooLong { input_tokens: u64, limit: usize },
 }

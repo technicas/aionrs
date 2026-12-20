@@ -66,6 +66,15 @@ pub trait Tool: Send + Sync {
         self.execute(input).await.into()
     }
 
+    /// Execute the tool with the originating tool-call id.
+    ///
+    /// Only tools that need the call id (for example `Spawn` recording the
+    /// parent call on background sub-agents) override this; the default
+    /// delegates to [`Tool::execute_with_follow_up`].
+    async fn execute_with_call_id(&self, input: Value, _call_id: &str) -> ToolExecutionOutput {
+        self.execute_with_follow_up(input).await
+    }
+
     /// Whether advertising and executing this tool requires image-input
     /// support from the currently selected model.
     fn requires_image_input(&self) -> bool {

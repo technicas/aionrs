@@ -117,7 +117,7 @@ Agent wants to invoke a tool and needs client approval. Agent PAUSES execution u
 | Field | Type | Description |
 |-------|------|-------------|
 | `call_id` | string | Unique ID for this tool invocation |
-| `tool.name` | string | Tool name: `Read`, `Write`, `Edit`, `ExecCommand`, `Glob`, `Grep`, `Spawn`, or MCP tool name |
+| `tool.name` | string | Tool name: `Read`, `Write`, `Edit`, `ExecCommand`, `Glob`, `Grep`, `Spawn`, sub-agent lifecycle tools (`ListAgents`, `SendMessage`, `WaitAgent`, `InterruptAgent`, `ResumeAgent`, `CloseAgent`), or MCP tool name |
 | `tool.category` | string | `"info"` (read-only), `"edit"` (file mutation), `"exec"` (shell), `"mcp"` (MCP tool) |
 | `tool.args` | object | Tool arguments |
 | `tool.description` | string | Human-readable one-line description |
@@ -133,6 +133,8 @@ Agent wants to invoke a tool and needs client approval. Agent PAUSES execution u
 | `Edit` | `edit` | Modifies file content |
 | `ExecCommand` | `exec` | Executes shell commands |
 | `Spawn` | `exec` | Spawns sub-agent |
+| `ListAgents` | `info` | Lists session sub-agents |
+| `SendMessage` / `WaitAgent` / `InterruptAgent` / `ResumeAgent` / `CloseAgent` | `exec` | Sub-agent lifecycle management |
 | MCP tools | `mcp` | External MCP server tools |
 
 > **Note**: When `auto_approve = true` (yolo mode) or when a tool is in the `allow_list`, the agent executes immediately and emits `tool_running` directly, skipping `tool_request`.
@@ -356,6 +358,42 @@ The agent submitted an implementation plan via `ExitPlanMode` and waits for the 
 | `plan_path` | string? | Plan file path when the plan came from a file; omitted otherwise |
 
 Approved exits Plan Mode; rejected keeps Plan Mode and returns optional feedback to the model. The ordinary `tool_request` / `tool_running` / `tool_result` events are suppressed for a submitted plan.
+
+### 1.17 `subagent_update`
+
+Lifecycle status update for a session-scoped background sub-agent. Emitted via
+`OutputSink::emit_subagent_update` whenever the manager starts a run or the
+entry reaches a new state.
+
+```json
+{
+  "type": "subagent_update",
+  "subagent_id": "sa_1a2b3c4d",
+  "name": "explore",
+  "status": "running",
+  "parent_call_id": "call_spawn_1",
+  "description": "Summarize src/a",
+  "turns": 0,
+  "tokens_in": 0,
+  "tokens_out": 0,
+  "elapsed_ms": 0
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `subagent_id` | string | Stable id (`sa_` + 8 hex chars) used by lifecycle tools |
+| `name` | string | Sub-agent name from `Spawn` |
+| `status` | string | `running` \| `completed` \| `failed` \| `interrupted` \| `closed` |
+| `parent_call_id` | string? | Tool-call id of the foreground/background `Spawn` call; omitted when unavailable |
+| `description` | string? | Prompt preview (≤ 80 characters) |
+| `turns` | integer? | Cumulative model turns across runs |
+| `tokens_in` / `tokens_out` | integer? | Cumulative usage reported by the sub-agent engine |
+| `elapsed_ms` | integer? | Active elapsed time in milliseconds |
+
+This event is informational only; lifecycle control is model-driven through the
+`ListAgents` / `SendMessage` / `WaitAgent` / `InterruptAgent` / `ResumeAgent` /
+`CloseAgent` tools. It carries no new client→agent command.
 
 ## 2. Client → Agent Commands (stdin)
 

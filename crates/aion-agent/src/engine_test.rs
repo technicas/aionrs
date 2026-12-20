@@ -71,6 +71,7 @@ mod tests_set_config {
             approval_manager: None,
             ask_manager: None,
             protocol_writer: None,
+            cancel_flag: None,
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: super::CompactState::new(),
             context_state: Default::default(),
@@ -453,6 +454,7 @@ mod tests_phase6 {
             approval_manager: None,
             ask_manager: None,
             protocol_writer: None,
+            cancel_flag: None,
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: super::CompactState::new(),
             context_state: Default::default(),
@@ -744,6 +746,7 @@ mod tests_compact {
             approval_manager: None,
             ask_manager: None,
             protocol_writer: None,
+            cancel_flag: None,
             compact_config,
             compact_state,
             context_state: Default::default(),
@@ -1509,6 +1512,7 @@ mod tests_plan_mode {
             approval_manager: None,
             ask_manager: None,
             protocol_writer: None,
+            cancel_flag: None,
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: CompactState::new(),
             context_state: Default::default(),
@@ -1735,6 +1739,7 @@ mod tests_handle_command {
             approval_manager: None,
             ask_manager: None,
             protocol_writer: None,
+            cancel_flag: None,
             compact_config: CompactConfig::default(),
             compact_state: CompactState::new(),
             context_state: Default::default(),
@@ -2783,6 +2788,7 @@ mod tests_tool_policy_enforcement {
             approval_manager: None,
             ask_manager: None,
             protocol_writer: None,
+            cancel_flag: None,
             compact_config: Default::default(),
             compact_state: CompactState::new(),
             context_state: Default::default(),
@@ -3600,5 +3606,258 @@ mod plan_engine_tests {
         assert!(emitter.events().is_empty(), "invalid plan must not emit PlanSubmitted");
         assert!(engine.plan_state.is_active, "invalid plan must not exit plan mode");
         assert!(flag.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod subagent_cancel_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::mpsc;
+
+    use aion_config::config::{CliArgs, Config};
+    use aion_providers::error::ProviderError;
+    use aion_providers::provider::LlmProvider;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::llm::{LlmEvent, LlmRequest};
+    use aion_types::message::{ContentBlock, Role, StopReason, TokenUsage};
+
+    use super::{AgentEngine, AgentError};
+    use crate::cancel::CancelFlag;
+    use crate::output::OutputSink;
+
+    struct NullOutput;
+    impl OutputSink for NullOutput {
+        fn emit_text_delta(&self, _: &str, _: &str) {}
+        fn emit_thinking(&self, _: &str, _: &str) {}
+        fn emit_tool_call(&self, _: &str, _: &str, _: &str) {}
+        fn emit_tool_result(&self, _: &str, _: &str, _: bool, _: &str) {}
+        fn emit_stream_start(&self, _: &str) {}
+        fn emit_stream_end(&self, _: &str, _: usize, _: u64, _: u64, _: u64, _: u64) {}
+        fn emit_error(&self, _: &str) {}
+        fn emit_info(&self, _: &str) {}
+    }
+
+    fn test_config() -> Config {
+        let mut config = Config::resolve(&CliArgs {
+            provider: Some("anthropic".to_string()),
+            api_key: Some("sk-test".to_string()),
+            base_url: None,
+            model: Some("test-model".to_string()),
+            max_tokens: Some(4096),
+            thinking: None,
+            thinking_budget: None,
+            max_turns: Some(4),
+            max_tool_call_malformed_turns: Some(2),
+            max_tool_call_failure_turns: Some(2),
+            system_prompt: None,
+            profile: None,
+            auto_approve: true,
+            project_dir: None,
+        })
+        .unwrap();
+        config.session.enabled = false;
+        config.tools.auto_approve = true;
+        config
+    }
+
+    struct BlockingStreamProvider {
+        requests: Mutex<usize>,
+        held: Mutex<Vec<mpsc::Sender<LlmEvent>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for BlockingStreamProvider {
+        async fn stream(&self, _: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            *self.requests.lock().unwrap() += 1;
+            let (tx, rx) = mpsc::channel(8);
+            tx.try_send(LlmEvent::TextDelta("partial".to_string())).unwrap();
+            // Hold the sender so the stream never reaches `Done`.
+            self.held.lock().unwrap().push(tx);
+            Ok(rx)
+        }
+    }
+
+    struct NeverStreamProvider {
+        requests: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for NeverStreamProvider {
+        async fn stream(&self, _: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            *self.requests.lock().unwrap() += 1;
+            let (_tx, rx) = mpsc::channel(1);
+            Ok(rx)
+        }
+    }
+
+    fn build_engine(provider: Arc<dyn LlmProvider>) -> AgentEngine {
+        AgentEngine::new_with_provider(
+            provider,
+            test_config(),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            std::env::temp_dir(),
+        )
+    }
+
+    #[tokio::test]
+    async fn cancel_before_run_returns_interrupted_without_calling_provider() {
+        let provider = Arc::new(NeverStreamProvider {
+            requests: Mutex::new(0),
+        });
+        let mut engine = build_engine(provider.clone());
+        let cancel = Arc::new(CancelFlag::new());
+        cancel.cancel();
+        engine.set_cancel_flag(cancel);
+
+        let result = engine.run("hello", "m1").await;
+
+        assert!(matches!(result, Err(AgentError::Interrupted)), "{result:?}");
+        assert_eq!(*provider.requests.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_stream_returns_interrupted() {
+        let provider = Arc::new(BlockingStreamProvider {
+            requests: Mutex::new(0),
+            held: Mutex::new(Vec::new()),
+        });
+        let mut engine = build_engine(provider.clone());
+        let cancel = Arc::new(CancelFlag::new());
+        engine.set_cancel_flag(cancel.clone());
+
+        let cancel_handle = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run("hello", "m1").await });
+
+        for _ in 0..200 {
+            if *provider.requests.lock().unwrap() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(*provider.requests.lock().unwrap(), 1, "provider should be streaming");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        cancel_handle.cancel();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), run_task)
+            .await
+            .expect("run should return promptly after cancel")
+            .expect("run task should not panic");
+        assert!(matches!(result, Err(AgentError::Interrupted)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn cancel_before_tool_round_returns_interrupted_and_abort_closes_tool_use() {
+        let provider = Arc::new(NeverStreamProvider {
+            requests: Mutex::new(0),
+        });
+        let mut engine = build_engine(provider);
+        let cancel = Arc::new(CancelFlag::new());
+        cancel.cancel();
+        engine.set_cancel_flag(cancel);
+
+        // Simulate the assistant tool_use message already being in history.
+        engine.messages.push(aion_types::message::Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolUse {
+                id: "call_1".to_string(),
+                name: "Read".to_string(),
+                input: serde_json::json!({ "file_path": "x" }),
+                extra: None,
+            }],
+        ));
+
+        let calls = vec![ContentBlock::ToolUse {
+            id: "call_1".to_string(),
+            name: "Read".to_string(),
+            input: serde_json::json!({ "file_path": "x" }),
+            extra: None,
+        }];
+        let outcome = engine.execute_tool_round(&calls).await;
+        assert!(matches!(outcome, Err(AgentError::Interrupted)));
+
+        engine.abort_current_turn("Subagent interrupted");
+        let last = engine.messages.last().expect("synthetic tool result");
+        assert_eq!(last.role, Role::User);
+        assert!(matches!(
+            &last.content[0],
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: true
+            } if tool_use_id == "call_1" && content == "Subagent interrupted"
+        ));
+    }
+
+    struct BlockingThenTextProvider {
+        requests: Mutex<usize>,
+        held: Mutex<Vec<mpsc::Sender<LlmEvent>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for BlockingThenTextProvider {
+        async fn stream(&self, _: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            let mut requests = self.requests.lock().unwrap();
+            *requests += 1;
+            let call = *requests;
+            drop(requests);
+            let (tx, rx) = mpsc::channel(8);
+            if call == 1 {
+                tx.try_send(LlmEvent::TextDelta("partial".to_string())).unwrap();
+                self.held.lock().unwrap().push(tx);
+            } else {
+                tx.try_send(LlmEvent::TextDelta("continued".to_string())).unwrap();
+                tx.try_send(LlmEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage {
+                        input_tokens: 7,
+                        output_tokens: 3,
+                        ..TokenUsage::default()
+                    },
+                })
+                .unwrap();
+            }
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_stream_keeps_user_prompt_history_resumable() {
+        let provider = Arc::new(BlockingThenTextProvider {
+            requests: Mutex::new(0),
+            held: Mutex::new(Vec::new()),
+        });
+        let mut engine = build_engine(provider.clone());
+        let cancel = Arc::new(CancelFlag::new());
+        engine.set_cancel_flag(cancel.clone());
+        let run_task = tokio::spawn(async move {
+            let outcome = engine.run("hello", "m1").await;
+            (engine, outcome)
+        });
+        for _ in 0..200 {
+            if *provider.requests.lock().unwrap() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        cancel.cancel();
+        let (mut engine, outcome) = run_task.await.unwrap();
+        assert!(matches!(outcome, Err(AgentError::Interrupted)));
+
+        // The cancelled stream added no assistant message; history ends with the
+        // user prompt, and abort_current_turn is a no-op leaving it valid.
+        engine.abort_current_turn("Subagent interrupted");
+        let last = engine.messages.last().expect("user prompt remains");
+        assert_eq!(last.role, Role::User);
+        assert!(matches!(&last.content[0], ContentBlock::Text { text } if text == "hello"));
+
+        // Clearing the cancellation lets a resumed run continue from that history.
+        cancel.reset();
+        engine.clear_cancel_flag();
+        let result = engine.run("continue", "m2").await.unwrap();
+        assert_eq!(result.text, "continued");
+        assert_eq!(result.usage.input_tokens, 7);
     }
 }

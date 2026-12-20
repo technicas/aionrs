@@ -1805,4 +1805,75 @@ max_tokens_field = "max_tokens"
         );
         assert_eq!(config.compat.max_tokens_field(), "max_tokens");
     }
+
+    #[test]
+    fn test_merge_config_subagent_global_used_when_project_default() {
+        let global = ConfigFile {
+            subagent: crate::subagent::SubagentConfig {
+                max_parallel: 3,
+                max_turns: 40,
+                max_output_tokens: 2048,
+                max_total: 12,
+            },
+            ..Default::default()
+        };
+
+        let merged = merge_config_files(global, ConfigFile::default());
+
+        assert_eq!(merged.subagent.max_parallel, 3);
+        assert_eq!(merged.subagent.max_turns, 40);
+        assert_eq!(merged.subagent.max_output_tokens, 2048);
+        assert_eq!(merged.subagent.max_total, 12);
+    }
+
+    #[test]
+    fn test_merge_config_project_subagent_is_ignored() {
+        let global = ConfigFile {
+            subagent: crate::subagent::SubagentConfig {
+                max_parallel: 3,
+                max_turns: 40,
+                max_output_tokens: 2048,
+                max_total: 12,
+            },
+            ..Default::default()
+        };
+        let project = ConfigFile {
+            subagent: crate::subagent::SubagentConfig {
+                max_parallel: 16,
+                max_turns: 1000,
+                max_output_tokens: 32768,
+                max_total: 128,
+            },
+            ..Default::default()
+        };
+
+        let merged = merge_config_files(global, project);
+
+        assert_eq!(
+            merged.subagent.max_parallel, 3,
+            "project [subagent] must not override the user-level config"
+        );
+        assert_eq!(merged.subagent.max_turns, 40);
+        assert_eq!(merged.subagent.max_output_tokens, 2048);
+        assert_eq!(merged.subagent.max_total, 12);
+    }
+
+    #[test]
+    fn test_merge_config_project_subagent_ignored_when_global_default() {
+        let project = ConfigFile {
+            subagent: crate::subagent::SubagentConfig {
+                max_parallel: 16,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let merged = merge_config_files(ConfigFile::default(), project);
+
+        assert_eq!(
+            merged.subagent,
+            crate::subagent::SubagentConfig::default(),
+            "a project-only [subagent] section must be ignored entirely"
+        );
+    }
 }

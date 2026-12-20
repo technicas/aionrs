@@ -11,3 +11,4 @@ pub mod plan;
 pub mod schema;
 mod secure_fs;
 pub mod shell;
+pub mod subagent;
