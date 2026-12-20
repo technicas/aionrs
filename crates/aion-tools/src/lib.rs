@@ -1,3 +1,5 @@
+pub mod background;
+pub mod background_tools;
 pub mod edit;
 pub mod exec_command;
 pub mod file_cache;

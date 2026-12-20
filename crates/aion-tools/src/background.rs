@@ -1,0 +1,467 @@
+//! Background process table for `ExecCommand` (`run_in_background`) and its
+//! companion tools (`BashOutput`, `KillShell`, `ListBackgroundTasks`).
+//!
+//! Each background task owns a containment handle ([`ContainedChild`]) so its
+//! whole process tree can be terminated (Windows Job Object / Unix process
+//! group), and redirects stdout/stderr into a per-task log file under the
+//! manager-controlled log directory. No user-supplied path participates in the
+//! log location.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aion_config::shell::{ResolvedShell, shell_command_builder};
+use aion_process::ContainedChild;
+
+/// Maximum number of tasks (running + finished) retained per session.
+pub const MAX_BACKGROUND_TASKS: usize = 64;
+/// Maximum wait requested via `BashOutput`'s `wait` parameter.
+pub const MAX_WAIT_MS: u64 = 30_000;
+/// Maximum bytes returned by one `BashOutput` call.
+pub const MAX_READ_BYTES: usize = 50_000;
+const KILL_WAIT: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundTaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Killed,
+}
+
+impl BackgroundTaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BackgroundTaskSnapshot {
+    pub id: String,
+    pub command: String,
+    pub status: BackgroundTaskStatus,
+    pub exit_code: Option<i32>,
+    pub output_path: PathBuf,
+    pub elapsed_ms: u64,
+}
+
+impl BackgroundTaskSnapshot {
+    pub fn status_line(&self) -> String {
+        match (self.status, self.exit_code) {
+            (BackgroundTaskStatus::Killed, _) => BackgroundTaskStatus::Killed.as_str().to_string(),
+            (_, Some(code)) => format!("{} (exit code {code})", self.status.as_str()),
+            (_, None) => self.status.as_str().to_string(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ReadOutput {
+    pub snapshot: BackgroundTaskSnapshot,
+    /// New output since the previous `BashOutput` call for this task (may be
+    /// filtered). Empty when nothing new arrived.
+    pub output: String,
+    /// More unread bytes remain in the log after this call.
+    pub has_more: bool,
+}
+
+struct TaskState {
+    command: String,
+    output_path: PathBuf,
+    status: BackgroundTaskStatus,
+    exit_code: Option<i32>,
+    killed: bool,
+    read_offset: u64,
+    started_at: Instant,
+    child: Option<ContainedChild>,
+}
+
+impl TaskState {
+    fn snapshot(&self, id: &str) -> BackgroundTaskSnapshot {
+        BackgroundTaskSnapshot {
+            id: id.to_owned(),
+            command: self.command.clone(),
+            status: self.status,
+            exit_code: self.exit_code,
+            output_path: self.output_path.clone(),
+            elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+        }
+    }
+
+    fn refresh(&mut self) {
+        if self.status != BackgroundTaskStatus::Running {
+            return;
+        }
+        let exited = match self.child.as_mut() {
+            Some(child) => child.try_wait().unwrap_or_default(),
+            None => None,
+        };
+        if let Some(status) = exited {
+            if self.killed {
+                // A forced termination's exit code is synthetic; omit it.
+                self.exit_code = None;
+                self.status = BackgroundTaskStatus::Killed;
+            } else {
+                self.exit_code = status.code();
+                self.status = if self.exit_code == Some(0) {
+                    BackgroundTaskStatus::Completed
+                } else {
+                    BackgroundTaskStatus::Failed
+                };
+            }
+            self.child = None;
+        }
+    }
+}
+
+struct TaskEntry {
+    id: String,
+    state: Mutex<TaskState>,
+}
+
+impl TaskEntry {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TaskState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+pub struct BackgroundTaskManager {
+    log_dir: PathBuf,
+    owned_dir: Option<PathBuf>,
+    next_id: AtomicU64,
+    tasks: Mutex<HashMap<String, Arc<TaskEntry>>>,
+}
+
+impl BackgroundTaskManager {
+    /// Manager writing task logs under `log_dir` (created lazily at spawn).
+    pub fn new(log_dir: PathBuf) -> Self {
+        Self {
+            log_dir,
+            owned_dir: None,
+            next_id: AtomicU64::new(1),
+            tasks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Manager with a unique directory under the OS temp dir, removed on drop.
+    pub fn with_temp_dir() -> Self {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let suffix = NEXT_MANAGER_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("aionrs-background-{}-{unique:x}-{suffix}", std::process::id()));
+        Self {
+            log_dir: dir.clone(),
+            owned_dir: Some(dir),
+            next_id: AtomicU64::new(1),
+            tasks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn log_dir(&self) -> &Path {
+        &self.log_dir
+    }
+
+    fn tasks(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<TaskEntry>>> {
+        self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lookup(&self, id: &str) -> Result<Arc<TaskEntry>, String> {
+        self.tasks()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Background task not found: {id}"))
+    }
+
+    fn next_task_id(&self) -> String {
+        loop {
+            let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let id = format!("b{sequence:07x}");
+            if !self.tasks().contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// Spawn `command` in the background. Returns immediately with the task
+    /// snapshot (status `running`); stdout and stderr are appended to the
+    /// task's log file.
+    pub fn spawn(
+        &self,
+        command: &str,
+        shell: &ResolvedShell,
+        cwd: &Path,
+        runtime_env: &HashMap<String, String>,
+    ) -> Result<BackgroundTaskSnapshot, String> {
+        if self.tasks().len() >= MAX_BACKGROUND_TASKS {
+            return Err(format!(
+                "Too many background tasks (maximum {MAX_BACKGROUND_TASKS}); stop or let some finish first"
+            ));
+        }
+        std::fs::create_dir_all(&self.log_dir).map_err(|error| {
+            format!(
+                "Failed to create background task log directory {}: {error}",
+                self.log_dir.display()
+            )
+        })?;
+
+        let id = self.next_task_id();
+        let output_path = self.log_dir.join(format!("{id}.log"));
+        let log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&output_path)
+            .map_err(|error| format!("Failed to open background task log {}: {error}", output_path.display()))?;
+        let stderr_file = log_file
+            .try_clone()
+            .map_err(|error| format!("Failed to clone background task log handle: {error}"))?;
+
+        let mut builder = shell_command_builder(shell, command, false);
+        builder
+            .envs(runtime_env)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(stderr_file));
+
+        let child = ContainedChild::spawn(&mut builder)
+            .map_err(|error| format!("Failed to start background command: {error}"))?;
+        let state = TaskState {
+            command: command.to_owned(),
+            output_path: output_path.clone(),
+            status: BackgroundTaskStatus::Running,
+            exit_code: None,
+            killed: false,
+            read_offset: 0,
+            started_at: Instant::now(),
+            child: Some(child),
+        };
+        let snapshot = state.snapshot(&id);
+        let entry = Arc::new(TaskEntry {
+            id: id.clone(),
+            state: Mutex::new(state),
+        });
+        self.tasks().insert(id, entry);
+        tracing::info!(
+            target: "aion_tools",
+            task_id = %snapshot.id,
+            shell_kind = shell.kind.name(),
+            cwd = %cwd.display(),
+            "background command started"
+        );
+        Ok(snapshot)
+    }
+
+    /// Read new output for `id`, optionally waiting for new output or exit.
+    pub async fn read(&self, id: &str, filter: Option<&str>, wait_ms: u64) -> Result<ReadOutput, String> {
+        let entry = self.lookup(id)?;
+        let wait = Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
+        let deadline = Instant::now() + wait;
+        loop {
+            let (status, offset) = {
+                let mut state = entry.lock();
+                state.refresh();
+                (state.status, state.read_offset)
+            };
+            let log_len = std::fs::metadata(self.log_path(&entry)?)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            let has_new = log_len > offset;
+            if has_new || status != BackgroundTaskStatus::Running || wait.is_zero() || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+
+        let mut state = entry.lock();
+        state.refresh();
+        let snapshot = state.snapshot(&entry.id);
+        let start = state.read_offset;
+        let (text, consumed, has_more) = read_log_chunk(&state.output_path, start, MAX_READ_BYTES)?;
+        state.read_offset = start + consumed as u64;
+        drop(state);
+
+        let output = match filter {
+            Some(filter) if !filter.is_empty() => text
+                .lines()
+                .filter(|line| line.contains(filter))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => text,
+        };
+        Ok(ReadOutput {
+            snapshot,
+            output,
+            has_more,
+        })
+    }
+
+    fn log_path(&self, entry: &TaskEntry) -> Result<PathBuf, String> {
+        Ok(entry.lock().output_path.clone())
+    }
+
+    /// Terminate the task's process tree and wait briefly for it to exit.
+    pub async fn kill(&self, id: &str) -> Result<BackgroundTaskSnapshot, String> {
+        let entry = self.lookup(id)?;
+        {
+            let mut state = entry.lock();
+            state.refresh();
+            if state.status != BackgroundTaskStatus::Running {
+                return Ok(state.snapshot(&entry.id));
+            }
+            state.killed = true;
+            if let Some(child) = state.child.as_mut() {
+                child
+                    .terminate()
+                    .map_err(|error| format!("Failed to terminate background task {id}: {error}"))?;
+            }
+        }
+        let deadline = Instant::now() + KILL_WAIT;
+        loop {
+            {
+                let mut state = entry.lock();
+                state.refresh();
+                if state.status != BackgroundTaskStatus::Running {
+                    let snapshot = state.snapshot(&entry.id);
+                    tracing::info!(
+                        target: "aion_tools",
+                        task_id = %snapshot.id,
+                        status = snapshot.status.as_str(),
+                        "background command terminated"
+                    );
+                    return Ok(snapshot);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "Background task {id} is still running after termination request"
+                ));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// Snapshot every tracked task (statuses refreshed).
+    pub fn list(&self) -> Vec<BackgroundTaskSnapshot> {
+        let entries: Vec<Arc<TaskEntry>> = self.tasks().values().cloned().collect();
+        let mut snapshots: Vec<BackgroundTaskSnapshot> = entries
+            .iter()
+            .map(|entry| {
+                let mut state = entry.lock();
+                state.refresh();
+                state.snapshot(&entry.id)
+            })
+            .collect();
+        snapshots.sort_by(|left, right| left.id.cmp(&right.id));
+        snapshots
+    }
+}
+
+impl Drop for BackgroundTaskManager {
+    fn drop(&mut self) {
+        let entries: Vec<Arc<TaskEntry>> = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for entry in entries {
+            let mut state = entry.lock();
+            if state.status == BackgroundTaskStatus::Running {
+                state.killed = true;
+                if let Some(child) = state.child.as_mut() {
+                    let _terminate_result = child.terminate();
+                }
+                state.refresh();
+            }
+            // Persist the "killed" classification for snapshots taken between
+            // terminate() and the OS reaping the exit status.
+            if state.killed && state.status == BackgroundTaskStatus::Running {
+                state.status = BackgroundTaskStatus::Killed;
+            }
+            state.child = None;
+        }
+        self.tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        if let Some(dir) = &self.owned_dir {
+            let _remove_result = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Read up to `max_bytes` from `path` starting at `offset`, stopping on a UTF-8
+/// char boundary. Returns `(text, bytes_consumed, has_more)`.
+fn read_log_chunk(path: &Path, offset: u64, max_bytes: usize) -> Result<(String, usize, bool), String> {
+    let mut file = File::open(path)
+        .map_err(|error| format!("Failed to open background task output {}: {error}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|error| format!("Failed to stat background task output {}: {error}", path.display()))?
+        .len();
+    if len <= offset {
+        return Ok((String::new(), 0, false));
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| format!("Failed to seek background task output: {error}"))?;
+    let remaining = (len - offset) as usize;
+    let to_read = remaining.min(max_bytes);
+    let mut buffer = vec![0_u8; to_read];
+    let read = file
+        .read(&mut buffer)
+        .map_err(|error| format!("Failed to read background task output: {error}"))?;
+    buffer.truncate(read);
+    let has_more = read < remaining;
+    let consumed = match std::str::from_utf8(&buffer) {
+        Ok(_) => read,
+        Err(error) => {
+            if error.valid_up_to() > 0 {
+                error.valid_up_to()
+            } else if read < remaining {
+                // The first byte starts a multi-byte sequence split by the read
+                // cap; shrink the cap by one byte and retry is overkill for
+                // log chunks. Read the rest of the single character instead.
+                let mut extra = [0_u8; 3];
+                let more = file.read(&mut extra).unwrap_or(0);
+                let mut combined = buffer;
+                combined.extend_from_slice(&extra[..more]);
+                return match std::str::from_utf8(&combined) {
+                    Ok(_) => Ok((
+                        String::from_utf8_lossy(&combined).into_owned(),
+                        combined.len(),
+                        read + more < remaining,
+                    )),
+                    Err(error) => {
+                        let valid = error.valid_up_to();
+                        Ok((String::from_utf8_lossy(&combined[..valid]).into_owned(), valid, true))
+                    }
+                };
+            } else {
+                read
+            }
+        }
+    };
+    let text = String::from_utf8_lossy(&buffer[..consumed]).into_owned();
+    Ok((text, consumed, has_more))
+}
+
+#[cfg(test)]
+#[path = "background_test.rs"]
+mod background_test;

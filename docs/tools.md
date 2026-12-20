@@ -7,7 +7,10 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 | **Read** | Read file contents (with line numbers) | Yes |
 | **Write** | Write files (auto-creates directories) | No |
 | **Edit** | Precise string replacement | No |
-| **ExecCommand** | Execute shell commands | No |
+| **ExecCommand** | Execute shell commands (foreground or background) | No |
+| **BashOutput** | Read/wait for output of a background ExecCommand task | No |
+| **KillShell** | Terminate a background ExecCommand task | No |
+| **ListBackgroundTasks** | List background tasks and their status | Yes |
 | **Grep** | Regex search file contents (via ripgrep) | Yes |
 | **Glob** | Find files by pattern matching | Yes |
 | **ViewImage** | Load a local JPEG, PNG, GIF, or WebP image for model inspection | Yes |
@@ -49,7 +52,37 @@ Find and replace exact strings in a file.
 Execute a shell command and return the result.
 
 - Default timeout: 120 seconds, max 600 seconds
-- Returns exit code, stdout, and stderr
+- Set `run_in_background: true` to start a long-running command (dev server,
+  watcher, large build): it returns `Command running in background with ID:
+  <task-id>` immediately and is not subject to the timeout
+- Background output (stdout + stderr) is appended to a per-task log file under
+  the OS temp directory; the task and its process tree are cleaned up when the
+  session ends
+- Returns exit code, stdout, and stderr (foreground)
+
+## BashOutput
+
+Read new output from a background task started by `ExecCommand`.
+
+- Parameters: `bash_id` (required), `filter` (optional substring — only lines
+  containing it are returned), `wait` (optional milliseconds, 0–30000 — wait
+  for new output or for the task to exit)
+- Each call returns output produced since the previous read for that task
+- The result includes task status and exit code once finished; output is
+  truncated at 50 KB per call and reports when more remains
+
+## KillShell
+
+Terminate a background task and its whole process tree.
+
+- Parameter: `shell_id` (required)
+- Waits briefly for exit and returns the final status; call `BashOutput`
+  afterwards to read any output written before termination
+
+## ListBackgroundTasks
+
+List background tasks started by `ExecCommand` with their status, exit code,
+elapsed time, command summary and output file path.
 
 ## Grep
 
@@ -113,8 +146,8 @@ User input → Build request (system prompt + history + tool definitions)
            → Output final reply → save session
 ```
 
-- Concurrent-safe tools (Read, Grep, Glob, ViewImage, TodoWrite) execute in parallel
-- Non-concurrent tools (Write, Edit, ExecCommand) execute sequentially
+- Concurrent-safe tools (Read, Grep, Glob, ViewImage, TodoWrite, ListBackgroundTasks) execute in parallel
+- Non-concurrent tools (Write, Edit, ExecCommand, BashOutput, KillShell) execute sequentially
 - Tool output is auto-truncated to prevent context window overflow
 - Tool output can be compacted (see [Output Compaction](advanced.md#output-compaction))
 

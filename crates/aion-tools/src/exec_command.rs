@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,6 +12,8 @@ use aion_protocol::events::ToolCategory;
 use aion_types::tool::{JsonSchema, ToolResult};
 
 use crate::Tool;
+use crate::background::BackgroundTaskManager;
+use crate::background_tools::render_background_start;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -18,6 +21,7 @@ const MAX_TIMEOUT_MS: u64 = 600_000;
 pub struct ExecCommandTool {
     cwd: PathBuf,
     runtime_env: HashMap<String, String>,
+    tasks: Option<Arc<BackgroundTaskManager>>,
 }
 
 impl ExecCommandTool {
@@ -25,6 +29,7 @@ impl ExecCommandTool {
         Self {
             cwd,
             runtime_env: HashMap::new(),
+            tasks: None,
         }
     }
 
@@ -32,6 +37,20 @@ impl ExecCommandTool {
         Self {
             cwd,
             runtime_env: runtime_env.into_iter().collect(),
+            tasks: None,
+        }
+    }
+
+    /// ExecCommand with background-task support (`run_in_background=true`).
+    pub fn new_with_background_tasks(
+        cwd: PathBuf,
+        runtime_env: Vec<(String, String)>,
+        tasks: Arc<BackgroundTaskManager>,
+    ) -> Self {
+        Self {
+            cwd,
+            runtime_env: runtime_env.into_iter().collect(),
+            tasks: Some(tasks),
         }
     }
 }
@@ -66,7 +85,11 @@ impl Tool for ExecCommandTool {
          - Use absolute paths to avoid working directory confusion.\n\
          - When issuing multiple independent commands, make parallel tool calls \
          instead of chaining them. Use `&&` only when commands depend on each other.\n\
-         - You may specify an optional timeout in milliseconds (default 120000, max 600000).\n\n\
+         - You may specify an optional timeout in milliseconds (default 120000, max 600000).\n\
+         - Set run_in_background to true for long-running commands (dev servers, watchers, \
+         large builds): it returns a task ID immediately and ignores timeout. Use \
+         BashOutput to read/wait for output, ListBackgroundTasks to list tasks, and \
+         KillShell to stop the process tree.\n\n\
          # Git safety\n\
          - Never force push, reset --hard, or use --no-verify unless explicitly asked.\n\
          - Prefer creating new commits over amending existing ones."
@@ -86,7 +109,11 @@ impl Tool for ExecCommandTool {
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Timeout in milliseconds (default 120000, max 600000)"
+                    "description": "Timeout in milliseconds (default 120000, max 600000; ignored when run_in_background is true)"
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": "Run the command in the background and return a task ID immediately (default false)"
                 }
             },
             "required": ["cmd"]
@@ -114,6 +141,34 @@ impl Tool for ExecCommandTool {
                 };
             }
         };
+        let run_in_background = match input.get("run_in_background") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return ToolResult {
+                    content: "Invalid parameter: run_in_background must be a boolean".to_string(),
+                    is_error: true,
+                };
+            }
+        };
+        if run_in_background {
+            let Some(tasks) = self.tasks.as_ref() else {
+                return ToolResult {
+                    content: "Background execution is not available in this session".to_string(),
+                    is_error: true,
+                };
+            };
+            return match tasks.spawn(command, &shell, &self.cwd, &self.runtime_env) {
+                Ok(snapshot) => ToolResult {
+                    content: render_background_start(&snapshot),
+                    is_error: false,
+                },
+                Err(message) => ToolResult {
+                    content: message,
+                    is_error: true,
+                },
+            };
+        }
 
         tracing::info!(
             cwd = %self.cwd.display(),

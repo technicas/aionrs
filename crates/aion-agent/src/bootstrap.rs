@@ -12,6 +12,8 @@ use aion_providers::{LlmProvider, create_provider};
 use aion_skills::loader::load_all_skills;
 use aion_skills::permissions::SkillPermissionChecker;
 use aion_skills::types::SkillMetadata;
+use aion_tools::background::BackgroundTaskManager;
+use aion_tools::background_tools::{BashOutputTool, KillShellTool, ListBackgroundTasksTool};
 use aion_tools::edit::EditTool;
 use aion_tools::exec_command::ExecCommandTool;
 use aion_tools::file_cache::FileStateCache;
@@ -246,14 +248,19 @@ impl AgentBootstrap {
             workspace_path.to_path_buf(),
             self.config.tools.write_allow_paths.clone(),
         )));
-        registry.register(Box::new(ExecCommandTool::new_with_env(
+        let background_tasks = Arc::new(BackgroundTaskManager::with_temp_dir());
+        registry.register(Box::new(ExecCommandTool::new_with_background_tasks(
             workspace_path.to_path_buf(),
             self.runtime_env.clone(),
+            Arc::clone(&background_tasks),
         )));
         registry.register(Box::new(GrepTool::new(workspace_path.to_path_buf())));
         registry.register(Box::new(GlobTool::new(workspace_path.to_path_buf())));
         registry.register(Box::new(ViewImageTool::new()));
         registry.register(Box::new(TodoWriteTool::new()));
+        registry.register(Box::new(BashOutputTool::new(Arc::clone(&background_tasks))));
+        registry.register(Box::new(KillShellTool::new(Arc::clone(&background_tasks))));
+        registry.register(Box::new(ListBackgroundTasksTool::new(background_tasks)));
 
         registry
     }

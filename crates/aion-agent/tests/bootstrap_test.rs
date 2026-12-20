@@ -62,7 +62,18 @@ async fn bootstrap_registers_all_expected_tools() {
 
     let names = result.engine.tool_names();
 
-    for expected in &["Read", "Write", "Edit", "ExecCommand", "Grep", "Glob", "TodoWrite"] {
+    for expected in &[
+        "Read",
+        "Write",
+        "Edit",
+        "ExecCommand",
+        "Grep",
+        "Glob",
+        "TodoWrite",
+        "BashOutput",
+        "KillShell",
+        "ListBackgroundTasks",
+    ] {
         assert!(names.iter().any(|n| n == expected), "missing built-in tool: {expected}");
     }
 

@@ -1,0 +1,504 @@
+use super::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use aion_config::shell::resolve_shell;
+    use aion_protocol::events::ToolCategory;
+    use serde_json::json;
+
+    use crate::Tool;
+    use crate::background_tools::{BashOutputTool, KillShellTool, ListBackgroundTasksTool};
+    use crate::exec_command::ExecCommandTool;
+
+    fn test_shell() -> &'static str {
+        if cfg!(windows) { "powershell" } else { "sh" }
+    }
+
+    fn echo_cmd(text: &str) -> String {
+        if cfg!(windows) {
+            format!("Write-Output '{text}'")
+        } else {
+            format!("printf '{text}\\n'")
+        }
+    }
+
+    fn sleep_ms_cmd(ms: u64) -> String {
+        if cfg!(windows) {
+            format!("Start-Sleep -Milliseconds {ms}")
+        } else {
+            format!("sleep {}", ms as f64 / 1000.0)
+        }
+    }
+
+    fn heartbeat_cmd(path: &Path) -> String {
+        let path = path.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) {
+            format!("while ($true) {{ Add-Content -Path '{path}' -Value 'tick'; Start-Sleep -Milliseconds 60 }}")
+        } else {
+            format!("while true; do echo tick >> '{path}'; sleep 0.06; done")
+        }
+    }
+
+    fn exec_tool(
+        dir: &Path,
+        manager: Arc<BackgroundTaskManager>,
+    ) -> (ExecCommandTool, BashOutputTool, KillShellTool, ListBackgroundTasksTool) {
+        (
+            ExecCommandTool::new_with_background_tasks(dir.to_path_buf(), Vec::new(), Arc::clone(&manager)),
+            BashOutputTool::new(Arc::clone(&manager)),
+            KillShellTool::new(Arc::clone(&manager)),
+            ListBackgroundTasksTool::new(manager),
+        )
+    }
+
+    fn extract_task_id(content: &str) -> String {
+        content
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("Command running in background with ID: "))
+            .unwrap_or_else(|| panic!("missing task id line in: {content}"))
+            .trim()
+            .to_owned()
+    }
+
+    fn is_terminal(content: &str) -> bool {
+        content.contains("Status: completed (exit code")
+            || content.contains("Status: failed (exit code")
+            || content.contains("Status: failed")
+            || content.contains("Status: killed")
+    }
+
+    async fn read_until_terminal(output: &BashOutputTool, id: &str) -> String {
+        let mut combined = String::new();
+        for _ in 0..40 {
+            let result = output.execute(json!({"bash_id": id, "wait": 5000})).await;
+            assert!(!result.is_error, "{}", result.content);
+            combined.push_str(&result.content);
+            combined.push('\n');
+            if is_terminal(&result.content) {
+                return combined;
+            }
+        }
+        panic!("background task {id} did not finish; last read: {combined}");
+    }
+
+    async fn read_filtered_until_terminal(output: &BashOutputTool, id: &str, filter: &str) -> String {
+        let mut combined = String::new();
+        for _ in 0..40 {
+            let result = output
+                .execute(json!({"bash_id": id, "wait": 5000, "filter": filter}))
+                .await;
+            assert!(!result.is_error, "{}", result.content);
+            for line in result.content.lines() {
+                if line != "(no new output)" && !line.starts_with("Task ID:") && !line.starts_with("Status:") {
+                    combined.push_str(line);
+                    combined.push('\n');
+                }
+            }
+            if is_terminal(&result.content) {
+                return combined;
+            }
+        }
+        panic!("background task {id} did not finish; last read: {combined}");
+    }
+
+    async fn wait_until<F>(timeout: Duration, mut condition: F)
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("condition not met within {timeout:?}");
+    }
+
+    #[tokio::test]
+    async fn background_command_returns_task_id_and_bash_output_reads_incrementally() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let (exec, output, _kill, _list) = exec_tool(dir.path(), Arc::clone(&manager));
+
+        let started = exec
+            .execute(json!({"cmd": echo_cmd("bg_probe_ok"), "shell": test_shell(), "run_in_background": true}))
+            .await;
+        assert!(!started.is_error, "{}", started.content);
+        assert!(started.content.starts_with("Command running in background with ID: "));
+        assert!(started.content.contains("Status: running"));
+        assert!(started.content.contains("Output file:"));
+        let id = extract_task_id(&started.content);
+
+        let first = read_until_terminal(&output, &id).await;
+        assert!(first.contains("bg_probe_ok"), "{first}");
+        assert!(first.contains("Status: completed (exit code 0)"), "{first}");
+        assert!(!first.contains("more output remains"), "{first}");
+
+        let second = output.execute(json!({"bash_id": id})).await;
+        assert!(!second.is_error, "{}", second.content);
+        assert!(second.content.contains("(no new output)"), "{}", second.content);
+        assert!(
+            second.content.contains("Status: completed (exit code 0)"),
+            "{}",
+            second.content
+        );
+
+        let snapshot = manager.list().into_iter().find(|task| task.id == id).unwrap();
+        let logged = std::fs::read_to_string(&snapshot.output_path).unwrap();
+        assert!(logged.contains("bg_probe_ok"), "log file: {logged}");
+    }
+
+    #[tokio::test]
+    async fn background_command_ignores_foreground_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let (exec, output, _kill, _list) = exec_tool(dir.path(), Arc::clone(&manager));
+
+        let cmd = format!("{}; {}", sleep_ms_cmd(350), echo_cmd("bg_after_sleep"));
+        let started = exec
+            .execute(json!({
+                "cmd": cmd,
+                "shell": test_shell(),
+                "timeout": 60,
+                "run_in_background": true
+            }))
+            .await;
+        assert!(!started.is_error, "{}", started.content);
+        let id = extract_task_id(&started.content);
+
+        let read = read_until_terminal(&output, &id).await;
+        assert!(read.contains("bg_after_sleep"), "{read}");
+        assert!(
+            read.contains("Status: completed (exit code 0)"),
+            "a background command must not be cut by the foreground timeout: {read}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_output_wait_blocks_until_output_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let (exec, output, _kill, _list) = exec_tool(dir.path(), Arc::clone(&manager));
+
+        let cmd = format!("{}; {}", sleep_ms_cmd(250), echo_cmd("delayed_bg"));
+        let started = exec
+            .execute(json!({"cmd": cmd, "shell": test_shell(), "run_in_background": true}))
+            .await;
+        let id = extract_task_id(&started.content);
+
+        let started_at = Instant::now();
+        let read = output.execute(json!({"bash_id": id, "wait": 5000})).await;
+        assert!(!read.is_error, "{}", read.content);
+        assert!(
+            started_at.elapsed() >= Duration::from_millis(150),
+            "wait must actually wait for the delayed output"
+        );
+        let combined = format!("{}{}", read.content, read_until_terminal(&output, &id).await);
+        assert!(combined.contains("delayed_bg"), "{combined}");
+        assert!(combined.contains("Status: completed (exit code 0)"), "{combined}");
+    }
+
+    #[tokio::test]
+    async fn bash_output_filter_returns_only_matching_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let (exec, output, _kill, _list) = exec_tool(dir.path(), Arc::clone(&manager));
+
+        let cmd = if cfg!(windows) {
+            "Write-Output 'alpha'; Write-Output 'beta'; Write-Output 'gamma'".to_string()
+        } else {
+            "printf 'alpha\\nbeta\\ngamma\\n'".to_string()
+        };
+        let started = exec
+            .execute(json!({"cmd": cmd, "shell": test_shell(), "run_in_background": true}))
+            .await;
+        let id = extract_task_id(&started.content);
+
+        let read = read_filtered_until_terminal(&output, &id, "beta").await;
+        assert!(read.contains("beta"), "{read}");
+        assert!(!read.contains("alpha"), "{read}");
+        assert!(!read.contains("gamma"), "{read}");
+    }
+
+    #[tokio::test]
+    async fn kill_shell_terminates_background_process_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let heartbeat = dir.path().join("heartbeat.txt");
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let (exec, output, kill, _list) = exec_tool(dir.path(), Arc::clone(&manager));
+
+        let started = exec
+            .execute(json!({
+                "cmd": heartbeat_cmd(&heartbeat),
+                "shell": test_shell(),
+                "run_in_background": true
+            }))
+            .await;
+        assert!(!started.is_error, "{}", started.content);
+        let id = extract_task_id(&started.content);
+
+        wait_until(Duration::from_secs(5), || {
+            std::fs::metadata(&heartbeat)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false)
+        })
+        .await;
+
+        let killed = kill.execute(json!({"shell_id": id})).await;
+        assert!(!killed.is_error, "{}", killed.content);
+        assert!(
+            killed.content.contains(&format!("Killed background task {id}")),
+            "{}",
+            killed.content
+        );
+        assert!(killed.content.contains("Status: killed"), "{}", killed.content);
+
+        // Give any in-flight write time to settle, then confirm the heartbeat
+        // stopped growing (the process tree is actually dead, not just the shell).
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let size_after_kill = std::fs::metadata(&heartbeat).unwrap().len();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let size_later = std::fs::metadata(&heartbeat).unwrap().len();
+        assert_eq!(
+            size_after_kill, size_later,
+            "heartbeat kept growing after KillShell: {size_after_kill} -> {size_later}"
+        );
+
+        let read = output.execute(json!({"bash_id": id})).await;
+        assert!(!read.is_error, "{}", read.content);
+        assert!(read.content.contains("Status: killed"), "{}", read.content);
+
+        // Killing an already-finished task is an informative no-op.
+        let finished = exec
+            .execute(json!({"cmd": echo_cmd("kill_noop"), "shell": test_shell(), "run_in_background": true}))
+            .await;
+        let finished_id = extract_task_id(&finished.content);
+        let _ = read_until_terminal(&output, &finished_id).await;
+        let again = kill.execute(json!({"shell_id": finished_id})).await;
+        assert!(!again.is_error, "{}", again.content);
+        assert!(again.content.contains("is not running"), "{}", again.content);
+    }
+
+    #[tokio::test]
+    async fn manager_drop_terminates_live_tasks_and_removes_owned_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let heartbeat = dir.path().join("drop-heartbeat.txt");
+        let log_dir = {
+            let manager = BackgroundTaskManager::with_temp_dir();
+            let log_dir = manager.log_dir().to_path_buf();
+            let shell = resolve_shell(Some(test_shell())).unwrap();
+            manager
+                .spawn(&heartbeat_cmd(&heartbeat), &shell, dir.path(), &HashMap::new())
+                .unwrap();
+            wait_until(Duration::from_secs(5), || {
+                std::fs::metadata(&heartbeat)
+                    .map(|meta| meta.len() > 0)
+                    .unwrap_or(false)
+            })
+            .await;
+            log_dir
+        };
+        assert!(!log_dir.exists(), "owned log dir must be removed on manager drop");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let size_after_drop = std::fs::metadata(&heartbeat).unwrap().len();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let size_later = std::fs::metadata(&heartbeat).unwrap().len();
+        assert_eq!(
+            size_after_drop, size_later,
+            "background process kept running after manager drop: {size_after_drop} -> {size_later}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_background_tasks_reports_running_and_finished_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let (exec, output, kill, list) = exec_tool(dir.path(), Arc::clone(&manager));
+
+        let empty = list.execute(json!({})).await;
+        assert!(!empty.is_error);
+        assert_eq!(empty.content, "No background tasks.");
+
+        let quick = exec
+            .execute(json!({"cmd": echo_cmd("list_done"), "shell": test_shell(), "run_in_background": true}))
+            .await;
+        let quick_id = extract_task_id(&quick.content);
+        let _ = read_until_terminal(&output, &quick_id).await;
+
+        let sleeper = exec
+            .execute(json!({"cmd": sleep_ms_cmd(30_000), "shell": test_shell(), "run_in_background": true}))
+            .await;
+        let sleep_id = extract_task_id(&sleeper.content);
+
+        let listed = list.execute(json!({})).await;
+        assert!(!listed.is_error, "{}", listed.content);
+        assert!(listed.content.contains(&quick_id), "{}", listed.content);
+        assert!(listed.content.contains(&sleep_id), "{}", listed.content);
+        let quick_line = listed.content.lines().find(|line| line.contains(&quick_id)).unwrap();
+        assert!(quick_line.contains("completed"), "{quick_line}");
+        assert!(quick_line.contains("exit=0"), "{quick_line}");
+        let sleep_line = listed.content.lines().find(|line| line.contains(&sleep_id)).unwrap();
+        assert!(sleep_line.contains("running"), "{sleep_line}");
+
+        let killed = kill.execute(json!({"shell_id": sleep_id})).await;
+        assert!(!killed.is_error, "{}", killed.content);
+    }
+
+    #[tokio::test]
+    async fn concurrent_background_tasks_have_independent_ids_and_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let (exec, output, _kill, list) = exec_tool(dir.path(), Arc::clone(&manager));
+
+        let first = exec
+            .execute(json!({"cmd": echo_cmd("bg_alpha"), "shell": test_shell(), "run_in_background": true}))
+            .await;
+        let second = exec
+            .execute(json!({"cmd": echo_cmd("bg_beta"), "shell": test_shell(), "run_in_background": true}))
+            .await;
+        let alpha_id = extract_task_id(&first.content);
+        let beta_id = extract_task_id(&second.content);
+        assert_ne!(alpha_id, beta_id);
+
+        let alpha = output.execute(json!({"bash_id": alpha_id, "wait": 5000})).await;
+        let beta = output.execute(json!({"bash_id": beta_id, "wait": 5000})).await;
+        assert!(
+            alpha.content.contains("bg_alpha") && !alpha.content.contains("bg_beta"),
+            "{}",
+            alpha.content
+        );
+        assert!(
+            beta.content.contains("bg_beta") && !beta.content.contains("bg_alpha"),
+            "{}",
+            beta.content
+        );
+        assert_eq!(
+            list.execute(json!({})).await.content.lines().count(),
+            3,
+            "header + 2 tasks"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_parameters_and_unknown_ids_return_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let (exec, output, kill, _list) = exec_tool(dir.path(), Arc::clone(&manager));
+
+        let bad_flag = exec
+            .execute(json!({"cmd": "echo hi", "run_in_background": "yes"}))
+            .await;
+        assert!(bad_flag.is_error);
+        assert!(
+            bad_flag.content.contains("run_in_background must be a boolean"),
+            "{}",
+            bad_flag.content
+        );
+
+        let no_manager = ExecCommandTool::new(dir.path().to_path_buf())
+            .execute(json!({"cmd": "echo hi", "run_in_background": true}))
+            .await;
+        assert!(no_manager.is_error);
+        assert!(no_manager.content.contains("not available"), "{}", no_manager.content);
+
+        for (input, expected) in [
+            (json!({}), "Missing required parameter: bash_id"),
+            (json!({"bash_id": "  "}), "Missing required parameter: bash_id"),
+            (json!({"bash_id": "bmissing"}), "Background task not found"),
+            (
+                json!({"bash_id": "bmissing", "wait": "soon"}),
+                "wait must be a non-negative integer",
+            ),
+            (json!({"bash_id": "bmissing", "filter": 3}), "filter must be a string"),
+        ] {
+            let result = output.execute(input.clone()).await;
+            assert!(result.is_error, "input {input} should fail");
+            assert!(result.content.contains(expected), "input {input}: {}", result.content);
+        }
+
+        for (input, expected) in [
+            (json!({}), "Missing required parameter: shell_id"),
+            (json!({"shell_id": "bmissing"}), "Background task not found"),
+        ] {
+            let result = kill.execute(input.clone()).await;
+            assert!(result.is_error, "input {input} should fail");
+            assert!(result.content.contains(expected), "input {input}: {}", result.content);
+        }
+    }
+
+    #[tokio::test]
+    async fn large_output_is_truncated_with_more_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let (exec, output, _kill, _list) = exec_tool(dir.path(), Arc::clone(&manager));
+
+        let cmd = if cfg!(windows) {
+            format!("{}; Write-Output ('x' * 60000)", sleep_ms_cmd(300))
+        } else {
+            format!(
+                "{}; i=0; while [ $i -lt 3000 ]; do printf 'xxxxxxxxxxxxxxxxxxxx\\n'; i=$((i+1)); done",
+                sleep_ms_cmd(300)
+            )
+        };
+        let started = exec
+            .execute(json!({"cmd": cmd, "shell": test_shell(), "run_in_background": true}))
+            .await;
+        let id = extract_task_id(&started.content);
+
+        // Let the task finish writing before reading: the first read is then
+        // capped at MAX_READ_BYTES and must report that more remains.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let first = output.execute(json!({"bash_id": id, "wait": 5000})).await;
+        assert!(!first.is_error, "{}", first.content);
+        assert!(
+            first.content.contains("more output remains"),
+            "first read should report remaining output ({} bytes)",
+            first.content.len()
+        );
+        assert!(
+            first.content.contains("Status: completed (exit code 0)"),
+            "{}",
+            first.content
+        );
+        let second = output.execute(json!({"bash_id": id, "wait": 5000})).await;
+        assert!(!second.is_error, "{}", second.content);
+        assert!(
+            !second.content.contains("(no new output)"),
+            "second read should return the remaining bytes: {}",
+            second.content
+        );
+    }
+
+    #[test]
+    fn tool_metadata_and_exec_schema_document_background_support() {
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let output = BashOutputTool::new(Arc::clone(&manager));
+        let kill = KillShellTool::new(Arc::clone(&manager));
+        let list = ListBackgroundTasksTool::new(manager);
+
+        assert_eq!(output.name(), "BashOutput");
+        assert!(matches!(output.category(), ToolCategory::Info));
+        assert_eq!(output.input_schema()["required"], json!(["bash_id"]));
+        assert_eq!(kill.name(), "KillShell");
+        assert!(matches!(kill.category(), ToolCategory::Exec));
+        assert_eq!(kill.input_schema()["required"], json!(["shell_id"]));
+        assert_eq!(list.name(), "ListBackgroundTasks");
+        assert!(matches!(list.category(), ToolCategory::Info));
+        assert!(list.is_concurrency_safe(&json!({})));
+
+        let exec = ExecCommandTool::new(std::env::temp_dir());
+        let schema = exec.input_schema();
+        assert_eq!(schema["properties"]["run_in_background"]["type"], "boolean");
+        assert!(exec.description().contains("run_in_background"));
+        assert!(exec.description().contains("BashOutput"));
+        assert!(exec.description().contains("KillShell"));
+    }
+}
