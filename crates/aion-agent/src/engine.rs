@@ -36,7 +36,9 @@ use aion_compact::CompactLevel;
 use aion_config::compact::CompactConfig;
 use aion_config::compat::ProviderCompat;
 use aion_config::config::Config;
-use aion_config::hooks::HookEngine;
+use aion_config::hooks::{
+    HookContext, HookEngine, HookEvent, HookOutcome, HookOutputMessage, MAX_HOOK_TEXT_BYTES, truncate_hook_text,
+};
 use aion_protocol::events::ToolCategory;
 use aion_protocol::writer::ProtocolEmitter;
 use aion_protocol::{PlanApprovalManager, QuestionManager, ToolApprovalManager};
@@ -551,13 +553,18 @@ impl AgentEngine {
         self.messages.push(message);
     }
 
-    async fn run_inner(&mut self, content_blocks: Vec<ContentBlock>, msg_id: &str) -> Result<AgentResult, AgentError> {
+    async fn run_inner(
+        &mut self,
+        mut content_blocks: Vec<ContentBlock>,
+        msg_id: &str,
+    ) -> Result<AgentResult, AgentError> {
         self.msg_id = msg_id.to_string();
         self.current_turn_id = Some(
             self.pending_turn_id
                 .take()
                 .unwrap_or_else(|| Uuid::now_v7().to_string()),
         );
+        self.apply_user_prompt_hooks(&mut content_blocks).await?;
         self.output.emit_stream_start(msg_id);
 
         let user_tokens = estimate_content_tokens(&content_blocks);
@@ -1371,6 +1378,16 @@ impl AgentEngine {
     /// After a successful autocompact the emergency check is skipped
     /// because the context has been significantly reduced.
     async fn run_compaction(&mut self) -> Result<(), AgentError> {
+        // Advisory pre_compact hooks fire whenever a compaction pass is about
+        // to run (microcompact or autocompact). They can never block.
+        let will_microcompact = should_microcompact(&self.messages, &self.compact_config);
+        let will_autocompact = should_autocompact(self.compact_state.last_input_tokens, &self.compact_config)
+            && !self.compact_state.is_circuit_broken(&self.compact_config);
+        if will_microcompact || will_autocompact {
+            self.run_pre_compact_hooks("auto", self.compact_state.last_input_tokens)
+                .await;
+        }
+
         // 1. Microcompact (lightweight, no LLM call)
         if should_microcompact(&self.messages, &self.compact_config) {
             let result = microcompact(&mut self.messages, &self.compact_config);
@@ -1629,9 +1646,19 @@ impl AgentEngine {
         let Some(command) = parse_command_input(input) else {
             return Ok(None);
         };
+        if command.name == "compact" && self.messages.len() > 2 {
+            self.run_pre_compact_hooks("manual", self.compact_state.last_input_tokens)
+                .await;
+        }
         let Some(result) = self.execute_command(command).await else {
             return Ok(None);
         };
+        let succeeded = matches!(&result, Ok(CommandResult::Continue | CommandResult::ContextChanged));
+        if succeeded && command.name == "clear" {
+            self.run_session_start_hooks("clear").await;
+        } else if succeeded && command.name == "compact" && matches!(&result, Ok(CommandResult::ContextChanged)) {
+            self.run_session_start_hooks("compact").await;
+        }
 
         match result {
             Ok(CommandResult::Continue) => {
@@ -1833,6 +1860,169 @@ impl AgentEngine {
             for msg in messages {
                 info!(target: "aion_agent", hook_message = %msg, "stop hook output");
             }
+        }
+    }
+
+    /// Run `session_start` hooks (non-blocking). `source` is one of
+    /// `startup`, `resume`, `clear`, `compact`.
+    pub async fn run_session_start_hooks(&self, source: &str) {
+        let Some(hook_engine) = &self.hooks else {
+            return;
+        };
+        if !hook_engine.has_event_hooks(HookEvent::SessionStart) {
+            return;
+        }
+        let session_id = self.current_session.as_ref().map(|s| s.id.clone());
+        let ctx = HookContext::session_start(source, session_id.as_deref());
+        let outcome = hook_engine.run_event(HookEvent::SessionStart, &ctx).await;
+        log_hook_outcome(HookEvent::SessionStart, outcome);
+    }
+
+    /// Run `subagent_start` hooks (non-blocking). `mode` is `foreground` or
+    /// `background`.
+    pub async fn run_subagent_start_hooks(&self, id: Option<&str>, name: &str, mode: &str) {
+        let Some(hook_engine) = &self.hooks else {
+            return;
+        };
+        if !hook_engine.has_event_hooks(HookEvent::SubagentStart) {
+            return;
+        }
+        let ctx = HookContext::subagent_start(id, name, mode);
+        let outcome = hook_engine.run_event(HookEvent::SubagentStart, &ctx).await;
+        log_hook_outcome(HookEvent::SubagentStart, outcome);
+    }
+
+    /// Run `subagent_stop` hooks (non-blocking). `status` is one of
+    /// `completed`, `failed`, `interrupted`, `closed`.
+    pub async fn run_subagent_stop_hooks(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        mode: &str,
+        status: &str,
+        turns: Option<usize>,
+    ) {
+        let Some(hook_engine) = &self.hooks else {
+            return;
+        };
+        if !hook_engine.has_event_hooks(HookEvent::SubagentStop) {
+            return;
+        }
+        let ctx = HookContext::subagent_stop(id, name, mode, status, turns);
+        let outcome = hook_engine.run_event(HookEvent::SubagentStop, &ctx).await;
+        log_hook_outcome(HookEvent::SubagentStop, outcome);
+    }
+
+    async fn run_pre_compact_hooks(&self, trigger: &str, context_tokens: u64) {
+        let Some(hook_engine) = &self.hooks else {
+            return;
+        };
+        if !hook_engine.has_event_hooks(HookEvent::PreCompact) {
+            return;
+        }
+        let session_id = self.current_session.as_ref().map(|s| s.id.clone());
+        let ctx = HookContext::pre_compact(trigger, context_tokens, session_id.as_deref());
+        let outcome = hook_engine.run_event(HookEvent::PreCompact, &ctx).await;
+        log_hook_outcome(HookEvent::PreCompact, outcome);
+    }
+
+    /// Run `user_prompt_submit` hooks before the user message enters history.
+    ///
+    /// A blocking hook returns [`AgentError::UserPromptBlocked`] and the turn
+    /// never reaches the provider. Successful hooks may inject their stdout as
+    /// extra context for this turn (capped at `MAX_HOOK_TEXT_BYTES`).
+    async fn apply_user_prompt_hooks(&self, content_blocks: &mut Vec<ContentBlock>) -> Result<(), AgentError> {
+        let Some(hook_engine) = &self.hooks else {
+            return Ok(());
+        };
+        if !hook_engine.has_event_hooks(HookEvent::UserPromptSubmit) {
+            return Ok(());
+        }
+        let prompt = collect_prompt_text(content_blocks);
+        let session_id = self.current_session.as_ref().map(|s| s.id.clone());
+        let ctx = HookContext::user_prompt(&prompt, session_id.as_deref());
+        match hook_engine.run_event(HookEvent::UserPromptSubmit, &ctx).await {
+            HookOutcome::Completed { messages } => {
+                let injected = user_prompt_injection(&messages);
+                let has_injection = !injected.is_empty();
+                if has_injection {
+                    content_blocks.push(ContentBlock::Text { text: injected });
+                }
+                info!(
+                    target: "aion_agent",
+                    hook_event = HookEvent::UserPromptSubmit.as_str(),
+                    hooks = messages.len(),
+                    injected = has_injection,
+                    "user_prompt_submit hooks ran"
+                );
+                Ok(())
+            }
+            HookOutcome::Blocked { hook, output } => Err(AgentError::UserPromptBlocked { hook, reason: output }),
+            HookOutcome::Failed { hook, error, .. } => Err(AgentError::UserPromptBlocked {
+                hook,
+                reason: error.to_string(),
+            }),
+        }
+    }
+}
+
+/// Concatenate the text blocks of a user message for `USER_PROMPT`.
+fn collect_prompt_text(blocks: &[ContentBlock]) -> String {
+    let mut parts = Vec::new();
+    for block in blocks {
+        if let ContentBlock::Text { text } = block {
+            parts.push(text.as_str());
+        }
+    }
+    parts.join("\n\n")
+}
+
+/// Build the extra context block injected for `user_prompt_submit` stdout.
+fn user_prompt_injection(messages: &[HookOutputMessage]) -> String {
+    let parts: Vec<String> = messages
+        .iter()
+        .filter_map(|message| {
+            let stdout = message.stdout.trim();
+            (!stdout.is_empty()).then(|| format!("[hook:{}] {}", message.hook, stdout))
+        })
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    truncate_hook_text(&parts.join("\n\n"), MAX_HOOK_TEXT_BYTES)
+}
+
+/// Log the outcome of a non-blocking lifecycle hook run without echoing payloads.
+fn log_hook_outcome(event: HookEvent, outcome: HookOutcome) {
+    match outcome {
+        HookOutcome::Completed { messages } => {
+            for message in &messages {
+                debug!(
+                    target: "aion_agent",
+                    hook_event = event.as_str(),
+                    hook = %message.hook,
+                    "hook output collected"
+                );
+            }
+        }
+        HookOutcome::Blocked { hook, output } => {
+            warn!(
+                target: "aion_agent",
+                hook_event = event.as_str(),
+                hook = %hook,
+                output_bytes = output.len(),
+                "hook blocked"
+            );
+        }
+        HookOutcome::Failed { hook, error, timed_out } => {
+            warn!(
+                target: "aion_agent",
+                hook_event = event.as_str(),
+                hook = %hook,
+                timed_out,
+                error = %error,
+                "hook failed"
+            );
         }
     }
 }

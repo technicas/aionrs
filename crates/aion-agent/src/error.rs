@@ -18,6 +18,8 @@ pub enum AgentError {
     UserAborted,
     #[error("Agent execution interrupted")]
     Interrupted,
+    #[error("User prompt blocked by hook '{hook}': {reason}")]
+    UserPromptBlocked { hook: String, reason: String },
     #[error("Context window nearly full ({input_tokens} tokens used, limit {limit})")]
     ContextTooLong { input_tokens: u64, limit: usize },
 }

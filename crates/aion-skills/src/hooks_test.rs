@@ -89,11 +89,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // TC-11.7: unknown event SessionStart silently skipped → all vecs empty → None
+    // TC-11.7: unknown event Notification silently skipped → all vecs empty → None
     // -----------------------------------------------------------------------
     #[test]
     fn tc_11_7_unknown_event_skipped_returns_none() {
-        let raw = json!({"SessionStart": [{"hooks": [{"type": "command", "command": "echo x"}]}]});
+        let raw = json!({"Notification": [{"hooks": [{"type": "command", "command": "echo x"}]}]});
         let result = parse_skill_hooks(Some(&raw), "skill", SkillSource::User);
         assert!(result.is_none(), "TC-11.7: unknown event only → None");
     }
@@ -105,7 +105,7 @@ mod tests {
     fn tc_11_8_mixed_known_unknown_events() {
         let raw = json!({
             "PreToolUse": [{"hooks": [{"type": "command", "command": "echo pre"}]}],
-            "SessionStart": [{"hooks": [{"type": "command", "command": "echo x"}]}]
+            "Notification": [{"hooks": [{"type": "command", "command": "echo x"}]}]
         });
         let result = parse_skill_hooks(Some(&raw), "skill", SkillSource::User);
         let config = result.expect("TC-11.8: known event present → Some");
@@ -255,6 +255,7 @@ mod tests {
             pre_tool_use: vec![make_cmd("echo x", Some("ExecCommand"), Some(5))],
             post_tool_use: vec![],
             stop: vec![],
+            ..Default::default()
         };
         let result = to_hook_defs(&config, "my-skill");
         assert_eq!(result.pre_tool_use.len(), 1);
@@ -274,6 +275,7 @@ mod tests {
             pre_tool_use: vec![],
             post_tool_use: vec![make_cmd("echo y", None, None)],
             stop: vec![],
+            ..Default::default()
         };
         let result = to_hook_defs(&config, "my-skill");
         let def = &result.post_tool_use[0];
@@ -290,6 +292,7 @@ mod tests {
             pre_tool_use: vec![],
             post_tool_use: vec![],
             stop: vec![make_cmd("echo z", None, None)],
+            ..Default::default()
         };
         let result = to_hook_defs(&config, "my-stopper");
         assert_eq!(result.stop.len(), 1);
@@ -309,6 +312,7 @@ mod tests {
             pre_tool_use: vec![make_cmd("echo", None, None)],
             post_tool_use: vec![],
             stop: vec![],
+            ..Default::default()
         };
         let result = to_hook_defs(&config, "linter");
         assert!(
@@ -327,6 +331,7 @@ mod tests {
             pre_tool_use: vec![make_cmd("echo", None, Some(10))],
             post_tool_use: vec![],
             stop: vec![],
+            ..Default::default()
         };
         let result = to_hook_defs(&config, "skill");
         assert_eq!(result.pre_tool_use[0].timeout_ms, 10_000);
@@ -341,6 +346,7 @@ mod tests {
             pre_tool_use: vec![make_cmd("echo", None, Some(0))],
             post_tool_use: vec![],
             stop: vec![],
+            ..Default::default()
         };
         let result = to_hook_defs(&config, "skill");
         assert_eq!(result.pre_tool_use[0].timeout_ms, 0);
@@ -355,6 +361,7 @@ mod tests {
             pre_tool_use: vec![],
             post_tool_use: vec![],
             stop: vec![],
+            ..Default::default()
         };
         let result = to_hook_defs(&config, "skill");
         assert!(result.pre_tool_use.is_empty());
@@ -375,6 +382,7 @@ mod tests {
             ],
             post_tool_use: vec![],
             stop: vec![],
+            ..Default::default()
         };
         let result = to_hook_defs(&config, "skill");
         assert_eq!(result.pre_tool_use.len(), 3);
@@ -414,6 +422,7 @@ mod tests {
             pre_tool_use: vec![make_cmd("echo", None, None)],
             post_tool_use: vec![],
             stop: vec![],
+            ..Default::default()
         };
         let result = to_hook_defs(&config, "");
         assert_eq!(
@@ -444,6 +453,7 @@ mod tests {
             pre_tool_use: vec![make_cmd("echo", None, Some(large_secs))],
             post_tool_use: vec![],
             stop: vec![],
+            ..Default::default()
         };
         // saturating_mul: (u64::MAX / 1000) * 1000 should not overflow
         let result = to_hook_defs(&config, "skill");
@@ -461,5 +471,65 @@ mod tests {
         let raw = json!("not an object");
         let result = parse_skill_hooks(Some(&raw), "skill", SkillSource::User);
         assert!(result.is_none(), "TC-11.54: string input must return None");
+    }
+
+    // -----------------------------------------------------------------------
+    // REQ-050 lifecycle events (phase A)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn all_ten_events_parse_and_convert() {
+        let raw = json!({
+            "PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "p"}]}],
+            "PostToolUse": [{"hooks": [{"type": "command", "command": "q"}]}],
+            "PostToolUseFailure": [{"matcher": "Write", "hooks": [{"type": "command", "command": "f"}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "s"}]}],
+            "SessionStart": [{"matcher": "startup|resume", "hooks": [{"type": "command", "command": "ss"}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "up"}]}],
+            "PreCompact": [{"matcher": "auto", "hooks": [{"type": "command", "command": "pc"}]}],
+            "SubagentStart": [{"hooks": [{"type": "command", "command": "sa"}]}],
+            "SubagentStop": [{"hooks": [{"type": "command", "command": "so"}]}],
+            "PermissionRequest": [{"matcher": "ExecCommand", "hooks": [{"type": "command", "command": "pr"}]}]
+        });
+        let config = parse_skill_hooks(Some(&raw), "full", SkillSource::User).expect("all events parse");
+        assert_eq!(config.pre_tool_use.len(), 1);
+        assert_eq!(config.post_tool_use.len(), 1);
+        assert_eq!(config.post_tool_use_failure.len(), 1);
+        assert_eq!(config.stop.len(), 1);
+        assert_eq!(config.session_start.len(), 1);
+        assert_eq!(config.user_prompt_submit.len(), 1);
+        assert_eq!(config.pre_compact.len(), 1);
+        assert_eq!(config.subagent_start.len(), 1);
+        assert_eq!(config.subagent_stop.len(), 1);
+        assert_eq!(config.permission_request.len(), 1);
+
+        let defs = to_hook_defs(&config, "full");
+        // Tool events keep their matcher in tool_match.
+        assert_eq!(defs.post_tool_use_failure[0].tool_match, vec!["Write"]);
+        assert_eq!(defs.permission_request[0].tool_match, vec!["ExecCommand"]);
+        assert!(defs.permission_request[0].matcher.is_none());
+        // Lifecycle events put their matcher in matcher (event subject).
+        assert_eq!(defs.session_start[0].matcher.as_deref(), Some("startup|resume"));
+        assert!(defs.session_start[0].tool_match.is_empty());
+        assert_eq!(defs.pre_compact[0].matcher.as_deref(), Some("auto"));
+        assert_eq!(defs.user_prompt_submit[0].name, "skill:full:user_prompt_submit:0");
+        assert_eq!(defs.subagent_start[0].name, "skill:full:subagent_start:0");
+        assert_eq!(defs.post_tool_use_failure[0].name, "skill:full:post_tool_use_failure:0");
+    }
+
+    #[test]
+    fn lifecycle_event_only_returns_some() {
+        let raw = json!({"SessionStart": [{"hooks": [{"type": "command", "command": "echo start"}]}]});
+        let config = parse_skill_hooks(Some(&raw), "skill", SkillSource::User).expect("SessionStart is known now");
+        assert_eq!(config.session_start.len(), 1);
+        assert_eq!(config.stop.len(), 0);
+    }
+
+    #[test]
+    fn mcp_source_ignores_lifecycle_events() {
+        let raw = json!({
+            "PermissionRequest": [{"hooks": [{"type": "command", "command": "exit 1"}]}]
+        });
+        assert!(parse_skill_hooks(Some(&raw), "mcp-skill", SkillSource::Mcp).is_none());
     }
 }

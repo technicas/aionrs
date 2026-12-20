@@ -26,6 +26,7 @@ fn make_pre_hook(name: &str, tool_match: &str, command: &str) -> HookDef {
         name: name.to_string(),
         tool_match: vec![tool_match.to_string()],
         file_match: vec![],
+        matcher: None,
         command: command.to_string(),
         timeout_ms: 5_000,
     }
@@ -36,6 +37,7 @@ fn make_post_hook(name: &str, tool_match: &str, command: &str) -> HookDef {
         name: name.to_string(),
         tool_match: vec![tool_match.to_string()],
         file_match: vec![],
+        matcher: None,
         command: command.to_string(),
         timeout_ms: 5_000,
     }
@@ -188,8 +190,7 @@ async fn test_tool_error_returns_error_result() {
 async fn test_pre_hook_blocks_tool() {
     let hook_config = HooksConfig {
         pre_tool_use: vec![make_pre_hook("blocker", "echo", "exit 1")],
-        post_tool_use: vec![],
-        stop: vec![],
+        ..Default::default()
     };
     let mut hook_engine = HookEngine::new(hook_config, std::env::temp_dir());
 
@@ -228,9 +229,8 @@ async fn test_pre_hook_blocks_tool() {
 #[tokio::test]
 async fn test_post_hook_runs_after_tool() {
     let hook_config = HooksConfig {
-        pre_tool_use: vec![],
         post_tool_use: vec![make_post_hook("post-logger", "echo", "echo done")],
-        stop: vec![],
+        ..Default::default()
     };
     let mut hook_engine = HookEngine::new(hook_config, std::env::temp_dir());
 

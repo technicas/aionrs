@@ -601,6 +601,7 @@ mod tests_compact {
 
     use aion_config::compact::CompactConfig;
     use aion_config::config::{CliArgs, Config};
+    use aion_config::hooks::{HookDef, HookEngine, HooksConfig};
     use aion_providers::error::ProviderError;
     use aion_providers::provider::LlmProvider;
     use aion_tools::registry::ToolRegistry;
@@ -1438,6 +1439,122 @@ mod tests_compact {
 
         // Auto is skipped due to circuit breaker; emergency fires
         assert!(matches!(result, Err(super::AgentError::ContextTooLong { .. })));
+    }
+
+    // -- Lifecycle hooks: pre_compact (advisory) and session_start from commands --
+
+    fn marker_env_command(path: &std::path::Path, var: &str) -> String {
+        use aion_config::shell::{ShellKind, default_shell};
+        let p = path.display();
+        match default_shell().kind {
+            ShellKind::PowerShell => format!("Set-Content -Path '{p}' -Value $env:{var}"),
+            ShellKind::Cmd => format!("echo %{var}%>\"{p}\""),
+            _ => format!("printf '%s' \"${var}\" > '{p}'"),
+        }
+    }
+
+    fn hook_def(name: &str, command: &str) -> HookDef {
+        HookDef {
+            name: name.to_string(),
+            tool_match: vec![],
+            file_match: vec![],
+            matcher: None,
+            command: command.to_string(),
+            timeout_ms: 5_000,
+        }
+    }
+
+    fn read_marker(path: &std::path::Path) -> Option<String> {
+        std::fs::read_to_string(path).ok().map(|text| text.trim().to_string())
+    }
+
+    #[tokio::test]
+    async fn pre_compact_hook_is_advisory_and_does_not_block_microcompact() {
+        let dir = tempdir().unwrap();
+        let marker = dir.path().join("pre-compact.txt");
+        let mut messages = Vec::new();
+        for i in 0..12 {
+            let id = format!("t{i}");
+            messages.push(tool_use_msg(&id, "Read"));
+            messages.push(tool_result_msg(&id, &format!("data-{i}")));
+        }
+        let mut engine = make_compact_engine(
+            CompactConfig {
+                micro_keep_recent: 3,
+                micro_enabled: true,
+                ..Default::default()
+            },
+            CompactState::new(),
+            messages,
+        );
+        engine.context_state.replace_with_provider_usage(1_000);
+        engine.sync_compact_watermark();
+        engine.hooks = Some(HookEngine::new(
+            HooksConfig {
+                pre_compact: vec![
+                    hook_def("notify", &marker_env_command(&marker, "COMPACT_TRIGGER")),
+                    hook_def("noise", "exit 1"),
+                ],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        ));
+
+        engine.run_compaction().await.unwrap();
+
+        assert_eq!(read_marker(&marker).as_deref(), Some("auto"));
+        let cleared_count = engine
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == "[Tool result cleared]"))
+            .count();
+        assert_eq!(cleared_count, 8, "advisory hook must not block microcompact");
+    }
+
+    #[tokio::test]
+    async fn manual_compact_command_runs_pre_compact_hook_with_manual_trigger() {
+        let dir = tempdir().unwrap();
+        let marker = dir.path().join("manual-compact.txt");
+        let messages = vec![
+            Message::new(Role::User, vec![ContentBlock::Text { text: "a".into() }]),
+            Message::new(Role::Assistant, vec![ContentBlock::Text { text: "b".into() }]),
+            Message::new(Role::User, vec![ContentBlock::Text { text: "c".into() }]),
+        ];
+        let mut engine = make_compact_engine(CompactConfig::default(), CompactState::new(), messages);
+        engine.hooks = Some(HookEngine::new(
+            HooksConfig {
+                pre_compact: vec![hook_def("notify", &marker_env_command(&marker, "COMPACT_TRIGGER"))],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        ));
+
+        let result = engine.handle_command("/compact").await;
+
+        assert!(result.is_ok(), "compact command should not error out: {result:?}");
+        assert_eq!(read_marker(&marker).as_deref(), Some("manual"));
+    }
+
+    #[tokio::test]
+    async fn clear_command_runs_session_start_hook_with_clear_source() {
+        let dir = tempdir().unwrap();
+        let marker = dir.path().join("clear-start.txt");
+        let messages = vec![Message::new(Role::User, vec![ContentBlock::Text { text: "a".into() }])];
+        let mut engine = make_compact_engine(CompactConfig::default(), CompactState::new(), messages);
+        engine.hooks = Some(HookEngine::new(
+            HooksConfig {
+                session_start: vec![hook_def("notify", &marker_env_command(&marker, "SESSION_SOURCE"))],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        ));
+
+        let result = engine.handle_command("/clear").await;
+
+        assert!(result.is_ok(), "clear command should not error out: {result:?}");
+        assert_eq!(read_marker(&marker).as_deref(), Some("clear"));
+        assert!(engine.messages.is_empty());
     }
 }
 

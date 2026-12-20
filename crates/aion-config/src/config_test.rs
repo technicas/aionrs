@@ -1075,6 +1075,7 @@ enabled = false
             name: name.to_string(),
             tool_match: vec![],
             file_match: vec![],
+            matcher: None,
             command: "echo ok".to_string(),
             timeout_ms: 1_000,
         }
@@ -1137,6 +1138,57 @@ enabled = false
         let merged = merge_config_files(ConfigFile::default(), project);
         assert!(!merged.trust_project_hooks, "only the user-level config may opt in");
         assert!(merged.hooks.pre_tool_use.is_empty());
+    }
+
+    #[test]
+    fn trusted_project_hooks_merge_every_event() {
+        let global = ConfigFile {
+            trust_project_hooks: true,
+            hooks: crate::hooks::HooksConfig {
+                session_start: vec![hook_def("global-start")],
+                pre_compact: vec![hook_def("global-pre-compact")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let project = ConfigFile {
+            hooks: crate::hooks::HooksConfig {
+                session_start: vec![hook_def("repo-start")],
+                user_prompt_submit: vec![hook_def("repo-prompt")],
+                post_tool_use_failure: vec![hook_def("repo-failure")],
+                subagent_start: vec![hook_def("repo-subagent-start")],
+                subagent_stop: vec![hook_def("repo-subagent-stop")],
+                permission_request: vec![hook_def("repo-permission")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = merge_config_files(global, project);
+        let start_names: Vec<&str> = merged.hooks.session_start.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(start_names, vec!["global-start", "repo-start"]);
+        assert_eq!(merged.hooks.pre_compact.len(), 1);
+        assert_eq!(merged.hooks.user_prompt_submit.len(), 1);
+        assert_eq!(merged.hooks.post_tool_use_failure.len(), 1);
+        assert_eq!(merged.hooks.subagent_start.len(), 1);
+        assert_eq!(merged.hooks.subagent_stop.len(), 1);
+        assert_eq!(merged.hooks.permission_request.len(), 1);
+    }
+
+    #[test]
+    fn project_new_event_hooks_are_ignored_by_default() {
+        let project = ConfigFile {
+            hooks: crate::hooks::HooksConfig {
+                session_start: vec![hook_def("repo-start")],
+                user_prompt_submit: vec![hook_def("repo-prompt")],
+                permission_request: vec![hook_def("repo-permission")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = merge_config_files(ConfigFile::default(), project);
+        assert!(merged.hooks.session_start.is_empty());
+        assert!(merged.hooks.user_prompt_submit.is_empty());
+        assert!(merged.hooks.permission_request.is_empty());
     }
 
     #[test]

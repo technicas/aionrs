@@ -68,6 +68,8 @@ pub(crate) async fn run_main_flow(cli: Cli) -> anyhow::Result<()> {
     if cli.resume.is_none() {
         engine.init_session(&provider_name, &cwd, cli.session_id.as_deref())?;
     }
+    let session_source = if cli.resume.is_some() { "resume" } else { "startup" };
+    engine.run_session_start_hooks(session_source).await;
 
     let prompt = cli.prompt.join(" ");
     if prompt.is_empty() {

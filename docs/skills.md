@@ -107,9 +107,16 @@ Skill body goes here.
 | `allowedTools` | string[] | Restrict tools to this list when the skill is running. |
 | `permissions.allow` | string[] | Tool patterns that are always allowed. |
 | `permissions.deny` | string[] | Tool patterns that are always denied (highest priority). |
-| `hooks.PreToolUse` | string[] | Shell commands run before each tool call. |
-| `hooks.PostToolUse` | string[] | Shell commands run after each tool call. |
-| `hooks.Stop` | string[] | Shell commands run when the session ends. |
+| `hooks.PreToolUse` | object[] | Hooks run before each tool call (matcher = tool name). |
+| `hooks.PostToolUse` | object[] | Hooks run after each successful tool call (matcher = tool name). |
+| `hooks.PostToolUseFailure` | object[] | Hooks run after a failed tool call (matcher = tool name). |
+| `hooks.PermissionRequest` | object[] | Deny-only hooks run before a tool approval prompt (matcher = tool name). |
+| `hooks.Stop` | object[] | Hooks run when the session ends. |
+| `hooks.SessionStart` | object[] | Hooks run on session start/resume/clear/compact (matcher = source). |
+| `hooks.UserPromptSubmit` | object[] | Blocking hooks run before the prompt enters history. |
+| `hooks.PreCompact` | object[] | Advisory hooks run before compaction (matcher = `auto`/`manual`). |
+| `hooks.SubagentStart` | object[] | Hooks run before a sub-agent starts (matcher = mode). |
+| `hooks.SubagentStop` | object[] | Hooks run after a sub-agent ends (matcher = mode). |
 
 ## Variable Substitution
 

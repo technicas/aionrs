@@ -64,6 +64,8 @@ pub(crate) async fn run(
     if resume.is_none() {
         engine.init_session(&provider_name, cwd, session_id.as_deref())?;
     }
+    let session_source = if resume.is_some() { "resume" } else { "startup" };
+    engine.run_session_start_hooks(session_source).await;
 
     let sid = engine.current_session_id();
     protocol_sink.emit_ready(engine.compat(), initial_has_mcp, sid, &approval_manager.current_mode());

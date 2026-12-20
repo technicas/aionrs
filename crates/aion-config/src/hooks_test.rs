@@ -11,6 +11,7 @@ mod tests {
             name: name.to_string(),
             tool_match: tool_match.into_iter().map(|s| s.to_string()).collect(),
             file_match: vec![],
+            matcher: None,
             command: command.to_string(),
             timeout_ms: 30_000,
         }
@@ -75,8 +76,7 @@ mod tests {
     fn test_has_hooks_with_config() {
         let config = HooksConfig {
             pre_tool_use: vec![make_hook("pre", vec!["*"], "echo ok")],
-            post_tool_use: vec![],
-            stop: vec![],
+            ..Default::default()
         };
         let engine = HookEngine::new(config, std::env::temp_dir());
         assert!(engine.has_hooks());
@@ -88,8 +88,7 @@ mod tests {
     async fn test_pre_hook_allows_execution() {
         let config = HooksConfig {
             pre_tool_use: vec![make_hook("allow", vec!["Read"], "echo ok")],
-            post_tool_use: vec![],
-            stop: vec![],
+            ..Default::default()
         };
         let engine = HookEngine::new(config, std::env::temp_dir());
         let result = engine.run_pre_tool_use("Read", &json!({})).await;
@@ -104,8 +103,7 @@ mod tests {
                 vec!["Read"],
                 &env_equals_command("AION_RUNTIME_ENV_TEST", "hook-value"),
             )],
-            post_tool_use: vec![],
-            stop: vec![],
+            ..Default::default()
         };
         let engine = HookEngine::new_with_env(
             config,
@@ -126,8 +124,7 @@ mod tests {
                 vec!["Read"],
                 &env_equals_command("TOOL_NAME", "Read"),
             )],
-            post_tool_use: vec![],
-            stop: vec![],
+            ..Default::default()
         };
         let engine = HookEngine::new_with_env(
             config,
@@ -144,8 +141,7 @@ mod tests {
     async fn test_pre_hook_blocks_on_nonzero_exit() {
         let config = HooksConfig {
             pre_tool_use: vec![make_hook("blocker", vec!["Read"], "exit 1")],
-            post_tool_use: vec![],
-            stop: vec![],
+            ..Default::default()
         };
         let engine = HookEngine::new(config, std::env::temp_dir());
         let result = engine.run_pre_tool_use("Read", &json!({})).await;
@@ -156,9 +152,8 @@ mod tests {
     #[tokio::test]
     async fn test_post_hook_runs_after_tool() {
         let config = HooksConfig {
-            pre_tool_use: vec![],
             post_tool_use: vec![make_hook("post", vec!["Read"], "echo done")],
-            stop: vec![],
+            ..Default::default()
         };
         let engine = HookEngine::new(config, std::env::temp_dir());
         let messages = engine.run_post_tool_use("Read", &json!({}), "output").await;
@@ -173,11 +168,11 @@ mod tests {
                 name: "slow".to_string(),
                 tool_match: vec!["Read".to_string()],
                 file_match: vec![],
+                matcher: None,
                 command: "sleep 10".to_string(),
                 timeout_ms: 100,
             }],
-            post_tool_use: vec![],
-            stop: vec![],
+            ..Default::default()
         };
         let engine = HookEngine::new(config, std::env::temp_dir());
         let result = engine.run_pre_tool_use("Read", &json!({})).await;
@@ -221,6 +216,7 @@ mod phase11_tests {
             name: name.to_string(),
             tool_match: vec![],
             file_match: vec![],
+            matcher: None,
             command: "echo ok".to_string(),
             timeout_ms: 30_000,
         }
@@ -229,8 +225,7 @@ mod phase11_tests {
     fn make_config_pre(names: &[&str]) -> HooksConfig {
         HooksConfig {
             pre_tool_use: names.iter().map(|n| make_hook(n)).collect(),
-            post_tool_use: vec![],
-            stop: vec![],
+            ..Default::default()
         }
     }
 
@@ -240,8 +235,7 @@ mod phase11_tests {
         let mut engine = HookEngine::new(make_config_pre(&["pre-a"]), std::env::temp_dir());
         let additional = HooksConfig {
             pre_tool_use: vec![make_hook("pre-b"), make_hook("pre-c")],
-            post_tool_use: vec![],
-            stop: vec![],
+            ..Default::default()
         };
         engine.merge_hooks(additional);
         assert_eq!(engine.config.pre_tool_use.len(), 3);
@@ -252,9 +246,8 @@ mod phase11_tests {
     fn tc_11_31_post_tool_use_count_accumulates() {
         let mut engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
         let additional = HooksConfig {
-            pre_tool_use: vec![],
             post_tool_use: vec![make_hook("post-a")],
-            stop: vec![],
+            ..Default::default()
         };
         engine.merge_hooks(additional);
         assert_eq!(engine.config.post_tool_use.len(), 1);
@@ -264,15 +257,13 @@ mod phase11_tests {
     #[test]
     fn tc_11_32_stop_count_accumulates() {
         let initial = HooksConfig {
-            pre_tool_use: vec![],
-            post_tool_use: vec![],
             stop: vec![make_hook("stop-a")],
+            ..Default::default()
         };
         let mut engine = HookEngine::new(initial, std::env::temp_dir());
         let additional = HooksConfig {
-            pre_tool_use: vec![],
-            post_tool_use: vec![],
             stop: vec![make_hook("stop-b")],
+            ..Default::default()
         };
         engine.merge_hooks(additional);
         assert_eq!(engine.config.stop.len(), 2);
@@ -310,9 +301,8 @@ mod phase11_tests {
     fn tc_11_36_merge_stop_does_not_affect_pre() {
         let mut engine = HookEngine::new(make_config_pre(&["pre-a"]), std::env::temp_dir());
         let additional = HooksConfig {
-            pre_tool_use: vec![],
-            post_tool_use: vec![],
             stop: vec![make_hook("stop-x")],
+            ..Default::default()
         };
         engine.merge_hooks(additional);
         assert_eq!(engine.config.pre_tool_use.len(), 1, "TC-11.36: pre unchanged");
@@ -355,8 +345,7 @@ mod phase11_tests {
         let marker = dir.path().join("pwned");
         let config = HooksConfig {
             pre_tool_use: vec![make_hook("echo-path", vec![], "echo $TOOL_INPUT_FILE_PATH")],
-            post_tool_use: vec![],
-            stop: vec![],
+            ..Default::default()
         };
         let engine = HookEngine::new(config, dir.path().to_path_buf());
         let input = json!({ "file_path": format!("x; touch {}", marker.display()) });
@@ -367,5 +356,610 @@ mod phase11_tests {
             !marker.exists(),
             "a metacharacter in TOOL_INPUT_FILE_PATH must never reach the shell as syntax"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle event tests (REQ-050 phase A)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::shell::{ShellKind, default_shell};
+    use serde_json::json;
+
+    fn hook(name: &str, command: &str) -> HookDef {
+        HookDef {
+            name: name.to_string(),
+            tool_match: vec![],
+            file_match: vec![],
+            matcher: None,
+            command: command.to_string(),
+            timeout_ms: 30_000,
+        }
+    }
+
+    fn hook_with_matcher(name: &str, matcher: &str, command: &str) -> HookDef {
+        HookDef {
+            matcher: Some(matcher.to_string()),
+            ..hook(name, command)
+        }
+    }
+
+    fn echo_env_command(name: &str) -> String {
+        match default_shell().kind {
+            ShellKind::PowerShell => format!("Write-Output $env:{name}"),
+            ShellKind::Cmd => format!("echo %{name}%"),
+            ShellKind::Bash | ShellKind::Zsh | ShellKind::Sh => format!("printf '%s' \"${name}\""),
+        }
+    }
+
+    fn messages_of(outcome: HookOutcome) -> Vec<HookOutputMessage> {
+        match outcome {
+            HookOutcome::Completed { messages } => messages,
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    fn event_config(event: HookEvent, hooks: Vec<HookDef>) -> HooksConfig {
+        let mut config = HooksConfig::default();
+        match event {
+            HookEvent::PreToolUse => config.pre_tool_use = hooks,
+            HookEvent::PostToolUse => config.post_tool_use = hooks,
+            HookEvent::PostToolUseFailure => config.post_tool_use_failure = hooks,
+            HookEvent::Stop => config.stop = hooks,
+            HookEvent::SessionStart => config.session_start = hooks,
+            HookEvent::UserPromptSubmit => config.user_prompt_submit = hooks,
+            HookEvent::PreCompact => config.pre_compact = hooks,
+            HookEvent::SubagentStart => config.subagent_start = hooks,
+            HookEvent::SubagentStop => config.subagent_stop = hooks,
+            HookEvent::PermissionRequest => config.permission_request = hooks,
+        }
+        config
+    }
+
+    fn ctx_for(event: HookEvent) -> HookContext {
+        match event {
+            HookEvent::PreToolUse | HookEvent::PostToolUse | HookEvent::PostToolUseFailure => {
+                HookContext::tool("Read", &json!({ "file_path": "a.rs" })).with_tool_output("out")
+            }
+            HookEvent::PermissionRequest => HookContext::tool("Write", &json!({})).with_permission_category("edit"),
+            HookEvent::Stop => HookContext::default(),
+            HookEvent::SessionStart => HookContext::session_start("startup", Some("sess-1")),
+            HookEvent::UserPromptSubmit => HookContext::user_prompt("hello prompt", Some("sess-1")),
+            HookEvent::PreCompact => HookContext::pre_compact("auto", 1234, Some("sess-1")),
+            HookEvent::SubagentStart => HookContext::subagent_start(Some("sa_1"), "worker", "foreground"),
+            HookEvent::SubagentStop => {
+                HookContext::subagent_stop(Some("sa_1"), "worker", "background", "completed", Some(3))
+            }
+        }
+    }
+
+    // --- TOML parsing ---
+
+    #[test]
+    fn parse_all_ten_events_from_toml() {
+        let toml_text = r#"
+[[pre_tool_use]]
+name = "pre"
+command = "echo pre"
+
+[[post_tool_use]]
+name = "post"
+command = "echo post"
+
+[[post_tool_use_failure]]
+name = "failure"
+tool_match = ["Write"]
+command = "echo failure"
+
+[[stop]]
+name = "stop"
+command = "echo stop"
+
+[[session_start]]
+name = "start"
+matcher = "startup|resume"
+command = "echo start"
+
+[[user_prompt_submit]]
+name = "prompt"
+command = "echo prompt"
+
+[[pre_compact]]
+name = "compact"
+matcher = "auto"
+command = "echo compact"
+
+[[subagent_start]]
+name = "sub-start"
+command = "echo sub-start"
+
+[[subagent_stop]]
+name = "sub-stop"
+command = "echo sub-stop"
+
+[[permission_request]]
+name = "permission"
+tool_match = ["ExecCommand"]
+command = "echo permission"
+"#;
+        let config: HooksConfig = toml::from_str(toml_text).expect("all ten events must parse");
+        assert_eq!(config.pre_tool_use[0].name, "pre");
+        assert_eq!(config.post_tool_use[0].name, "post");
+        assert_eq!(config.post_tool_use_failure[0].tool_match, vec!["Write"]);
+        assert_eq!(config.stop[0].name, "stop");
+        assert_eq!(config.session_start[0].matcher.as_deref(), Some("startup|resume"));
+        assert_eq!(config.user_prompt_submit[0].name, "prompt");
+        assert_eq!(config.pre_compact[0].matcher.as_deref(), Some("auto"));
+        assert_eq!(config.subagent_start[0].name, "sub-start");
+        assert_eq!(config.subagent_stop[0].name, "sub-stop");
+        assert_eq!(config.permission_request[0].tool_match, vec!["ExecCommand"]);
+        for event in HookEvent::ALL {
+            assert_eq!(event.hooks(&config).len(), 1, "event {} missing", event.as_str());
+        }
+    }
+
+    #[test]
+    fn parse_legacy_three_event_toml_unchanged() {
+        let toml_text = r#"
+[[pre_tool_use]]
+name = "pre"
+tool_match = ["Write"]
+command = "echo pre"
+timeout_ms = 5000
+
+[[post_tool_use]]
+name = "post"
+command = "echo post"
+
+[[stop]]
+name = "stop"
+command = "echo stop"
+"#;
+        let config: HooksConfig = toml::from_str(toml_text).expect("legacy config must parse");
+        assert_eq!(config.pre_tool_use.len(), 1);
+        assert_eq!(config.pre_tool_use[0].timeout_ms, 5000);
+        assert_eq!(config.post_tool_use.len(), 1);
+        assert_eq!(config.stop.len(), 1);
+        assert!(config.post_tool_use_failure.is_empty());
+        assert!(config.session_start.is_empty());
+        assert!(config.user_prompt_submit.is_empty());
+        assert!(config.pre_compact.is_empty());
+        assert!(config.subagent_start.is_empty());
+        assert!(config.subagent_stop.is_empty());
+        assert!(config.permission_request.is_empty());
+    }
+
+    #[test]
+    fn parse_unknown_event_is_ignored() {
+        let toml_text = r#"
+[[notification]]
+name = "n"
+command = "echo n"
+
+[[pre_tool_use]]
+name = "pre"
+command = "echo pre"
+"#;
+        let config: HooksConfig = toml::from_str(toml_text).expect("unknown event must be ignored");
+        assert_eq!(config.pre_tool_use.len(), 1);
+    }
+
+    #[test]
+    fn default_timeout_is_30s_for_new_events() {
+        let config: HooksConfig = toml::from_str("[[session_start]]\nname = \"s\"\ncommand = \"echo s\"\n").unwrap();
+        assert_eq!(config.session_start[0].timeout_ms, 30_000);
+        assert!(config.session_start[0].matcher.is_none());
+    }
+
+    // --- has_hooks / merge_hooks across all events ---
+
+    #[test]
+    fn has_hooks_covers_every_event() {
+        for event in HookEvent::ALL {
+            let config = event_config(event, vec![hook("h", "echo ok")]);
+            let engine = HookEngine::new(config, std::env::temp_dir());
+            assert!(engine.has_hooks(), "has_hooks must be true for {}", event.as_str());
+            assert!(
+                engine.has_event_hooks(event),
+                "has_event_hooks must be true for {}",
+                event.as_str()
+            );
+            for other in HookEvent::ALL {
+                if other != event {
+                    assert!(
+                        !engine.has_event_hooks(other),
+                        "{} must not report hooks for {}",
+                        event.as_str(),
+                        other.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merge_hooks_covers_every_event_with_dedup() {
+        let mut engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+        for event in HookEvent::ALL {
+            engine.merge_hooks(event_config(event, vec![hook("shared-name", "echo ok")]));
+        }
+        for event in HookEvent::ALL {
+            assert_eq!(event.hooks(&engine.config).len(), 1, "event {}", event.as_str());
+        }
+        // Same names again must not duplicate.
+        for event in HookEvent::ALL {
+            engine.merge_hooks(event_config(event, vec![hook("shared-name", "echo ok")]));
+        }
+        for event in HookEvent::ALL {
+            assert_eq!(
+                event.hooks(&engine.config).len(),
+                1,
+                "dedup failed for {}",
+                event.as_str()
+            );
+        }
+        // A new name appends.
+        engine.merge_hooks(event_config(HookEvent::PreCompact, vec![hook("second", "echo ok")]));
+        assert_eq!(engine.config.pre_compact.len(), 2);
+    }
+
+    // --- matcher semantics ---
+
+    #[test]
+    fn matcher_matches_alternatives_and_globs() {
+        assert!(matches_matcher(None, Some("startup")));
+        assert!(matches_matcher(Some(""), Some("startup")));
+        assert!(matches_matcher(Some("startup"), Some("startup")));
+        assert!(!matches_matcher(Some("resume"), Some("startup")));
+        assert!(matches_matcher(Some("startup|resume"), Some("resume")));
+        assert!(matches_matcher(Some("startup, resume"), Some("resume")));
+        assert!(matches_matcher(Some("start*"), Some("startup")));
+        assert!(matches_matcher(Some("startup"), None), "no subject ignores matcher");
+    }
+
+    #[tokio::test]
+    async fn matcher_filters_non_tool_events() {
+        let config = HooksConfig {
+            session_start: vec![
+                hook_with_matcher("only-startup", "startup", "echo on-startup"),
+                hook_with_matcher("only-resume", "resume", "echo on-resume"),
+                hook_with_matcher("both", "startup|resume", "echo on-both"),
+                hook("all", "echo on-all"),
+            ],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+
+        let startup = messages_of(
+            engine
+                .run_event(HookEvent::SessionStart, &HookContext::session_start("startup", None))
+                .await,
+        );
+        let names: Vec<&str> = startup.iter().map(|m| m.hook.as_str()).collect();
+        assert_eq!(names, vec!["only-startup", "both", "all"]);
+
+        let compact = messages_of(
+            engine
+                .run_event(HookEvent::SessionStart, &HookContext::session_start("compact", None))
+                .await,
+        );
+        let names: Vec<&str> = compact.iter().map(|m| m.hook.as_str()).collect();
+        assert_eq!(names, vec!["all"]);
+    }
+
+    #[tokio::test]
+    async fn matcher_filters_permission_request_by_tool_name() {
+        let config = HooksConfig {
+            permission_request: vec![
+                hook_with_matcher("only-write", "Write", "exit 1"),
+                hook_with_matcher("only-read", "Read", "exit 1"),
+            ],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let write_ctx = HookContext::tool("Write", &json!({}));
+        assert!(matches!(
+            engine.run_event(HookEvent::PermissionRequest, &write_ctx).await,
+            HookOutcome::Blocked { .. }
+        ));
+        let read_ctx = HookContext::tool("Read", &json!({}));
+        assert!(matches!(
+            engine.run_event(HookEvent::PermissionRequest, &read_ctx).await,
+            HookOutcome::Blocked { .. }
+        ));
+        let bash_ctx = HookContext::tool("ExecCommand", &json!({}));
+        assert!(matches!(
+            engine.run_event(HookEvent::PermissionRequest, &bash_ctx).await,
+            HookOutcome::Completed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn tool_filters_are_ignored_for_lifecycle_events() {
+        let mut restricted = hook("restricted", "echo ran");
+        restricted.tool_match = vec!["Write".to_string()];
+        restricted.file_match = vec!["*.rs".to_string()];
+        let config = HooksConfig {
+            pre_compact: vec![restricted],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let messages = messages_of(
+            engine
+                .run_event(HookEvent::PreCompact, &HookContext::pre_compact("auto", 10, None))
+                .await,
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].hook, "restricted");
+        assert_eq!(messages[0].text, "ran");
+    }
+
+    // --- env variables ---
+
+    #[tokio::test]
+    async fn event_env_contains_event_and_hook_name() {
+        let config = HooksConfig {
+            session_start: vec![hook("start-hook", &echo_env_command("HOOK_EVENT"))],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let messages = messages_of(
+            engine
+                .run_event(HookEvent::SessionStart, &HookContext::session_start("startup", None))
+                .await,
+        );
+        assert_eq!(messages[0].text, "session_start");
+        let env = engine.build_env(
+            HookEvent::SessionStart,
+            &engine.config.session_start[0],
+            &HookContext::default(),
+        );
+        assert_eq!(env["HOOK_HOOK_NAME"], "start-hook");
+    }
+
+    #[tokio::test]
+    async fn session_start_env_values() {
+        let config = HooksConfig {
+            session_start: vec![hook("echo-source", &echo_env_command("SESSION_SOURCE"))],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let messages = messages_of(
+            engine
+                .run_event(HookEvent::SessionStart, &HookContext::session_start("resume", None))
+                .await,
+        );
+        assert_eq!(messages[0].text, "resume");
+        let env = engine.build_env(
+            HookEvent::SessionStart,
+            &engine.config.session_start[0],
+            &HookContext::session_start("resume", Some("s-42")),
+        );
+        assert_eq!(env["SESSION_SOURCE"], "resume");
+        assert_eq!(env["SESSION_ID"], "s-42");
+    }
+
+    #[tokio::test]
+    async fn user_prompt_submit_env_and_stdout() {
+        let config = HooksConfig {
+            user_prompt_submit: vec![hook("echo-prompt", &echo_env_command("USER_PROMPT"))],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let messages = messages_of(
+            engine
+                .run_event(
+                    HookEvent::UserPromptSubmit,
+                    &HookContext::user_prompt("fix the bug", Some("s-1")),
+                )
+                .await,
+        );
+        assert_eq!(messages[0].text, "fix the bug");
+        assert_eq!(messages[0].stdout, "fix the bug");
+    }
+
+    #[tokio::test]
+    async fn pre_compact_env_values() {
+        let config = HooksConfig {
+            pre_compact: vec![hook("echo-trigger", &echo_env_command("COMPACT_TRIGGER"))],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let ctx = HookContext::pre_compact("manual", 4321, Some("s-9"));
+        let messages = messages_of(engine.run_event(HookEvent::PreCompact, &ctx).await);
+        assert_eq!(messages[0].text, "manual");
+        let env = engine.build_env(HookEvent::PreCompact, &engine.config.pre_compact[0], &ctx);
+        assert_eq!(env["CONTEXT_TOKENS"], "4321");
+        assert_eq!(env["SESSION_ID"], "s-9");
+    }
+
+    #[tokio::test]
+    async fn subagent_env_values() {
+        let config = HooksConfig {
+            subagent_stop: vec![hook("echo-status", &echo_env_command("SUBAGENT_STATUS"))],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let ctx = HookContext::subagent_stop(Some("sa_abc"), "worker", "background", "failed", Some(7));
+        let messages = messages_of(engine.run_event(HookEvent::SubagentStop, &ctx).await);
+        assert_eq!(messages[0].text, "failed");
+        let env = engine.build_env(HookEvent::SubagentStop, &engine.config.subagent_stop[0], &ctx);
+        assert_eq!(env["SUBAGENT_ID"], "sa_abc");
+        assert_eq!(env["SUBAGENT_NAME"], "worker");
+        assert_eq!(env["SUBAGENT_MODE"], "background");
+        assert_eq!(env["SUBAGENT_STATUS"], "failed");
+        assert_eq!(env["SUBAGENT_TURNS"], "7");
+
+        let start_ctx = HookContext::subagent_start(None, "fg-worker", "foreground");
+        let start_env = engine.build_env(HookEvent::SubagentStart, &engine.config.subagent_stop[0], &start_ctx);
+        assert_eq!(start_env["SUBAGENT_MODE"], "foreground");
+        assert_eq!(start_env["SUBAGENT_NAME"], "fg-worker");
+        assert!(!start_env.contains_key("SUBAGENT_STATUS"));
+    }
+
+    #[tokio::test]
+    async fn post_tool_use_failure_env_contains_output() {
+        let config = HooksConfig {
+            post_tool_use_failure: vec![hook("echo-output", &echo_env_command("TOOL_OUTPUT"))],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let ctx = HookContext::tool("Write", &json!({})).with_tool_output("boom");
+        let messages = messages_of(engine.run_event(HookEvent::PostToolUseFailure, &ctx).await);
+        assert_eq!(messages[0].text, "boom");
+    }
+
+    #[tokio::test]
+    async fn permission_request_env_contains_category() {
+        let config = HooksConfig {
+            permission_request: vec![hook("echo-cat", &echo_env_command("PERMISSION_CATEGORY"))],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let ctx = HookContext::tool("Write", &json!({})).with_permission_category("edit");
+        let messages = messages_of(engine.run_event(HookEvent::PermissionRequest, &ctx).await);
+        assert_eq!(messages[0].text, "edit");
+    }
+
+    // --- blocking vs non-blocking semantics ---
+
+    #[tokio::test]
+    async fn user_prompt_submit_blocks_on_nonzero_exit() {
+        let config = HooksConfig {
+            user_prompt_submit: vec![hook("guard", "exit 1")],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let outcome = engine
+            .run_event(HookEvent::UserPromptSubmit, &HookContext::user_prompt("hi", None))
+            .await;
+        assert!(matches!(outcome, HookOutcome::Blocked { .. }), "got {outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn user_prompt_submit_timeout_is_failed_timed_out() {
+        let config = HooksConfig {
+            user_prompt_submit: vec![HookDef {
+                timeout_ms: 100,
+                ..hook("slow", "sleep 10")
+            }],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let outcome = engine
+            .run_event(HookEvent::UserPromptSubmit, &HookContext::user_prompt("hi", None))
+            .await;
+        match outcome {
+            HookOutcome::Failed { timed_out, .. } => assert!(timed_out),
+            other => panic!("expected timout failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_request_blocks_on_nonzero_and_allows_on_zero() {
+        let blocking = HookEngine::new(
+            HooksConfig {
+                permission_request: vec![hook("deny", "exit 1")],
+                ..Default::default()
+            },
+            std::env::temp_dir(),
+        );
+        let ctx = HookContext::tool("Read", &json!({}));
+        assert!(matches!(
+            blocking.run_event(HookEvent::PermissionRequest, &ctx).await,
+            HookOutcome::Blocked { .. }
+        ));
+
+        let allowing = HookEngine::new(
+            HooksConfig {
+                permission_request: vec![hook("allow", "exit 0")],
+                ..Default::default()
+            },
+            std::env::temp_dir(),
+        );
+        assert!(matches!(
+            allowing.run_event(HookEvent::PermissionRequest, &ctx).await,
+            HookOutcome::Completed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn non_blocking_events_never_return_blocked() {
+        for event in [
+            HookEvent::PostToolUse,
+            HookEvent::PostToolUseFailure,
+            HookEvent::Stop,
+            HookEvent::SessionStart,
+            HookEvent::PreCompact,
+            HookEvent::SubagentStart,
+            HookEvent::SubagentStop,
+        ] {
+            let engine = HookEngine::new(event_config(event, vec![hook("fails", "exit 1")]), std::env::temp_dir());
+            let outcome = engine.run_event(event, &ctx_for(event)).await;
+            assert!(
+                matches!(outcome, HookOutcome::Completed { .. }),
+                "{} must not block: {outcome:?}",
+                event.as_str()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_blocking_event_records_error_message_on_failure() {
+        let engine = HookEngine::new(
+            HooksConfig {
+                session_start: vec![HookDef {
+                    timeout_ms: 100,
+                    ..hook("slow", "sleep 10")
+                }],
+                ..Default::default()
+            },
+            std::env::temp_dir(),
+        );
+        let messages = messages_of(
+            engine
+                .run_event(HookEvent::SessionStart, &HookContext::session_start("startup", None))
+                .await,
+        );
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].text.starts_with("error: "), "got: {}", messages[0].text);
+        assert!(messages[0].stdout.is_empty());
+    }
+
+    // --- env cap / truncation ---
+
+    #[test]
+    fn env_payloads_are_truncated_to_cap() {
+        let config = HooksConfig::default();
+        let engine = HookEngine::new(config, std::env::temp_dir());
+        let hook = hook("cap", "exit 0");
+
+        let huge_prompt = "x".repeat(MAX_HOOK_TEXT_BYTES + 5_000);
+        let ctx = HookContext::user_prompt(&huge_prompt, None);
+        let env = engine.build_env(HookEvent::UserPromptSubmit, &hook, &ctx);
+        let value = &env["USER_PROMPT"];
+        assert!(value.len() <= MAX_HOOK_TEXT_BYTES);
+        assert!(value.ends_with("[truncated]"));
+
+        let huge_cmd = "y".repeat(MAX_HOOK_TEXT_BYTES * 2);
+        let tool_ctx = HookContext::tool("ExecCommand", &json!({ "command": huge_cmd }));
+        let env = engine.build_env(HookEvent::PreToolUse, &hook, &tool_ctx);
+        assert!(env["TOOL_INPUT"].len() <= MAX_HOOK_TEXT_BYTES);
+        assert!(env["TOOL_INPUT_COMMAND"].len() <= MAX_HOOK_TEXT_BYTES);
+        assert!(env["TOOL_INPUT_COMMAND"].ends_with("[truncated]"));
+    }
+
+    #[test]
+    fn truncate_hook_text_respects_char_boundaries() {
+        let cjk = "中".repeat(MAX_HOOK_TEXT_BYTES); // 3 bytes each, over limit
+        let truncated = truncate_hook_text(&cjk, MAX_HOOK_TEXT_BYTES);
+        assert!(truncated.len() <= MAX_HOOK_TEXT_BYTES);
+        assert!(truncated.ends_with("[truncated]"));
+        assert!(truncated.is_char_boundary(truncated.len()));
+        // Short values are untouched.
+        assert_eq!(truncate_hook_text("short", 64), "short");
     }
 }

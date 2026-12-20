@@ -95,8 +95,20 @@ impl AgentSpawner {
             self.runtime_env.clone(),
         );
         engine.set_tool_policy(child_policy);
+        engine
+            .run_subagent_start_hooks(None, &sub_config.name, "foreground")
+            .await;
 
-        match engine.run(&sub_config.prompt, "").await {
+        let outcome = engine.run(&sub_config.prompt, "").await;
+        let (status, turns) = match &outcome {
+            Ok(result) => ("completed", Some(result.turns)),
+            Err(_) => ("failed", None),
+        };
+        engine
+            .run_subagent_stop_hooks(None, &sub_config.name, "foreground", status, turns)
+            .await;
+
+        match outcome {
             Ok(result) => SubAgentResult {
                 name: sub_config.name,
                 text: result.text,
@@ -231,8 +243,20 @@ impl Spawner for AgentSpawner {
         );
         engine.set_initial_reasoning_effort(overrides.effort.clone());
         engine.set_tool_policy(child_policy);
+        engine
+            .run_subagent_start_hooks(None, &sub_config.name, "foreground")
+            .await;
 
-        match engine.run(&sub_config.prompt, "").await {
+        let outcome = engine.run(&sub_config.prompt, "").await;
+        let (status, turns) = match &outcome {
+            Ok(result) => ("completed", Some(result.turns)),
+            Err(_) => ("failed", None),
+        };
+        engine
+            .run_subagent_stop_hooks(None, &sub_config.name, "foreground", status, turns)
+            .await;
+
+        match outcome {
             Ok(result) => SubAgentResult {
                 name: sub_config.name,
                 text: result.text,

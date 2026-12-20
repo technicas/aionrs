@@ -758,14 +758,13 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
     // the user-level config opts in (`trust_project_hooks = true`), because a
     // repository's `.aionrs.toml` arrives with the repository itself.
     let hooks = if trust_project_hooks {
-        HooksConfig {
-            pre_tool_use: [global.hooks.pre_tool_use, project.hooks.pre_tool_use].concat(),
-            post_tool_use: [global.hooks.post_tool_use, project.hooks.post_tool_use].concat(),
-            stop: [global.hooks.stop, project.hooks.stop].concat(),
-        }
+        let mut merged_hooks = global.hooks;
+        crate::hooks::append_hooks(&mut merged_hooks, project.hooks);
+        merged_hooks
     } else {
         global.hooks
     };
+    crate::hooks::warn_ignored_filters(&hooks);
 
     // MCP: merge servers from both configs, project overrides global
     let mut mcp_servers = global.mcp.servers;
@@ -1099,7 +1098,10 @@ max_sessions = 20                # auto-cleanup oldest
 # max_output_tokens = 4096       # default output token limit per response (256-32768)
 # max_total = 32                 # retained sub-agent entries per session, excluding closed (1-128)
 
-# hook system: run shell commands at tool lifecycle events
+# hook system: run shell commands at lifecycle events
+# Events: pre_tool_use, post_tool_use, post_tool_use_failure, stop,
+#         session_start, user_prompt_submit, pre_compact, subagent_start,
+#         subagent_stop, permission_request
 # [[hooks.post_tool_use]]
 # name = "rustfmt"
 # tool_match = ["Write", "Edit"]
@@ -1115,6 +1117,20 @@ max_sessions = 20                # auto-cleanup oldest
 # [[hooks.stop]]
 # name = "final-lint"
 # command = "cargo clippy --quiet 2>&1 | tail -5"
+
+# [[hooks.session_start]]
+# name = "env-info"
+# matcher = "startup|resume"     # glob; | or , separates alternatives
+# command = "echo \"session $SESSION_SOURCE ($SESSION_ID)\""
+
+# [[hooks.user_prompt_submit]]
+# name = "prompt-guard"
+# command = "echo \"$USER_PROMPT\" | grep -qi secret && exit 1 || exit 0"
+
+# [[hooks.permission_request]]
+# name = "deny-dangerous"
+# tool_match = ["ExecCommand"]
+# command = "printf '%s' \"$TOOL_INPUT_COMMAND\" | grep -q 'rm -rf /' && exit 1 || exit 0"
 
 # Logging configuration
 # [logging]

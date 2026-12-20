@@ -26,6 +26,12 @@ impl ToolConfirmer {
         self.auto_approve
     }
 
+    /// Whether `check` would prompt the user for this tool (i.e. neither
+    /// auto-approve nor the allow list covers it).
+    pub fn needs_confirmation(&self, tool_name: &str) -> bool {
+        !self.auto_approve && !self.allow_list.contains(tool_name)
+    }
+
     /// Add a tool name to the allow list at runtime.
     /// Used by skill context modifiers to grant auto-approval for specified tools.
     pub fn add_to_allow_list(&mut self, name: &str) {

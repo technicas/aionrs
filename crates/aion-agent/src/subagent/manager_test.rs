@@ -476,3 +476,67 @@ async fn close_all_and_wait_stops_running_drivers_and_emits_closed() {
     assert_eq!(fx.manager.running_count(), 0);
     assert_eq!(fx.manager.retained_count(), 0);
 }
+
+#[tokio::test]
+async fn background_subagent_emits_start_and_stop_hooks_with_env() {
+    use aion_config::hooks::{HookDef, HooksConfig};
+    use aion_config::shell::{ShellKind, default_shell};
+
+    fn env_pair_marker(path: &std::path::Path, first: &str, second: &str) -> String {
+        let p = path.display();
+        match default_shell().kind {
+            ShellKind::PowerShell => format!("Set-Content -Path '{p}' -Value \"$env:{first} $env:{second}\""),
+            ShellKind::Cmd => format!("echo %{first}% %{second}%>\"{p}\""),
+            _ => format!("printf '%s %s' \"${first}\" \"${second}\" > '{p}'"),
+        }
+    }
+
+    fn hook(name: &str, command: &str) -> HookDef {
+        HookDef {
+            name: name.to_string(),
+            tool_match: vec![],
+            file_match: vec![],
+            matcher: None,
+            command: command.to_string(),
+            timeout_ms: 5_000,
+        }
+    }
+
+    async fn wait_marker(path: &std::path::Path) -> String {
+        for _ in 0..400 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return text.trim().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("marker {} was not written", path.display());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let start_marker = dir.path().join("subagent-start.txt");
+    let stop_marker = dir.path().join("subagent-stop.txt");
+    let mut config = test_config();
+    config.hooks = HooksConfig {
+        subagent_start: vec![hook(
+            "start",
+            &env_pair_marker(&start_marker, "SUBAGENT_NAME", "SUBAGENT_MODE"),
+        )],
+        subagent_stop: vec![hook(
+            "stop",
+            &env_pair_marker(&stop_marker, "SUBAGENT_STATUS", "SUBAGENT_TURNS"),
+        )],
+        ..Default::default()
+    };
+    let fx = fixture(vec![Script::Text("done".to_string())], config);
+
+    let snapshot = fx.manager.start_background(task("worker", "do it"), None).unwrap();
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+
+    assert_eq!(wait_marker(&start_marker).await, "worker background");
+    assert_eq!(wait_marker(&stop_marker).await, "completed 1");
+}

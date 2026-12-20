@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use crate::confirm::{ConfirmResult, ToolConfirmer};
 use crate::plan::approval::{PlanSubmitContext, normalize_feedback, resolve_plan};
 use crate::plan::tools::EXIT_PLAN_MODE_TOOL_NAME;
-use aion_config::hooks::HookEngine;
+use aion_config::hooks::{HookContext, HookEngine, HookEvent, HookOutcome};
 use aion_protocol::events::{OutputType, ProtocolEvent, ToolCategory, ToolInfo, ToolStatus};
 use aion_protocol::writer::ProtocolEmitter;
 use aion_protocol::{
@@ -60,8 +60,9 @@ pub async fn execute_tool_calls(
             // Concurrent tools are never SkillTool (is_concurrency_safe=false for Skill),
             // so no skill hooks merging is needed here.
             let mut approved = Vec::new();
+            let hooks_shared: Option<&HookEngine> = hooks.as_deref();
             for call in &batch.calls {
-                match confirm_call(confirmer, call)? {
+                match confirm_call(registry, confirmer, call, hooks_shared).await? {
                     Some(denied) => {
                         results.push(denied);
                         modifiers.push(None);
@@ -69,8 +70,6 @@ pub async fn execute_tool_calls(
                     None => approved.push(call),
                 }
             }
-            // Reborrow as shared for concurrent execution.
-            let hooks_shared: Option<&HookEngine> = hooks.as_deref();
             let futures: Vec<_> = approved
                 .iter()
                 .map(|call| execute_single(registry, call, hooks_shared, compaction_level, toon_enabled))
@@ -83,7 +82,7 @@ pub async fn execute_tool_calls(
             }
         } else {
             for call in &batch.calls {
-                match confirm_call(confirmer, call)? {
+                match confirm_call(registry, confirmer, call, hooks.as_deref()).await? {
                     Some(denied) => {
                         results.push(denied);
                         modifiers.push(None);
@@ -126,13 +125,36 @@ pub enum ExecutionControl {
 }
 
 /// Confirm a single tool call. Returns Ok(Some(result)) if denied, Ok(None) if approved, Err if quit.
-fn confirm_call(
+///
+/// When the confirmer would actually prompt the user, `permission_request`
+/// hooks run first. They can only deny (non-zero exit, timeout or execution
+/// failure all fail closed); they can never auto-approve.
+async fn confirm_call(
+    registry: &ToolRegistry,
     confirmer: &Arc<Mutex<ToolConfirmer>>,
     call: &ContentBlock,
+    hooks: Option<&HookEngine>,
 ) -> Result<Option<ContentBlock>, ExecutionControl> {
     let ContentBlock::ToolUse { id, name, input, .. } = call else {
         return Ok(None);
     };
+
+    let needs_confirmation = confirmer.lock().unwrap().needs_confirmation(name);
+    if needs_confirmation && let Some(hook_engine) = hooks {
+        let category = registry.get(name).map(|t| t.category()).unwrap_or(ToolCategory::Exec);
+        let ctx = HookContext::tool(name, input).with_permission_category(&category.to_string());
+        match hook_engine.run_event(HookEvent::PermissionRequest, &ctx).await {
+            HookOutcome::Completed { .. } => {}
+            HookOutcome::Blocked { hook, output } => {
+                let reason = format!("Blocked by hook '{hook}': {output}");
+                return Ok(Some(denied_tool_result(id, &reason)));
+            }
+            HookOutcome::Failed { hook, error, .. } => {
+                let reason = format!("Permission hook '{hook}' failed: {error}");
+                return Ok(Some(denied_tool_result(id, &reason)));
+            }
+        }
+    }
 
     let input_display = serde_json::to_string(input).unwrap_or_default();
     let result = confirmer
@@ -148,6 +170,14 @@ fn confirm_call(
             is_error: true,
         })),
         ConfirmResult::Quit => Err(ExecutionControl::Quit),
+    }
+}
+
+fn denied_tool_result(tool_use_id: &str, reason: &str) -> ContentBlock {
+    ContentBlock::ToolResult {
+        tool_use_id: tool_use_id.to_string(),
+        content: format!("Tool denied: {reason}"),
+        is_error: true,
     }
 }
 
@@ -226,11 +256,26 @@ async fn execute_single(
         ),
     };
 
-    // Run post-tool-use hooks
+    // Run post-tool-use hooks: success → post_tool_use, failure → post_tool_use_failure.
     if let Some(hook_engine) = hooks {
-        let messages = hook_engine.run_post_tool_use(name, input, &result.content).await;
-        for msg in messages {
-            tracing::info!(target: "aion_agent", hook_message = %msg, "post-tool-use hook output");
+        if result.is_error {
+            let ctx = HookContext::tool(name, input).with_tool_output(&result.content);
+            if let HookOutcome::Completed { messages } =
+                hook_engine.run_event(HookEvent::PostToolUseFailure, &ctx).await
+            {
+                for msg in messages {
+                    tracing::info!(
+                        target: "aion_agent",
+                        hook_message = %msg.formatted(),
+                        "post-tool-use-failure hook output"
+                    );
+                }
+            }
+        } else {
+            let messages = hook_engine.run_post_tool_use(name, input, &result.content).await;
+            for msg in messages {
+                tracing::info!(target: "aion_agent", hook_message = %msg, "post-tool-use hook output");
+            }
         }
     }
 
@@ -313,6 +358,39 @@ pub(crate) async fn execute_tool_calls_with_approval(
             && !approval_manager.is_auto_approved(&category.to_string());
 
         if needs_approval {
+            // permission_request hooks run before the approval request is
+            // emitted. They may only deny (fail-closed); auto-approve and
+            // allow-list paths never reach this branch.
+            if let Some(hook_engine) = hooks.as_deref() {
+                let ctx = HookContext::tool(name, input).with_permission_category(&category.to_string());
+                let denied_reason = match hook_engine.run_event(HookEvent::PermissionRequest, &ctx).await {
+                    HookOutcome::Completed { .. } => None,
+                    HookOutcome::Blocked { hook, output } => Some(format!("Blocked by hook '{hook}': {output}")),
+                    HookOutcome::Failed { hook, error, .. } => {
+                        Some(format!("Permission hook '{hook}' failed: {error}"))
+                    }
+                };
+                if let Some(reason) = denied_reason {
+                    if writer
+                        .emit(&ProtocolEvent::ToolCancelled {
+                            msg_id: msg_id.to_string(),
+                            call_id: id.clone(),
+                            reason: reason.clone(),
+                        })
+                        .is_err()
+                    {
+                        tracing::debug!(
+                            target: "aion_agent",
+                            call_id = %id,
+                            "failed to emit ToolCancelled for permission hook denial"
+                        );
+                    }
+                    results.push(denied_tool_result(id, &reason));
+                    modifiers.push(None);
+                    continue;
+                }
+            }
+
             // Emit tool_request and wait for approval
             let _ = writer.emit(&ProtocolEvent::ToolRequest {
                 msg_id: msg_id.to_string(),

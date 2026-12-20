@@ -30,10 +30,22 @@ pub(crate) async fn run_driver(
         };
         match command {
             SubagentCommand::Run { blocks, msg_id } => {
+                engine
+                    .run_subagent_start_hooks(Some(&entry.id), &entry.name, "background")
+                    .await;
                 let mut current = Some((blocks, msg_id));
                 loop {
                     if entry.is_close_requested() {
                         engine.abort_current_turn("Subagent closed");
+                        engine
+                            .run_subagent_stop_hooks(
+                                Some(&entry.id),
+                                &entry.name,
+                                "background",
+                                "closed",
+                                Some(entry.snapshot().turns),
+                            )
+                            .await;
                         close_entry(&entry, &output);
                         return;
                     }
@@ -51,6 +63,15 @@ pub(crate) async fn run_driver(
 
                     if entry.is_close_requested() {
                         engine.abort_current_turn("Subagent closed");
+                        engine
+                            .run_subagent_stop_hooks(
+                                Some(&entry.id),
+                                &entry.name,
+                                "background",
+                                "closed",
+                                Some(entry.snapshot().turns),
+                            )
+                            .await;
                         close_entry(&entry, &output);
                         return;
                     }
@@ -72,6 +93,15 @@ pub(crate) async fn run_driver(
                                 elapsed_ms = snapshot.elapsed_ms,
                                 "subagent finished"
                             );
+                            engine
+                                .run_subagent_stop_hooks(
+                                    Some(&entry.id),
+                                    &entry.name,
+                                    "background",
+                                    "completed",
+                                    Some(snapshot.turns),
+                                )
+                                .await;
                             output.emit_subagent_update(&entry.update_event());
                             break;
                         }
@@ -79,6 +109,15 @@ pub(crate) async fn run_driver(
                             engine.abort_current_turn("Subagent interrupted");
                             entry.finish_interrupted();
                             tracing::info!(target: "aion_agent", subagent_id = %entry.id, "subagent interrupted");
+                            engine
+                                .run_subagent_stop_hooks(
+                                    Some(&entry.id),
+                                    &entry.name,
+                                    "background",
+                                    "interrupted",
+                                    Some(entry.snapshot().turns),
+                                )
+                                .await;
                             output.emit_subagent_update(&entry.update_event());
                             break;
                         }
@@ -86,6 +125,15 @@ pub(crate) async fn run_driver(
                             engine.abort_current_turn("Subagent failed");
                             entry.finish_failed(err.to_string());
                             tracing::warn!(target: "aion_agent", subagent_id = %entry.id, error = %err, "subagent failed");
+                            engine
+                                .run_subagent_stop_hooks(
+                                    Some(&entry.id),
+                                    &entry.name,
+                                    "background",
+                                    "failed",
+                                    Some(entry.snapshot().turns),
+                                )
+                                .await;
                             output.emit_subagent_update(&entry.update_event());
                             break;
                         }

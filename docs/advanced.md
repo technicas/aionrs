@@ -87,15 +87,42 @@ nothing (no queueing, no automatic eviction).
 
 ## Hook System
 
-Event-driven hooks execute shell commands at specific points in the tool lifecycle, enabling auto-formatting, linting, auditing, and more.
+Event-driven hooks execute shell commands at lifecycle points (tool calls,
+session start, user prompt submission, compaction, sub-agents, permission
+checks, session stop), enabling auto-formatting, linting, auditing, guards,
+and context injection.
 
 ### Hook Types
 
-| Type | Trigger | Behavior |
-|------|---------|----------|
-| `pre_tool_use` | Before tool execution | Non-zero exit blocks the tool |
-| `post_tool_use` | After tool execution | Non-blocking; errors are logged |
-| `stop` | When agent session ends | Non-blocking |
+| Event (`[[hooks.<event>]]`) | Trigger | Blocking? | `matcher` subject |
+|------|---------|-----------|-------------------|
+| `pre_tool_use` | Before a tool runs (after approval) | Non-zero exit, timeout or execution failure blocks the tool | tool name |
+| `post_tool_use` | After a tool call **succeeds** | No; errors are logged | tool name |
+| `post_tool_use_failure` | After a tool call returns an error (does **not** also run `post_tool_use`) | No | tool name |
+| `permission_request` | Before the user is asked to approve a tool (only when approval is actually needed: never under `auto_approve`, `allow_list`, or session-level auto-approval) | **Deny-only (fail-closed)**: non-zero exit, timeout or execution failure denies the call with `Blocked by hook` / hook error; it can never approve | tool name |
+| `stop` | When the agent session ends (CLI exit, `/exit`) | No | none (ignored) |
+| `session_start` | CLI session start or resume, and after `/clear` / `/compact` | No | source: `startup`, `resume`, `clear`, `compact` |
+| `user_prompt_submit` | Before the user prompt enters history | Yes: non-zero exit, timeout or execution failure aborts the turn before any model call | none (ignored) |
+| `pre_compact` | Before microcompact or autocompact runs, and before `/compact` | No (advisory; cannot block compaction) | trigger: `auto`, `manual` |
+| `subagent_start` | Before a sub-agent (foreground or background) starts a run | No | mode: `foreground`, `background` |
+| `subagent_stop` | After a sub-agent run ends | No | mode: `foreground`, `background` |
+
+Notes:
+- `pre_tool_use` runs after tool approval; `permission_request` runs before the
+  approval prompt. `permission_request` never fires for `AskUserQuestion` or
+  `ExitPlanMode` (which have their own host flows).
+- A successful `user_prompt_submit` hook may inject its **stdout** into that
+  turn's context as an extra text block (`[hook:<name>] <stdout>`). Multiple
+  hooks are joined with blank lines and capped at 64 KiB. stderr is never
+  injected.
+- `subagent_stop` status values: `completed`, `failed`, `interrupted`,
+  `closed`. Foreground sub-agents leave `SUBAGENT_ID` unset; background
+  sub-agents receive their `sa_…` id.
+- Sub-agents inherit the parent's hook configuration (same trust model).
+- Events without a subject (`stop`, `user_prompt_submit`) ignore `matcher`.
+- Compatibility: `pre_tool_use`, `post_tool_use` (for successful tools) and
+  `stop` keep their previous behavior. `post_tool_use` no longer runs for
+  failed tool calls — configure `post_tool_use_failure` for those.
 
 ### Configuration
 
@@ -120,10 +147,51 @@ name = "audit-log"
 tool_match = ["ExecCommand"]
 command = "echo \"$(date): $TOOL_INPUT_COMMAND\" >> .aionrs/audit.log"
 
+# Report tool failures
+[[hooks.post_tool_use_failure]]
+name = "log-failure"
+tool_match = ["ExecCommand"]
+command = "echo \"failed: $TOOL_INPUT_COMMAND\" >> .aionrs/failures.log"
+
 # Run lint on session end
 [[hooks.stop]]
 name = "final-lint"
 command = "cargo clippy --quiet 2>&1 | tail -5"
+
+# Print environment info on startup or resume
+[[hooks.session_start]]
+name = "env-info"
+matcher = "startup|resume"
+command = "git rev-parse --abbrev-ref HEAD"
+
+# Guard prompts (non-zero exit blocks the turn) and inject context via stdout
+[[hooks.user_prompt_submit]]
+name = "secret-guard"
+command = "printf '%s' \"$USER_PROMPT\" | grep -qi 'top-secret' && exit 1 || exit 0"
+
+[[hooks.user_prompt_submit]]
+name = "branch-context"
+command = "echo \"current branch: $(git rev-parse --abbrev-ref HEAD)\""
+
+# Advisory notice before compaction
+[[hooks.pre_compact]]
+name = "compact-log"
+command = "echo \"compacting ($COMPACT_TRIGGER), context=$CONTEXT_TOKENS\" >> .aionrs/compact.log"
+
+# Sub-agent lifecycle tracing
+[[hooks.subagent_start]]
+name = "sub-start"
+command = "echo \"start $SUBAGENT_NAME ($SUBAGENT_MODE)\" >> .aionrs/subagents.log"
+
+[[hooks.subagent_stop]]
+name = "sub-stop"
+command = "echo \"stop $SUBAGENT_NAME: $SUBAGENT_STATUS turns=$SUBAGENT_TURNS\" >> .aionrs/subagents.log"
+
+# Deny dangerous commands before the approval prompt appears
+[[hooks.permission_request]]
+name = "deny-rm-rf"
+tool_match = ["ExecCommand"]
+command = "printf '%s' \"$TOOL_INPUT_COMMAND\" | grep -q 'rm -rf /' && exit 1 || exit 0"
 ```
 
 ### Environment Variables
@@ -137,14 +205,30 @@ shell's own syntax and always quote the value:
 - cmd: `"%TOOL_INPUT_FILE_PATH%"`
 - PowerShell: `"$env:TOOL_INPUT_FILE_PATH"`
 
+Every hook payload value is capped at **64 KiB**; larger values are truncated
+on a UTF-8 boundary and end with `...[truncated]`.
+
 | Variable | Description |
 |----------|-------------|
-| `TOOL_NAME` | Tool name |
-| `TOOL_INPUT` | Full tool input JSON |
+| `HOOK_EVENT` | Event name (`pre_tool_use`, `session_start`, …) |
+| `HOOK_HOOK_NAME` | The `name` of the hook being executed |
+| `SESSION_ID` | Current session id (when available) |
+| `TOOL_NAME` | Tool name (tool events and `permission_request`) |
+| `TOOL_INPUT` | Full tool input JSON (tool events and `permission_request`) |
 | `TOOL_INPUT_FILE_PATH` | File path (if the tool has a file_path parameter) |
 | `TOOL_INPUT_COMMAND` | Command (if the tool has a command parameter) |
 | `TOOL_INPUT_PATTERN` | Search pattern (if the tool has a pattern parameter) |
-| `TOOL_OUTPUT` | Tool output (post_tool_use only) |
+| `TOOL_OUTPUT` | Tool output or error content (`post_tool_use`, `post_tool_use_failure`) |
+| `PERMISSION_CATEGORY` | Tool category (`info`, `edit`, `exec`, …) for `permission_request` |
+| `SESSION_SOURCE` | `startup`, `resume`, `clear`, or `compact` for `session_start` |
+| `USER_PROMPT` | User prompt text for `user_prompt_submit` |
+| `COMPACT_TRIGGER` | `auto` or `manual` for `pre_compact` |
+| `CONTEXT_TOKENS` | Current estimated context tokens for `pre_compact` |
+| `SUBAGENT_ID` | Sub-agent id (background sub-agents) for `subagent_start`/`subagent_stop` |
+| `SUBAGENT_NAME` | Sub-agent name |
+| `SUBAGENT_MODE` | `foreground` or `background` |
+| `SUBAGENT_STATUS` | `completed`, `failed`, `interrupted`, or `closed` (`subagent_stop`) |
+| `SUBAGENT_TURNS` | Model turns used (`subagent_stop`, when available) |
 
 ### Project hooks are opt-in
 
@@ -157,15 +241,21 @@ set this in the **user-level** config only:
 trust_project_hooks = true
 ```
 
-A project file cannot enable this for itself. The same switch gates hooks
-declared in the frontmatter of project skills under `.aionrs/skills/`; hooks
-from user-level skills are unaffected.
+The opt-in applies to all ten hook events. A project file cannot enable this
+for itself. The same switch gates hooks declared in the frontmatter of project
+skills under `.aionrs/skills/`; hooks from user-level skills are unaffected.
 
 ### Matching Rules
 
-- `tool_match`: glob patterns matching tool names; empty = match all
-- `file_match`: glob patterns matching file paths; empty = match all
-- Default timeout: 30 seconds, configurable via `timeout_ms`
+- `tool_match`: glob patterns matching tool names; empty = match all. Only
+  meaningful for tool events; ignored (with a warning at config load) on
+  lifecycle events.
+- `file_match`: glob patterns matching file paths; empty = match all. Only
+  meaningful for tool events.
+- `matcher`: optional glob filter for non-tool subjects (see the table above).
+  Alternatives may be separated with `|` or `,` (for example
+  `"startup|resume"`); empty/absent = match all.
+- Default timeout: 30 seconds, configurable via `timeout_ms`.
 
 ---
 
