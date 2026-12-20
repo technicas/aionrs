@@ -210,6 +210,33 @@ Load full schemas for deferred tools so the LLM can invoke them. Deferred bundle
 
 Skills are exposed through the **Skill** tool. When plan mode is enabled, **EnterPlanMode** and **ExitPlanMode** are also registered. See [Skills](skills.md) and [Plan Mode](advanced.md#plan-mode) for details.
 
+### Plan Mode approval (`ExitPlanMode`)
+
+- `ExitPlanMode` accepts an optional `plan` (complete Markdown plan, preferred) and
+  optional `plan_path` (a file inside the configured plan directory, e.g.
+  `.aionrs/plans/plan.md`; workspace-relative or plan-directory-relative). When
+  both are absent, the session plan file `{plan_directory}/{session_id}.md` is
+  used if present. Plan text limit: 100,000 characters.
+- When the host injects a `PlanApprovalManager` (`AgentBootstrap::plan_approval_manager`),
+  the engine intercepts a valid `ExitPlanMode` call: it emits
+  `ProtocolEvent::PlanSubmitted { msg_id, call_id, plan, plan_path? }` and waits
+  for the host decision (`PlanApprovalManager::decide` / json-stream `decide_plan`).
+  Plan approval is never auto-approved by approval mode or allow-list.
+- Approved → JSON `{"approved":true,...}` and a `PlanModeTransition::Exit`
+  context modifier carrying `plan_content`; the engine exits Plan Mode and
+  restores full tool access.
+- Rejected → JSON `{"approved":false,"feedback":"...","message":...}`
+  (`is_error=false`, optional feedback ≤ 2000 chars) with no exit modifier —
+  the agent stays in Plan Mode and can revise the plan and submit again.
+- Cancelled → JSON `{"approved":false,"reason":"cancelled",...}` with no exit
+  modifier; dropped host channel → `ExecutionControl::Quit`.
+- Invalid/missing plan → error ToolResult without emitting an event.
+- Submitted `ExitPlanMode` calls are suppressed from the ordinary tool
+  call/result output (`plan_submitted` carries the plan); invalid calls still
+  surface as a normal tool row.
+- Without an injected manager (terminal CLI / older hosts) `ExitPlanMode` keeps
+  its legacy immediate-exit behaviour.
+
 ---
 
 ## How It Works

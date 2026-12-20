@@ -41,7 +41,7 @@ pub(crate) async fn run_main_flow(cli: Cli) -> anyhow::Result<()> {
         output.clone(),
         cli.resume.as_deref(),
         fork_session,
-        None,
+        crate::bootstrap::HostInputManagers::default(),
         |session| {
             let banner = if fork_session {
                 format!(

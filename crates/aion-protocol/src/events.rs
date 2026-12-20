@@ -54,6 +54,13 @@ pub enum ProtocolEvent {
         call_id: String,
         questions: Value,
     },
+    PlanSubmitted {
+        msg_id: String,
+        call_id: String,
+        plan: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plan_path: Option<String>,
+    },
     StreamEnd {
         msg_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]

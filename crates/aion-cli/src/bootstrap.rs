@@ -18,7 +18,7 @@ use aion_agent::session::{Session, SessionManager};
 use aion_compact::CompactLevel;
 use aion_config::config::{CliArgs, Config};
 use aion_config::logging::{LoggingGuard, create_file_layer};
-use aion_protocol::QuestionManager;
+use aion_protocol::{PlanApprovalManager, QuestionManager};
 
 use crate::cli::Cli;
 
@@ -90,18 +90,28 @@ pub(crate) fn init_logging(config: &Config, log_dir: Option<&str>, log_level: Op
 /// resumed: the terminal prints a "Resumed session ..." line, JSON stream
 /// mode stays silent. `on_resume` captures that difference without forcing
 /// the two call sites to converge on identical behavior.
+/// Optional host-input managers injected into aionrs by the JSON-stream host.
+#[derive(Default)]
+pub(crate) struct HostInputManagers {
+    pub(crate) ask_manager: Option<Arc<QuestionManager>>,
+    pub(crate) plan_approval_manager: Option<Arc<PlanApprovalManager>>,
+}
+
 pub(crate) async fn build_engine(
     config: Config,
     cwd: &str,
     output: Arc<dyn OutputSink>,
     resume_id: Option<&str>,
     fork_session: bool,
-    ask_manager: Option<Arc<QuestionManager>>,
+    host_inputs: HostInputManagers,
     on_resume: impl FnOnce(&Session),
 ) -> anyhow::Result<BootstrapResult> {
     let mut agent_bootstrap = AgentBootstrap::new(config, cwd, output);
-    if let Some(ask_manager) = ask_manager {
+    if let Some(ask_manager) = host_inputs.ask_manager {
         agent_bootstrap = agent_bootstrap.ask_manager(ask_manager);
+    }
+    if let Some(plan_approval_manager) = host_inputs.plan_approval_manager {
+        agent_bootstrap = agent_bootstrap.plan_approval_manager(plan_approval_manager);
     }
 
     if let Some(resume_id) = resume_id {

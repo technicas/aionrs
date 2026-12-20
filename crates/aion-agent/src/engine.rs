@@ -1,5 +1,5 @@
 use std::mem::replace;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -18,8 +18,10 @@ use crate::context_usage::{
 use crate::error::AgentError;
 use crate::orchestration::{ExecutionControl, execute_tool_calls, execute_tool_calls_with_approval};
 use crate::output::OutputSink;
+use crate::plan::approval::PlanSubmitContext;
 use crate::plan::prompt::plan_mode_instructions;
 use crate::plan::state::PlanState;
+use crate::plan::tools::EXIT_PLAN_MODE_TOOL_NAME;
 use crate::session::{Session, SessionManager};
 use crate::stream::StreamOutcome;
 use crate::tool_call::{
@@ -36,7 +38,7 @@ use aion_config::config::Config;
 use aion_config::hooks::HookEngine;
 use aion_protocol::events::ToolCategory;
 use aion_protocol::writer::ProtocolEmitter;
-use aion_protocol::{QuestionManager, ToolApprovalManager};
+use aion_protocol::{PlanApprovalManager, QuestionManager, ToolApprovalManager};
 use aion_providers::provider::{LlmProvider, create_provider};
 use aion_tools::ask_user_question::ASK_USER_QUESTION_TOOL_NAME;
 use aion_tools::registry::ToolRegistry;
@@ -138,6 +140,12 @@ pub struct AgentEngine {
     approval_manager: Option<Arc<ToolApprovalManager>>,
     /// Optional host question manager for the `AskUserQuestion` tool.
     ask_manager: Option<Arc<QuestionManager>>,
+    /// Optional host manager for `ExitPlanMode` plan approvals.
+    plan_approval_manager: Option<Arc<PlanApprovalManager>>,
+    /// Workspace root used to resolve plan files for ExitPlanMode.
+    workspace: PathBuf,
+    /// Absolute plan directory (`config.plan.plan_directory` resolved against workspace).
+    plan_directory: PathBuf,
     /// Optional protocol emitter used to send structured host events.
     protocol_writer: Option<Arc<dyn ProtocolEmitter>>,
 
@@ -208,6 +216,8 @@ impl AgentEngine {
         let compact_config = config.compact.clone();
 
         let prompt_usage = PromptUsage::from_system_prompt(&system_prompt);
+        let plan_directory = resolve_plan_directory(&cwd, &config.plan.plan_directory);
+        let workspace = cwd.clone();
         let mut engine = Self {
             provider,
             model: config.model,
@@ -238,6 +248,9 @@ impl AgentEngine {
             output,
             approval_manager: None,
             ask_manager: None,
+            plan_approval_manager: None,
+            workspace,
+            plan_directory,
             protocol_writer: None,
             compact_config,
             compact_state: CompactState::new(),
@@ -306,6 +319,8 @@ impl AgentEngine {
         let context_state = session.context_state.clone();
         let mut compact_state = CompactState::new();
         compact_state.last_input_tokens = context_state.context_usage;
+        let plan_directory = resolve_plan_directory(&cwd, &config.plan.plan_directory);
+        let workspace = cwd.clone();
         let mut engine = Self {
             provider,
             model: config.model.clone(),
@@ -336,6 +351,9 @@ impl AgentEngine {
             output,
             approval_manager: None,
             ask_manager: None,
+            plan_approval_manager: None,
+            workspace,
+            plan_directory,
             protocol_writer: None,
             compact_config,
             compact_state,
@@ -420,6 +438,10 @@ impl AgentEngine {
 
     pub fn set_ask_manager(&mut self, mgr: Arc<QuestionManager>) {
         self.ask_manager = Some(mgr);
+    }
+
+    pub fn set_plan_approval_manager(&mut self, mgr: Arc<PlanApprovalManager>) {
+        self.plan_approval_manager = Some(mgr);
     }
 
     pub fn set_protocol_writer(&mut self, writer: Arc<dyn ProtocolEmitter>) {
@@ -679,6 +701,7 @@ impl AgentEngine {
                 tool_call_malformed_fingerprint,
                 tool_call_failure_fingerprint,
                 all_tool_results_error,
+                plan_submitted_ids,
             } = self.execute_tool_round(&tool_calls).await?;
 
             // Apply any context modifiers from skill executions before the next turn.
@@ -693,7 +716,7 @@ impl AgentEngine {
                 append_tool_loop_warning(&mut tool_results, warning);
             }
 
-            self.emit_tool_results(&tool_calls, &tool_results);
+            self.emit_tool_results(&tool_calls, &tool_results, &plan_submitted_ids);
             self.record_tool_context_estimate(&tool_results, &follow_up_blocks);
 
             self.push_history(Role::User, tool_results);
@@ -826,55 +849,68 @@ impl AgentEngine {
             .map(|((call, _), _)| call.clone())
             .collect();
 
-        let (executable_results, executable_modifiers, follow_up_blocks) = if executable_tool_calls.is_empty() {
-            (Vec::new(), Vec::new(), Vec::new())
-        } else if let Some(ref approval_mgr) = self.approval_manager {
-            // JSON stream mode: use protocol-based approval
-            let writer = self
-                .protocol_writer
-                .as_ref()
-                .expect("protocol writer required for approval");
-            let auto_approve = self.confirmer.lock().unwrap().is_auto_approve();
-            match execute_tool_calls_with_approval(
-                &self.tools,
-                &executable_tool_calls,
-                approval_mgr,
-                self.ask_manager.as_ref(),
-                writer,
-                &self.msg_id,
-                auto_approve,
-                &self.allow_list,
-                self.hooks.as_mut(),
-                self.compact_level,
-                self.toon_enabled,
-            )
-            .await
-            {
-                Ok(o) => (o.results, o.modifiers, o.follow_up_blocks),
-                Err(ExecutionControl::Quit) => {
-                    self.save_session();
-                    return Err(AgentError::UserAborted);
-                }
-            }
-        } else {
-            // Terminal mode: use interactive confirmation
-            match execute_tool_calls(
-                &self.tools,
-                &executable_tool_calls,
-                &self.confirmer,
-                self.hooks.as_mut(),
-                self.compact_level,
-                self.toon_enabled,
-            )
-            .await
-            {
-                Ok(o) => (o.results, o.modifiers, o.follow_up_blocks),
-                Err(ExecutionControl::Quit) => {
-                    self.save_session();
-                    return Err(AgentError::UserAborted);
-                }
-            }
+        let plan_ctx = match (&self.plan_approval_manager, &self.plan_active_flag) {
+            (Some(manager), Some(flag)) => Some(PlanSubmitContext {
+                manager: Arc::clone(manager),
+                workspace: self.workspace.clone(),
+                plan_directory: self.plan_directory.clone(),
+                session_id: self.current_session.as_ref().map(|session| session.id.clone()),
+                plan_active: Arc::clone(flag),
+            }),
+            _ => None,
         };
+
+        let (executable_results, executable_modifiers, follow_up_blocks, plan_submitted_ids) =
+            if executable_tool_calls.is_empty() {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            } else if let Some(ref approval_mgr) = self.approval_manager {
+                // JSON stream mode: use protocol-based approval
+                let writer = self
+                    .protocol_writer
+                    .as_ref()
+                    .expect("protocol writer required for approval");
+                let auto_approve = self.confirmer.lock().unwrap().is_auto_approve();
+                match execute_tool_calls_with_approval(
+                    &self.tools,
+                    &executable_tool_calls,
+                    approval_mgr,
+                    self.ask_manager.as_ref(),
+                    plan_ctx.as_ref(),
+                    writer,
+                    &self.msg_id,
+                    auto_approve,
+                    &self.allow_list,
+                    self.hooks.as_mut(),
+                    self.compact_level,
+                    self.toon_enabled,
+                )
+                .await
+                {
+                    Ok(o) => (o.results, o.modifiers, o.follow_up_blocks, o.plan_submitted_ids),
+                    Err(ExecutionControl::Quit) => {
+                        self.save_session();
+                        return Err(AgentError::UserAborted);
+                    }
+                }
+            } else {
+                // Terminal mode: use interactive confirmation
+                match execute_tool_calls(
+                    &self.tools,
+                    &executable_tool_calls,
+                    &self.confirmer,
+                    self.hooks.as_mut(),
+                    self.compact_level,
+                    self.toon_enabled,
+                )
+                .await
+                {
+                    Ok(o) => (o.results, o.modifiers, o.follow_up_blocks, Vec::new()),
+                    Err(ExecutionControl::Quit) => {
+                        self.save_session();
+                        return Err(AgentError::UserAborted);
+                    }
+                }
+            };
 
         let (tool_results, tool_modifiers) = merge_tool_results(
             tool_calls,
@@ -906,12 +942,25 @@ impl AgentEngine {
             tool_call_malformed_fingerprint,
             tool_call_failure_fingerprint,
             all_tool_results_error,
+            plan_submitted_ids,
         })
+    }
+
+    /// Whether a tool's generic call/result output is replaced by a dedicated
+    /// host event channel (AskUserQuestion / ExitPlanMode with plan approval).
+    fn suppresses_generic_tool_output(&self, name: &str) -> bool {
+        (name == ASK_USER_QUESTION_TOOL_NAME && self.ask_manager.is_some())
+            || (name == EXIT_PLAN_MODE_TOOL_NAME && self.plan_approval_manager.is_some())
     }
 
     /// Emit each tool result to the output sink, resolving the tool name from
     /// the originating `tool_calls` for display and logging.
-    fn emit_tool_results(&self, tool_calls: &[ContentBlock], tool_results: &[ContentBlock]) {
+    fn emit_tool_results(
+        &self,
+        tool_calls: &[ContentBlock],
+        tool_results: &[ContentBlock],
+        plan_submitted_ids: &[String],
+    ) {
         for result in tool_results {
             if let ContentBlock::ToolResult {
                 tool_use_id,
@@ -935,6 +984,26 @@ impl AgentEngine {
                 // them out of the generic tool-result stream.
                 if tool_name == ASK_USER_QUESTION_TOOL_NAME && self.ask_manager.is_some() {
                     continue;
+                }
+                // ExitPlanMode is surfaced via PlanSubmitted; suppress its
+                // ordinary tool row for submitted calls. Non-submitted calls
+                // (e.g. invalid/missing plan) had their tool_call deferred in
+                // consume_stream, so emit call + result here to keep the error
+                // visible to the host.
+                if tool_name == EXIT_PLAN_MODE_TOOL_NAME && self.plan_approval_manager.is_some() {
+                    if plan_submitted_ids.iter().any(|submitted| submitted == tool_use_id) {
+                        continue;
+                    }
+                    let input = tool_calls
+                        .iter()
+                        .find_map(|call| match call {
+                            ContentBlock::ToolUse { id, input, .. } if id == tool_use_id => {
+                                Some(to_string(input).unwrap_or_default())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    self.output.emit_tool_call(tool_use_id, tool_name, &input);
                 }
                 if tool_use_id.trim().is_empty() {
                     error!(
@@ -1094,8 +1163,11 @@ impl AgentEngine {
                     }
                     let input_str = to_string(&input).unwrap_or_default();
                     // AskUserQuestion is surfaced as a dedicated ask event by the
-                    // host; do not emit an ordinary tool-call step for it.
-                    if !(name == ASK_USER_QUESTION_TOOL_NAME && self.ask_manager.is_some()) {
+                    // host; ExitPlanMode is surfaced via PlanSubmitted when plan
+                    // approval is enabled. Defer both out of the generic
+                    // tool-call stream (ExitPlanMode non-submitted calls emit
+                    // call+result together in emit_tool_results).
+                    if !self.suppresses_generic_tool_output(&name) {
                         self.output.emit_tool_call(&id, &name, &input_str);
                     }
                     tool_calls.push(ContentBlock::ToolUse { id, name, input, extra });
@@ -1602,7 +1674,14 @@ impl AgentEngine {
                         }
                         request_shape_changed = true;
                     }
-                    PlanModeTransition::Exit { .. } => {
+                    PlanModeTransition::Exit { plan_content } => {
+                        if let Some(content) = plan_content {
+                            info!(
+                                target: "aion_agent",
+                                plan_chars = content.chars().count(),
+                                "plan approved; exiting plan mode"
+                            );
+                        }
                         self.plan_state.is_active = false;
                         self.allow_list = self.plan_state.pre_plan_allow_list.clone();
                         if let Some(ref flag) = self.plan_active_flag {
@@ -1669,7 +1748,7 @@ impl AgentEngine {
                     tool = %name,
                     "closing pending tool_use after abort"
                 );
-                if !(name == ASK_USER_QUESTION_TOOL_NAME && self.ask_manager.is_some()) {
+                if !self.suppresses_generic_tool_output(&name) {
                     self.output.emit_tool_result(&tool_use_id, &name, true, reason);
                 }
                 ContentBlock::ToolResult {
@@ -1703,6 +1782,8 @@ struct ToolRoundOutput {
     tool_results: Vec<ContentBlock>,
     tool_modifiers: Vec<Option<ContextModifier>>,
     follow_up_blocks: Vec<ContentBlock>,
+    /// Call ids of ExitPlanMode submissions that emitted PlanSubmitted.
+    plan_submitted_ids: Vec<String>,
     /// `Some` only when every tool call in the round was malformed; feeds the
     /// tool-call-malformed breaker.
     tool_call_malformed_fingerprint: Option<ToolCallMalformedFingerprint>,
@@ -1712,6 +1793,15 @@ struct ToolRoundOutput {
     tool_call_failure_fingerprint: Option<ToolCallFailureFingerprint>,
     /// Whether the round had a non-malformed call and every result was an error.
     all_tool_results_error: bool,
+}
+
+fn resolve_plan_directory(workspace: &Path, configured: &str) -> PathBuf {
+    let configured = Path::new(configured);
+    if configured.is_absolute() {
+        configured.to_path_buf()
+    } else {
+        workspace.join(configured)
+    }
 }
 
 fn append_tool_loop_warning(tool_results: &mut [ContentBlock], warning: ToolLoopWarning) {

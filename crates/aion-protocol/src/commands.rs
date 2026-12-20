@@ -34,6 +34,12 @@ pub enum ProtocolCommand {
         #[serde(default)]
         decline: bool,
     },
+    DecidePlan {
+        call_id: String,
+        approved: bool,
+        #[serde(default)]
+        feedback: Option<String>,
+    },
     InitHistory {
         text: String,
     },

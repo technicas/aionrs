@@ -79,6 +79,9 @@ mod tests_set_config {
             toon_enabled: false,
             plan_state: Default::default(),
             plan_active_flag: None,
+            plan_approval_manager: None,
+            workspace: Default::default(),
+            plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
             commands: crate::commands::default_registry(),
         }
@@ -458,6 +461,9 @@ mod tests_phase6 {
             toon_enabled: false,
             plan_state: Default::default(),
             plan_active_flag: None,
+            plan_approval_manager: None,
+            workspace: Default::default(),
+            plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
             commands: crate::commands::default_registry(),
         }
@@ -746,6 +752,9 @@ mod tests_compact {
             toon_enabled: false,
             plan_state: Default::default(),
             plan_active_flag: None,
+            plan_approval_manager: None,
+            workspace: Default::default(),
+            plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
             commands: crate::commands::default_registry(),
         }
@@ -1508,6 +1517,9 @@ mod tests_plan_mode {
             toon_enabled: false,
             plan_state: PlanState::default(),
             plan_active_flag: Some(flag),
+            plan_approval_manager: None,
+            workspace: Default::default(),
+            plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
             commands: crate::commands::default_registry(),
         }
@@ -1731,6 +1743,9 @@ mod tests_handle_command {
             toon_enabled: false,
             plan_state: Default::default(),
             plan_active_flag: None,
+            plan_approval_manager: None,
+            workspace: Default::default(),
+            plan_directory: Default::default(),
             cache_detector: CacheBreakDetector::new(),
             commands: default_registry(),
         }
@@ -2776,6 +2791,9 @@ mod tests_tool_policy_enforcement {
             toon_enabled: false,
             plan_state: Default::default(),
             plan_active_flag: None,
+            plan_approval_manager: None,
+            workspace: Default::default(),
+            plan_directory: Default::default(),
             cache_detector: CacheBreakDetector::new(),
             commands: default_registry(),
         }
@@ -3320,5 +3338,267 @@ mod ask_engine_tests {
         let events = emitter.events();
         assert_eq!(events.len(), 1, "unexpected protocol events: {events:?}");
         assert_eq!(events[0]["type"], "ask_user_question");
+    }
+}
+
+#[cfg(test)]
+mod plan_engine_tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use aion_config::config::{CliArgs, Config};
+    use aion_protocol::events::ProtocolEvent;
+    use aion_protocol::writer::ProtocolEmitter;
+    use aion_protocol::{PlanApprovalManager, PlanDecision, ToolApprovalManager};
+    use aion_providers::error::ProviderError;
+    use aion_providers::provider::LlmProvider;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::llm::{LlmEvent, LlmRequest};
+    use aion_types::message::{ContentBlock, StopReason, TokenUsage};
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    use crate::engine::AgentEngine;
+    use crate::output::OutputSink;
+    use crate::plan::tools::ExitPlanModeTool;
+
+    type PlanEngineFixture = (
+        AgentEngine,
+        Arc<RecordingOutput>,
+        Arc<RecordingEmitter>,
+        Arc<Mutex<Vec<LlmRequest>>>,
+    );
+
+    #[derive(Default)]
+    struct RecordingOutput {
+        tool_calls: Mutex<Vec<(String, String)>>,
+        tool_results: Mutex<Vec<(String, String, bool)>>,
+    }
+
+    impl OutputSink for RecordingOutput {
+        fn emit_text_delta(&self, _: &str, _: &str) {}
+        fn emit_thinking(&self, _: &str, _: &str) {}
+        fn emit_tool_call(&self, tool_use_id: &str, name: &str, _input: &str) {
+            self.tool_calls
+                .lock()
+                .unwrap()
+                .push((tool_use_id.to_string(), name.to_string()));
+        }
+        fn emit_tool_result(&self, tool_use_id: &str, name: &str, is_error: bool, _content: &str) {
+            self.tool_results
+                .lock()
+                .unwrap()
+                .push((tool_use_id.to_string(), name.to_string(), is_error));
+        }
+        fn emit_stream_start(&self, _: &str) {}
+        fn emit_stream_end(&self, _: &str, _: usize, _: u64, _: u64, _: u64, _: u64) {}
+        fn emit_error(&self, _: &str) {}
+        fn emit_info(&self, _: &str) {}
+    }
+
+    #[derive(Default)]
+    struct RecordingEmitter {
+        events: Mutex<Vec<Value>>,
+    }
+
+    impl RecordingEmitter {
+        fn events(&self) -> Vec<Value> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl ProtocolEmitter for RecordingEmitter {
+        fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
+            self.events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+            Ok(())
+        }
+    }
+
+    struct ScriptedPlanProvider {
+        turn: AtomicUsize,
+        requests: Arc<Mutex<Vec<LlmRequest>>>,
+        input: Value,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedPlanProvider {
+        async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let turn = self.turn.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(8);
+            if turn == 0 {
+                tx.send(LlmEvent::ToolUse {
+                    id: "call_plan_1".into(),
+                    name: "ExitPlanMode".into(),
+                    input: self.input.clone(),
+                    extra: None,
+                })
+                .await
+                .unwrap();
+                tx.send(LlmEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                })
+                .await
+                .unwrap();
+            } else {
+                tx.send(LlmEvent::TextDelta("done after plan".into())).await.unwrap();
+                tx.send(LlmEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                })
+                .await
+                .unwrap();
+            }
+            Ok(rx)
+        }
+    }
+
+    fn config() -> Config {
+        let mut config = Config::resolve(&CliArgs {
+            provider: Some("anthropic".to_string()),
+            api_key: Some("sk-test".to_string()),
+            base_url: None,
+            model: Some("test-model".to_string()),
+            max_tokens: Some(4096),
+            thinking: None,
+            thinking_budget: None,
+            max_turns: Some(4),
+            max_tool_call_malformed_turns: Some(2),
+            max_tool_call_failure_turns: Some(1),
+            system_prompt: None,
+            profile: None,
+            auto_approve: false,
+            project_dir: None,
+        })
+        .unwrap();
+        config.session.enabled = false;
+        config
+    }
+
+    fn build_engine(
+        workspace: &std::path::Path,
+        input: Value,
+        flag: Arc<AtomicBool>,
+        plan_manager: Arc<PlanApprovalManager>,
+    ) -> PlanEngineFixture {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::new(RecordingOutput::default());
+        let emitter = Arc::new(RecordingEmitter::default());
+        let provider = Arc::new(ScriptedPlanProvider {
+            turn: AtomicUsize::new(0),
+            requests: Arc::clone(&requests),
+            input,
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(ExitPlanModeTool::new(Arc::clone(&flag))));
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider,
+            config(),
+            registry,
+            output.clone(),
+            PathBuf::from(workspace),
+            Vec::new(),
+        );
+        engine.set_approval_manager(Arc::new(ToolApprovalManager::new()));
+        engine.set_protocol_writer(emitter.clone());
+        engine.set_plan_approval_manager(plan_manager);
+        engine.set_plan_active_flag(Arc::clone(&flag));
+        engine.plan_state.is_active = true;
+        (engine, output, emitter, requests)
+    }
+
+    #[tokio::test]
+    async fn approved_plan_exits_plan_mode_and_suppresses_tool_row() {
+        let workspace = tempfile::tempdir().unwrap();
+        let flag = Arc::new(AtomicBool::new(true));
+        let plan_manager = Arc::new(PlanApprovalManager::new());
+        let (mut engine, output, emitter, requests) = build_engine(
+            workspace.path(),
+            json!({"plan": "# Plan\n\n1. Implement"}),
+            Arc::clone(&flag),
+            Arc::clone(&plan_manager),
+        );
+
+        let responder = {
+            let manager = Arc::clone(&plan_manager);
+            tokio::spawn(async move {
+                for _ in 0..400 {
+                    if manager.has_pending("call_plan_1") {
+                        assert!(manager.decide("call_plan_1", PlanDecision::Approved));
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                panic!("plan approval never became pending");
+            })
+        };
+
+        let result = engine.run("make a plan", "msg_plan_run").await.unwrap();
+        responder.await.unwrap();
+
+        assert_eq!(result.text, "done after plan");
+        assert!(!engine.plan_state.is_active, "approved plan must exit plan mode");
+        assert!(!flag.load(Ordering::Acquire), "plan active flag must be cleared");
+        assert!(
+            output.tool_calls.lock().unwrap().is_empty(),
+            "submitted plan suppresses tool_call"
+        );
+        assert!(
+            output.tool_results.lock().unwrap().is_empty(),
+            "submitted plan suppresses tool_result"
+        );
+        let events = emitter.events();
+        assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+        assert_eq!(events[0]["type"], "plan_submitted");
+        assert_eq!(events[0]["call_id"], "call_plan_1");
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let tool_result = recorded[1]
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } if tool_use_id == "call_plan_1" => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .expect("tool_result for call_plan_1");
+        assert!(!tool_result.1);
+        let parsed: Value = serde_json::from_str(&tool_result.0).unwrap();
+        assert_eq!(parsed["approved"], true);
+    }
+
+    #[tokio::test]
+    async fn invalid_plan_error_still_emits_deferred_tool_row_and_stays_in_plan_mode() {
+        let workspace = tempfile::tempdir().unwrap();
+        let flag = Arc::new(AtomicBool::new(true));
+        let plan_manager = Arc::new(PlanApprovalManager::new());
+        let (mut engine, output, emitter, _requests) = build_engine(
+            workspace.path(),
+            json!({}),
+            Arc::clone(&flag),
+            Arc::clone(&plan_manager),
+        );
+
+        let result = engine.run("make a plan", "msg_plan_bad").await.unwrap();
+        assert_eq!(result.text, "done after plan");
+
+        let calls = output.tool_calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![("call_plan_1".to_string(), "ExitPlanMode".to_string())]);
+        let results = output.tool_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "call_plan_1");
+        assert_eq!(results[0].1, "ExitPlanMode");
+        assert!(results[0].2, "missing plan must be an error result");
+        assert!(emitter.events().is_empty(), "invalid plan must not emit PlanSubmitted");
+        assert!(engine.plan_state.is_active, "invalid plan must not exit plan mode");
+        assert!(flag.load(Ordering::Acquire));
     }
 }

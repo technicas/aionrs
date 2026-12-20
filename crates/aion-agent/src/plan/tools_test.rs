@@ -137,6 +137,25 @@ mod tests {
         assert_eq!(tool.describe(&json!({})), "Exit plan mode");
     }
 
+    #[test]
+    fn exit_tool_schema_accepts_plan_and_plan_path() {
+        let tool = ExitPlanModeTool::new(make_shared_flag(true));
+        let schema = tool.input_schema();
+        assert_eq!(schema["properties"]["plan"]["type"], "string");
+        assert_eq!(schema["properties"]["plan_path"]["type"], "string");
+        assert!(schema["required"].as_array().unwrap().is_empty());
+        assert!(tool.description().contains("approval"), "{}", tool.description());
+        assert!(tool.description().contains("plan"), "{}", tool.description());
+    }
+
+    #[test]
+    fn exit_tool_name_constants_match_tool_names() {
+        let enter = EnterPlanModeTool::new(make_shared_flag(false));
+        let exit = ExitPlanModeTool::new(make_shared_flag(false));
+        assert_eq!(enter.name(), ENTER_PLAN_MODE_TOOL_NAME);
+        assert_eq!(exit.name(), EXIT_PLAN_MODE_TOOL_NAME);
+    }
+
     // --- Shared flag tests ---
 
     #[tokio::test]

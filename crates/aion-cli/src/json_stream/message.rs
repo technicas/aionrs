@@ -90,8 +90,26 @@ pub(super) async fn handle(
                                 message,
                             });
                         }
+                        ProtocolCommand::DecidePlan {
+                            call_id,
+                            approved,
+                            feedback,
+                        } => {
+                            let result =
+                                super::dispatch::deliver_plan_decision(&ctx.plan_approval_manager, &call_id, approved, feedback);
+                            let message = match result {
+                                Ok(true) => format!("plan decision delivered: {call_id}"),
+                                Ok(false) => format!("no pending plan approval for call_id: {call_id}"),
+                                Err(error) => format!("plan decision rejected: {error}"),
+                            };
+                            let _ = ctx.writer.emit(&ProtocolEvent::Info {
+                                msg_id: String::new(),
+                                message,
+                            });
+                        }
                         ProtocolCommand::Stop => {
                             ctx.ask_manager.cancel_all();
+                            ctx.plan_approval_manager.cancel_all();
                             stopped = true;
                             break;
                         }

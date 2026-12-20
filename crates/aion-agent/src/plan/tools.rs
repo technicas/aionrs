@@ -9,6 +9,9 @@ use aion_tools::Tool;
 use aion_types::skill_types::{ContextModifier, PlanModeTransition};
 use aion_types::tool::{JsonSchema, ToolResult};
 
+pub const ENTER_PLAN_MODE_TOOL_NAME: &str = "EnterPlanMode";
+pub const EXIT_PLAN_MODE_TOOL_NAME: &str = "ExitPlanMode";
+
 // ---------------------------------------------------------------------------
 // EnterPlanModeTool
 // ---------------------------------------------------------------------------
@@ -33,7 +36,7 @@ impl EnterPlanModeTool {
 #[async_trait]
 impl Tool for EnterPlanModeTool {
     fn name(&self) -> &str {
-        "EnterPlanMode"
+        ENTER_PLAN_MODE_TOOL_NAME
     }
 
     fn description(&self) -> &str {
@@ -114,18 +117,30 @@ impl ExitPlanModeTool {
 #[async_trait]
 impl Tool for ExitPlanModeTool {
     fn name(&self) -> &str {
-        "ExitPlanMode"
+        EXIT_PLAN_MODE_TOOL_NAME
     }
 
     fn description(&self) -> &str {
-        "Exit plan mode after completing your implementation plan. \
-         This restores full tool access so you can begin implementing the plan."
+        "Submit your implementation plan for user approval and exit plan mode. \
+         Provide the complete plan as Markdown in `plan` (preferred) or point `plan_path` at a file inside the \
+         plan directory. The call waits for the user's decision: on approval you exit plan mode and regain \
+         full tool access; on rejection you receive feedback and stay in plan mode to revise the plan, then \
+         call ExitPlanMode again."
     }
 
     fn input_schema(&self) -> JsonSchema {
         json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "plan": {
+                    "type": "string",
+                    "description": "The complete implementation plan in Markdown. Preferred."
+                },
+                "plan_path": {
+                    "type": "string",
+                    "description": "Optional path to a plan file inside the configured plan directory (e.g. .aionrs/plans/plan.md). Ignored when plan is provided."
+                }
+            },
             "required": []
         })
     }

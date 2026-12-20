@@ -14,9 +14,9 @@ use aion_agent::output::protocol_sink::ProtocolSink;
 use aion_config::config::Config;
 use aion_protocol::QuestionManager;
 use aion_protocol::ToolApprovalManager;
-use aion_protocol::commands::ProtocolCommand;
 use aion_protocol::reader::spawn_stdin_reader;
 use aion_protocol::writer::ProtocolWriter;
+use aion_protocol::{PlanApprovalManager, commands::ProtocolCommand};
 
 use super::context::StreamContext;
 use super::dispatch::DispatchOutcome;
@@ -37,6 +37,7 @@ pub(crate) async fn run(
     let protocol_sink = Arc::new(ProtocolSink::new(writer.clone()));
     let approval_manager = Arc::new(ToolApprovalManager::new());
     let ask_manager = Arc::new(QuestionManager::new());
+    let plan_approval_manager = Arc::new(PlanApprovalManager::new());
     let output: Arc<dyn OutputSink> = protocol_sink.clone();
 
     let provider_name = config.provider_label.clone();
@@ -50,7 +51,10 @@ pub(crate) async fn run(
         output.clone(),
         resume.as_deref(),
         fork_session,
-        Some(ask_manager.clone()),
+        crate::bootstrap::HostInputManagers {
+            ask_manager: Some(ask_manager.clone()),
+            plan_approval_manager: Some(plan_approval_manager.clone()),
+        },
         |_session| {},
     )
     .await?;
@@ -84,6 +88,7 @@ pub(crate) async fn run(
         writer: writer.clone(),
         approval_manager: approval_manager.clone(),
         ask_manager: ask_manager.clone(),
+        plan_approval_manager: plan_approval_manager.clone(),
         protocol_sink: protocol_sink.clone(),
         has_mcp,
     };

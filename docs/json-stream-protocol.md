@@ -334,6 +334,29 @@ The agent wants the user to answer one or more structured questions (`AskUserQue
 
 No `tool_request` / `tool_running` / `tool_result` events are emitted for this call. To decline, send `answer_question` with `decline: true` (or empty/omitted answers); the tool result is JSON `{"declined":true,...}`.
 
+### 1.16 `plan_submitted`
+
+The agent submitted an implementation plan via `ExitPlanMode` and waits for the user's approval decision. The agent PAUSES the tool round until it receives `decide_plan` for this `call_id` or the pending plan approval is cancelled (`stop`).
+
+```json
+{
+  "type": "plan_submitted",
+  "msg_id": "msg-1",
+  "call_id": "call_plan_1",
+  "plan": "# Implementation plan\n\n...",
+  "plan_path": ".aionrs/plans/plan.md"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `msg_id` | string | Message id of the active turn |
+| `call_id` | string | Tool-use id; decide with the same id |
+| `plan` | string | Plan Markdown text (≤100,000 characters) |
+| `plan_path` | string? | Plan file path when the plan came from a file; omitted otherwise |
+
+Approved exits Plan Mode; rejected keeps Plan Mode and returns optional feedback to the model. The ordinary `tool_request` / `tool_running` / `tool_result` events are suppressed for a submitted plan.
+
 ## 2. Client → Agent Commands (stdin)
 
 Every line is a JSON object with a `type` field.
@@ -544,6 +567,33 @@ Decline form:
 ```
 
 `answers` with a non-empty list resolves the question as answered; `decline: true` or missing/empty answers resolves it as declined. The agent emits an `info` event reporting whether a pending question existed. A `stop` command cancels all pending questions.
+
+### 2.11 `decide_plan`
+
+Deliver the user's approve/reject decision for a pending `plan_submitted` event.
+
+Approve:
+
+```json
+{
+  "type": "decide_plan",
+  "call_id": "call_plan_1",
+  "approved": true
+}
+```
+
+Reject with optional feedback (trimmed, ≤2000 characters; longer feedback is rejected without consuming the pending request):
+
+```json
+{
+  "type": "decide_plan",
+  "call_id": "call_plan_1",
+  "approved": false,
+  "feedback": "Add a rollback section first."
+}
+```
+
+The agent emits an `info` event reporting delivery. A `stop` command cancels all pending plan approvals.
 
 After the first `message`, any further `add_mcp_server` commands are rejected:
 

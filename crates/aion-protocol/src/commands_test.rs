@@ -214,4 +214,32 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn decide_plan_deserialize_approve() {
+        let json = r#"{"type":"decide_plan","call_id":"call_plan_1","approved":true}"#;
+        let cmd: ProtocolCommand = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cmd,
+            ProtocolCommand::DecidePlan {
+                call_id: "call_plan_1".to_string(),
+                approved: true,
+                feedback: None,
+            }
+        );
+    }
+
+    #[test]
+    fn decide_plan_deserialize_reject_with_feedback() {
+        let json = r#"{"type":"decide_plan","call_id":"call_plan_2","approved":false,"feedback":"add tests"}"#;
+        let cmd: ProtocolCommand = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cmd,
+            ProtocolCommand::DecidePlan {
+                call_id: "call_plan_2".to_string(),
+                approved: false,
+                feedback: Some("add tests".to_string()),
+            }
+        );
+    }
 }

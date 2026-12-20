@@ -1,12 +1,17 @@
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use crate::confirm::{ConfirmResult, ToolConfirmer};
+use crate::plan::approval::{PlanSubmitContext, normalize_feedback, resolve_plan};
+use crate::plan::tools::EXIT_PLAN_MODE_TOOL_NAME;
 use aion_config::hooks::HookEngine;
 use aion_protocol::events::{OutputType, ProtocolEvent, ToolCategory, ToolInfo, ToolStatus};
 use aion_protocol::writer::ProtocolEmitter;
-use aion_protocol::{AskOutcome, QuestionManager, ToolApprovalManager, ToolApprovalResult};
+use aion_protocol::{
+    AskOutcome, PlanApprovalManager, PlanDecision, QuestionManager, ToolApprovalManager, ToolApprovalResult,
+};
 use aion_types::message::ContentBlock;
-use aion_types::skill_types::ContextModifier;
+use aion_types::skill_types::{ContextModifier, PlanModeTransition};
 use aion_types::tool::ToolResult;
 
 use aion_tools::ask_user_question::{ASK_USER_QUESTION_TOOL_NAME, validate_questions};
@@ -18,6 +23,9 @@ pub struct ToolCallOutcome {
     pub results: Vec<ContentBlock>,
     pub modifiers: Vec<Option<ContextModifier>>,
     pub follow_up_blocks: Vec<ContentBlock>,
+    /// Call ids for ExitPlanMode submissions that emitted `PlanSubmitted`
+    /// (their ordinary tool_call/tool_result output is suppressed).
+    pub plan_submitted_ids: Vec<String>,
 }
 
 impl std::ops::Deref for ToolCallOutcome {
@@ -107,6 +115,7 @@ pub async fn execute_tool_calls(
         results,
         modifiers,
         follow_up_blocks,
+        plan_submitted_ids: Vec::new(),
     })
 }
 
@@ -241,11 +250,12 @@ async fn execute_single(
 
 /// Execute tool calls with JSON stream protocol approval flow
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_tool_calls_with_approval(
+pub(crate) async fn execute_tool_calls_with_approval(
     registry: &ToolRegistry,
     tool_calls: &[ContentBlock],
     approval_manager: &Arc<ToolApprovalManager>,
     ask_manager: Option<&Arc<QuestionManager>>,
+    plan_ctx: Option<&PlanSubmitContext>,
     writer: &Arc<dyn ProtocolEmitter>,
     msg_id: &str,
     auto_approve: bool,
@@ -257,6 +267,7 @@ pub async fn execute_tool_calls_with_approval(
     let mut results = Vec::new();
     let mut modifiers = Vec::new();
     let mut follow_up_blocks = Vec::new();
+    let mut plan_submitted_ids = Vec::new();
 
     for call in tool_calls {
         let ContentBlock::ToolUse { id, name, input, .. } = call else {
@@ -272,6 +283,23 @@ pub async fn execute_tool_calls_with_approval(
             let result = handle_ask_user_question(ask_manager, writer, msg_id, id, input).await?;
             results.push(result);
             modifiers.push(None);
+            continue;
+        }
+
+        // ExitPlanMode submissions wait for an explicit user decision through
+        // the host PlanApprovalManager (never auto-approved). Without a
+        // manager (terminal CLI / old hosts) the tool falls through to its
+        // legacy immediate-exit behaviour.
+        if name == EXIT_PLAN_MODE_TOOL_NAME
+            && let Some(plan_ctx) = plan_ctx
+            && plan_ctx.plan_active.load(Ordering::Acquire)
+        {
+            let (result, modifier, submitted) = handle_exit_plan_mode(plan_ctx, writer, msg_id, id, input).await?;
+            if submitted {
+                plan_submitted_ids.push(id.clone());
+            }
+            results.push(result);
+            modifiers.push(modifier);
             continue;
         }
 
@@ -370,6 +398,7 @@ pub async fn execute_tool_calls_with_approval(
         results,
         modifiers,
         follow_up_blocks,
+        plan_submitted_ids,
     })
 }
 
@@ -383,6 +412,125 @@ struct PendingQuestionGuard {
 impl Drop for PendingQuestionGuard {
     fn drop(&mut self) {
         self.manager.drop_pending(&self.call_id);
+    }
+}
+
+/// Removes a pending plan approval registration when the awaiting future is
+/// dropped.
+struct PendingPlanGuard {
+    manager: Arc<PlanApprovalManager>,
+    call_id: String,
+}
+
+impl Drop for PendingPlanGuard {
+    fn drop(&mut self) {
+        self.manager.drop_pending(&self.call_id);
+    }
+}
+
+/// Validate and emit a `PlanSubmitted` event, then wait for the host's plan
+/// decision through `PlanApprovalManager`.
+///
+/// Approved → JSON `{"approved":true,...}` plus an `Exit` context modifier
+/// carrying the plan text.
+/// Rejected / Cancelled → JSON `{"approved":false,...}` with no modifier
+/// (the agent stays in Plan Mode; `is_error=false` avoids the tool-failure
+/// circuit breaker).
+/// Invalid/missing plan → error ToolResult without emitting an event.
+/// Channel dropped → `ExecutionControl::Quit` (same as approval).
+async fn handle_exit_plan_mode(
+    plan_ctx: &PlanSubmitContext,
+    writer: &Arc<dyn ProtocolEmitter>,
+    msg_id: &str,
+    call_id: &str,
+    input: &serde_json::Value,
+) -> Result<(ContentBlock, Option<ContextModifier>, bool), ExecutionControl> {
+    let resolved = match resolve_plan(input, plan_ctx) {
+        Ok(resolved) => resolved,
+        Err(message) => {
+            return Ok((
+                ContentBlock::ToolResult {
+                    tool_use_id: call_id.to_string(),
+                    content: format!("ExitPlanMode: {message}"),
+                    is_error: true,
+                },
+                None,
+                false,
+            ));
+        }
+    };
+
+    // Register before emitting so a fast host cannot decide before the pending
+    // entry exists.
+    let rx = plan_ctx.manager.request_decision(call_id);
+    let _guard = PendingPlanGuard {
+        manager: Arc::clone(&plan_ctx.manager),
+        call_id: call_id.to_string(),
+    };
+
+    let _ = writer.emit(&ProtocolEvent::PlanSubmitted {
+        msg_id: msg_id.to_string(),
+        call_id: call_id.to_string(),
+        plan: resolved.plan.clone(),
+        plan_path: resolved.plan_path.clone(),
+    });
+
+    match rx.await {
+        Ok(PlanDecision::Approved) => {
+            let payload = serde_json::json!({
+                "approved": true,
+                "message": "Plan approved. You may now proceed with implementation."
+            });
+            let modifier = ContextModifier {
+                plan_mode_transition: Some(PlanModeTransition::Exit {
+                    plan_content: Some(resolved.plan),
+                }),
+                ..Default::default()
+            };
+            Ok((
+                ContentBlock::ToolResult {
+                    tool_use_id: call_id.to_string(),
+                    content: payload.to_string(),
+                    is_error: false,
+                },
+                Some(modifier),
+                true,
+            ))
+        }
+        Ok(PlanDecision::Rejected { feedback }) => {
+            let feedback = normalize_feedback(feedback);
+            let payload = serde_json::json!({
+                "approved": false,
+                "feedback": feedback,
+                "message": "The user rejected the plan. Revise the plan and call ExitPlanMode again."
+            });
+            Ok((
+                ContentBlock::ToolResult {
+                    tool_use_id: call_id.to_string(),
+                    content: payload.to_string(),
+                    is_error: false,
+                },
+                None,
+                true,
+            ))
+        }
+        Ok(PlanDecision::Cancelled) => {
+            let payload = serde_json::json!({
+                "approved": false,
+                "reason": "cancelled",
+                "message": "Plan approval was cancelled. Revise or resubmit the plan."
+            });
+            Ok((
+                ContentBlock::ToolResult {
+                    tool_use_id: call_id.to_string(),
+                    content: payload.to_string(),
+                    is_error: false,
+                },
+                None,
+                true,
+            ))
+        }
+        Err(_) => Err(ExecutionControl::Quit),
     }
 }
 

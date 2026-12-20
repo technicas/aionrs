@@ -427,6 +427,7 @@ mod ask_tests {
             &[ask_call("call_ask_1")],
             &approval,
             Some(&ask_manager),
+            None,
             &emitter,
             "msg_1",
             false,
@@ -483,6 +484,7 @@ mod ask_tests {
             &[ask_call("call_ask_2")],
             &approval,
             Some(&ask_manager),
+            None,
             &emitter,
             "msg_1",
             false,
@@ -522,6 +524,7 @@ mod ask_tests {
             &[ask_call("call_ask_3")],
             &approval,
             Some(&ask_manager),
+            None,
             &emitter,
             "msg_1",
             false,
@@ -561,6 +564,7 @@ mod ask_tests {
             &[ask_call("call_ask_4")],
             &approval,
             Some(&ask_manager),
+            None,
             &emitter,
             "msg_1",
             false,
@@ -601,6 +605,7 @@ mod ask_tests {
             &[call],
             &approval,
             Some(&ask_manager),
+            None,
             &emitter,
             "msg_1",
             false,
@@ -650,6 +655,7 @@ mod ask_tests {
             &calls,
             &approval,
             Some(&ask_manager),
+            None,
             &emitter,
             "msg_1",
             false,
@@ -700,6 +706,7 @@ mod ask_tests {
                 &[ask_call("call_drop")],
                 &approval,
                 Some(&ask_manager),
+                None,
                 &emitter,
                 "msg_1",
                 false,
@@ -733,6 +740,7 @@ mod ask_tests {
             &[ask_call("call_quit")],
             &approval,
             Some(&ask_manager),
+            None,
             &emitter,
             "msg_1",
             false,
@@ -759,6 +767,7 @@ mod ask_tests {
             &[ask_call("call_nohost")],
             &approval,
             None,
+            None,
             &emitter,
             "msg_1",
             true,
@@ -779,5 +788,454 @@ mod ask_tests {
         }
         assert!(recorder.events().iter().any(|e| e["type"] == "tool_running"));
         assert!(recorder.events().iter().all(|e| e["type"] != "ask_user_question"));
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use aion_protocol::events::ProtocolEvent;
+    use aion_protocol::writer::ProtocolEmitter;
+    use aion_protocol::{PlanApprovalManager, PlanDecision, ToolApprovalManager};
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::message::ContentBlock;
+    use aion_types::skill_types::PlanModeTransition;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use crate::orchestration::{ExecutionControl, execute_tool_calls_with_approval};
+    use crate::plan::approval::PlanSubmitContext;
+    use crate::plan::tools::ExitPlanModeTool;
+
+    #[derive(Default)]
+    struct RecordingEmitter {
+        events: Mutex<Vec<Value>>,
+    }
+
+    impl RecordingEmitter {
+        fn events(&self) -> Vec<Value> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl ProtocolEmitter for RecordingEmitter {
+        fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
+            self.events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        _workspace: TempDir,
+        registry: ToolRegistry,
+        approval: Arc<ToolApprovalManager>,
+        manager: Arc<PlanApprovalManager>,
+        emitter: Arc<RecordingEmitter>,
+        flag: Arc<AtomicBool>,
+        ctx: PlanSubmitContext,
+    }
+
+    impl Fixture {
+        fn new(active: bool, session_id: Option<&str>) -> Self {
+            let workspace = TempDir::new().unwrap();
+            let flag = Arc::new(AtomicBool::new(active));
+            let mut registry = ToolRegistry::new();
+            registry.register(Box::new(ExitPlanModeTool::new(Arc::clone(&flag))));
+            let manager = Arc::new(PlanApprovalManager::new());
+            let ctx = PlanSubmitContext {
+                manager: Arc::clone(&manager),
+                workspace: workspace.path().to_path_buf(),
+                plan_directory: workspace.path().join(".aionrs").join("plans"),
+                session_id: session_id.map(str::to_owned),
+                plan_active: Arc::clone(&flag),
+            };
+            Self {
+                _workspace: workspace,
+                registry,
+                approval: Arc::new(ToolApprovalManager::new()),
+                manager,
+                emitter: Arc::new(RecordingEmitter::default()),
+                flag,
+                ctx,
+            }
+        }
+
+        fn exit_call(id: &str, input: Value) -> ContentBlock {
+            ContentBlock::ToolUse {
+                id: id.to_string(),
+                name: "ExitPlanMode".to_string(),
+                input,
+                extra: None,
+            }
+        }
+
+        async fn run(
+            &self,
+            calls: &[ContentBlock],
+            auto_approve: bool,
+            allow_list: &[String],
+        ) -> Result<crate::orchestration::ToolCallOutcome, ExecutionControl> {
+            let emitter: Arc<dyn ProtocolEmitter> = self.emitter.clone();
+            execute_tool_calls_with_approval(
+                &self.registry,
+                calls,
+                &self.approval,
+                None,
+                Some(&self.ctx),
+                &emitter,
+                "msg_plan",
+                auto_approve,
+                allow_list,
+                None,
+                aion_compact::CompactLevel::Off,
+                false,
+            )
+            .await
+        }
+    }
+
+    fn spawn_decider<F>(
+        manager: Arc<PlanApprovalManager>,
+        call_id: &'static str,
+        action: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: FnOnce(&PlanApprovalManager) + Send + 'static,
+    {
+        tokio::spawn(async move {
+            for _ in 0..400 {
+                if manager.has_pending(call_id) {
+                    action(&manager);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("plan {call_id} never became pending");
+        })
+    }
+
+    #[tokio::test]
+    async fn approved_plan_returns_exit_modifier_and_only_plan_event() {
+        let fixture = Fixture::new(true, None);
+        let responder = spawn_decider(Arc::clone(&fixture.manager), "plan_1", |mgr| {
+            assert!(mgr.decide("plan_1", PlanDecision::Approved));
+        });
+        let calls = [Fixture::exit_call("plan_1", json!({"plan": "# Plan\n\nDo it"}))];
+
+        // auto_approve=true + allow-list still cannot bypass plan approval.
+        let outcome = fixture.run(&calls, true, &["ExitPlanMode".to_string()]).await.unwrap();
+        responder.await.unwrap();
+
+        assert_eq!(outcome.plan_submitted_ids, vec!["plan_1".to_string()]);
+        match &outcome.results[0] {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                assert_eq!(tool_use_id, "plan_1");
+                assert!(!is_error, "{content}");
+                let parsed: Value = serde_json::from_str(content).unwrap();
+                assert_eq!(parsed["approved"], true);
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        let modifier = outcome.modifiers[0]
+            .as_ref()
+            .expect("approved plan must produce Exit modifier");
+        assert_eq!(
+            modifier.plan_mode_transition,
+            Some(PlanModeTransition::Exit {
+                plan_content: Some("# Plan\n\nDo it".to_string())
+            })
+        );
+
+        let events = fixture.emitter.events();
+        assert_eq!(events.len(), 1, "only plan_submitted may be emitted: {events:?}");
+        assert_eq!(events[0]["type"], "plan_submitted");
+        assert_eq!(events[0]["call_id"], "plan_1");
+        assert_eq!(events[0]["plan"], "# Plan\n\nDo it");
+        assert!(events[0].get("plan_path").is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_plan_returns_feedback_without_exit_modifier() {
+        let fixture = Fixture::new(true, None);
+        let responder = spawn_decider(Arc::clone(&fixture.manager), "plan_2", |mgr| {
+            assert!(mgr.decide(
+                "plan_2",
+                PlanDecision::Rejected {
+                    feedback: Some("add tests".into())
+                }
+            ));
+        });
+        let calls = [Fixture::exit_call("plan_2", json!({"plan": "draft plan"}))];
+
+        let outcome = fixture.run(&calls, true, &[]).await.unwrap();
+        responder.await.unwrap();
+
+        match &outcome.results[0] {
+            ContentBlock::ToolResult { content, is_error, .. } => {
+                assert!(!is_error, "rejection must not be an error result: {content}");
+                let parsed: Value = serde_json::from_str(content).unwrap();
+                assert_eq!(parsed["approved"], false);
+                assert_eq!(parsed["feedback"], "add tests");
+                assert!(parsed["message"].as_str().unwrap().contains("Revise the plan"));
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        assert!(outcome.modifiers[0].is_none(), "rejection must stay in Plan Mode");
+        assert!(fixture.flag.load(Ordering::Acquire), "plan active flag stays true");
+        assert_eq!(outcome.plan_submitted_ids, vec!["plan_2".to_string()]);
+        let events = fixture.emitter.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "plan_submitted");
+    }
+
+    #[tokio::test]
+    async fn rejected_plan_without_feedback_uses_empty_string() {
+        let fixture = Fixture::new(true, None);
+        let responder = spawn_decider(Arc::clone(&fixture.manager), "plan_3", |mgr| {
+            assert!(mgr.decide("plan_3", PlanDecision::Rejected { feedback: None }));
+        });
+        let calls = [Fixture::exit_call("plan_3", json!({"plan": "draft"}))];
+
+        let outcome = fixture.run(&calls, false, &[]).await.unwrap();
+        responder.await.unwrap();
+
+        let ContentBlock::ToolResult { content, is_error, .. } = &outcome.results[0] else {
+            panic!("expected ToolResult");
+        };
+        assert!(!is_error);
+        let parsed: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(parsed["approved"], false);
+        assert_eq!(parsed["feedback"], "");
+        assert!(outcome.modifiers[0].is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_plan_feedback_is_truncated_to_limit() {
+        let fixture = Fixture::new(true, None);
+        let responder = spawn_decider(Arc::clone(&fixture.manager), "plan_long_fb", |mgr| {
+            assert!(mgr.decide(
+                "plan_long_fb",
+                PlanDecision::Rejected {
+                    feedback: Some("f".repeat(2_500))
+                }
+            ));
+        });
+        let calls = [Fixture::exit_call("plan_long_fb", json!({"plan": "draft"}))];
+        let outcome = fixture.run(&calls, true, &[]).await.unwrap();
+        responder.await.unwrap();
+
+        let ContentBlock::ToolResult { content, .. } = &outcome.results[0] else {
+            panic!("expected ToolResult");
+        };
+        let parsed: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(parsed["feedback"].as_str().unwrap().chars().count(), 2_000);
+    }
+
+    #[tokio::test]
+    async fn cancelled_plan_returns_structured_result_without_modifier() {
+        let fixture = Fixture::new(true, None);
+        let responder = spawn_decider(Arc::clone(&fixture.manager), "plan_4", |mgr| {
+            mgr.cancel("plan_4");
+        });
+        let calls = [Fixture::exit_call("plan_4", json!({"plan": "draft"}))];
+
+        let outcome = fixture.run(&calls, false, &[]).await.unwrap();
+        responder.await.unwrap();
+
+        let ContentBlock::ToolResult { content, is_error, .. } = &outcome.results[0] else {
+            panic!("expected ToolResult");
+        };
+        assert!(!is_error, "{content}");
+        let parsed: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(parsed["approved"], false);
+        assert_eq!(parsed["reason"], "cancelled");
+        assert!(outcome.modifiers[0].is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_plan_returns_error_without_event() {
+        let fixture = Fixture::new(true, None);
+        let calls = [Fixture::exit_call("plan_missing", json!({}))];
+
+        let outcome = fixture.run(&calls, true, &[]).await.unwrap();
+
+        let ContentBlock::ToolResult { content, is_error, .. } = &outcome.results[0] else {
+            panic!("expected ToolResult");
+        };
+        assert!(is_error);
+        assert!(content.contains("ExitPlanMode:"), "{content}");
+        assert!(content.contains("requires the plan text"), "{content}");
+        assert!(fixture.emitter.events().is_empty(), "no event for invalid plan");
+        assert!(outcome.plan_submitted_ids.is_empty());
+        assert!(outcome.modifiers[0].is_none());
+        assert!(!fixture.manager.has_pending("plan_missing"));
+    }
+
+    #[tokio::test]
+    async fn plan_path_inside_plan_directory_is_submitted() {
+        let fixture = Fixture::new(true, None);
+        let plan_dir = fixture.ctx.plan_directory.clone();
+        std::fs::create_dir_all(&plan_dir).unwrap();
+        std::fs::write(plan_dir.join("p.md"), "  plan from file  ").unwrap();
+        let responder = spawn_decider(Arc::clone(&fixture.manager), "plan_file", |mgr| {
+            assert!(mgr.decide("plan_file", PlanDecision::Approved));
+        });
+        let calls = [Fixture::exit_call(
+            "plan_file",
+            json!({"plan_path": ".aionrs/plans/p.md"}),
+        )];
+
+        let outcome = fixture.run(&calls, false, &[]).await.unwrap();
+        responder.await.unwrap();
+
+        let modifier = outcome.modifiers[0].as_ref().expect("modifier");
+        assert_eq!(
+            modifier.plan_mode_transition,
+            Some(PlanModeTransition::Exit {
+                plan_content: Some("plan from file".to_string())
+            })
+        );
+        let events = fixture.emitter.events();
+        assert_eq!(events[0]["plan"], "plan from file");
+        assert!(events[0]["plan_path"].as_str().unwrap().ends_with("p.md"));
+    }
+
+    #[tokio::test]
+    async fn session_plan_file_is_used_as_fallback() {
+        let fixture = Fixture::new(true, Some("sess-9"));
+        let plan_dir = fixture.ctx.plan_directory.clone();
+        std::fs::create_dir_all(&plan_dir).unwrap();
+        std::fs::write(plan_dir.join("sess-9.md"), "fallback plan").unwrap();
+        let responder = spawn_decider(Arc::clone(&fixture.manager), "plan_fb", |mgr| {
+            assert!(mgr.decide("plan_fb", PlanDecision::Approved));
+        });
+        let calls = [Fixture::exit_call("plan_fb", json!({}))];
+
+        let outcome = fixture.run(&calls, false, &[]).await.unwrap();
+        responder.await.unwrap();
+        let modifier = outcome.modifiers[0].as_ref().unwrap();
+        assert_eq!(
+            modifier.plan_mode_transition,
+            Some(PlanModeTransition::Exit {
+                plan_content: Some("fallback plan".to_string())
+            })
+        );
+        assert!(
+            fixture.emitter.events()[0]["plan_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("sess-9.md")
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_path_outside_plan_directory_is_rejected() {
+        let fixture = Fixture::new(true, None);
+        std::fs::write(fixture.ctx.workspace.join("secret.md"), "secret").unwrap();
+        let calls = [Fixture::exit_call("plan_escape", json!({"plan_path": "secret.md"}))];
+
+        let outcome = fixture.run(&calls, true, &[]).await.unwrap();
+        let ContentBlock::ToolResult { content, is_error, .. } = &outcome.results[0] else {
+            panic!("expected ToolResult");
+        };
+        assert!(is_error);
+        assert!(content.contains("inside the plan directory"), "{content}");
+        assert!(fixture.emitter.events().is_empty());
+        assert!(outcome.plan_submitted_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_awaiting_future_clears_pending_plan() {
+        let fixture = Fixture::new(true, None);
+        let calls = [Fixture::exit_call("plan_drop", json!({"plan": "draft"}))];
+
+        let result = tokio::time::timeout(Duration::from_millis(60), fixture.run(&calls, false, &[])).await;
+        assert!(result.is_err(), "plan approval should still be awaiting");
+        assert!(
+            !fixture.manager.has_pending("plan_drop"),
+            "dropped future must clear pending plan approval via RAII guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_host_channel_quits_execution() {
+        let fixture = Fixture::new(true, None);
+        let responder = spawn_decider(Arc::clone(&fixture.manager), "plan_quit", |mgr| {
+            mgr.drop_pending("plan_quit");
+        });
+        let calls = [Fixture::exit_call("plan_quit", json!({"plan": "draft"}))];
+
+        let outcome = fixture.run(&calls, false, &[]).await;
+        responder.await.unwrap();
+        assert!(matches!(outcome, Err(ExecutionControl::Quit)));
+    }
+
+    #[tokio::test]
+    async fn not_in_plan_mode_falls_through_to_legacy_tool_path() {
+        let fixture = Fixture::new(false, None);
+        let calls = [Fixture::exit_call("plan_legacy_err", json!({"plan": "draft"}))];
+
+        let outcome = fixture.run(&calls, true, &[]).await.unwrap();
+
+        let ContentBlock::ToolResult { content, is_error, .. } = &outcome.results[0] else {
+            panic!("expected ToolResult");
+        };
+        assert!(is_error);
+        assert!(content.contains("Not in plan mode"), "{content}");
+        assert!(outcome.plan_submitted_ids.is_empty());
+        assert!(
+            fixture.emitter.events().iter().all(|e| e["type"] != "plan_submitted"),
+            "no plan event when not in plan mode: {:?}",
+            fixture.emitter.events()
+        );
+    }
+
+    #[tokio::test]
+    async fn without_plan_approval_context_keeps_legacy_immediate_exit() {
+        let workspace = TempDir::new().unwrap();
+        let flag = Arc::new(AtomicBool::new(true));
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(ExitPlanModeTool::new(Arc::clone(&flag))));
+        let approval = Arc::new(ToolApprovalManager::new());
+        let emitter: Arc<dyn ProtocolEmitter> = Arc::new(RecordingEmitter::default());
+        let calls = [Fixture::exit_call("plan_old", json!({"plan": "draft"}))];
+
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &calls,
+            &approval,
+            None,
+            None,
+            &emitter,
+            "msg_plan",
+            true,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .unwrap();
+        // Keep workspace alive for the duration of the call.
+        drop(workspace);
+
+        let ContentBlock::ToolResult { content, is_error, .. } = &outcome.results[0] else {
+            panic!("expected ToolResult");
+        };
+        assert!(!is_error, "{content}");
+        assert!(content.contains("Exited plan mode"), "{content}");
+        let modifier = outcome.modifiers[0].as_ref().expect("legacy exit modifier");
+        assert_eq!(
+            modifier.plan_mode_transition,
+            Some(PlanModeTransition::Exit { plan_content: None })
+        );
+        assert!(outcome.plan_submitted_ids.is_empty());
     }
 }

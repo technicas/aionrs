@@ -219,4 +219,29 @@ mod tests {
         assert_eq!(json["questions"][0]["options"][0]["label"], "PostgreSQL");
         assert_eq!(json["questions"][0]["multiSelect"], false);
     }
+
+    #[test]
+    fn test_plan_submitted_event_serialization() {
+        let event = ProtocolEvent::PlanSubmitted {
+            msg_id: "msg-2".to_string(),
+            call_id: "call_plan".to_string(),
+            plan: "# Plan\n\n1. Do the thing".to_string(),
+            plan_path: Some("/workspace/.aionrs/plans/s1.md".to_string()),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "plan_submitted");
+        assert_eq!(json["msg_id"], "msg-2");
+        assert_eq!(json["call_id"], "call_plan");
+        assert_eq!(json["plan"], "# Plan\n\n1. Do the thing");
+        assert_eq!(json["plan_path"], "/workspace/.aionrs/plans/s1.md");
+
+        let no_path = ProtocolEvent::PlanSubmitted {
+            msg_id: "msg-2".to_string(),
+            call_id: "call_plan".to_string(),
+            plan: "plan".to_string(),
+            plan_path: None,
+        };
+        let json = serde_json::to_value(&no_path).unwrap();
+        assert!(json.get("plan_path").is_none(), "plan_path omitted when absent: {json}");
+    }
 }

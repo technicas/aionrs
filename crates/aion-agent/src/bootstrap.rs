@@ -8,7 +8,7 @@ use aion_config::shell::{ResolvedShell, resolve_shell_config};
 use aion_mcp::manager::McpManager;
 use aion_mcp::tool_proxy::register_mcp_tools;
 use aion_memory::paths::{ENTRYPOINT_NAME, auto_memory_dir, ensure_memory_dir};
-use aion_protocol::QuestionManager;
+use aion_protocol::{PlanApprovalManager, QuestionManager};
 use aion_providers::{LlmProvider, create_provider};
 use aion_skills::loader::load_all_skills;
 use aion_skills::permissions::SkillPermissionChecker;
@@ -73,6 +73,7 @@ pub struct AgentBootstrap {
     isolate_skill_dirs: bool,
     memory_dir: Option<PathBuf>,
     ask_manager: Option<Arc<QuestionManager>>,
+    plan_approval_manager: Option<Arc<PlanApprovalManager>>,
 
     // Output integration.
     output: Arc<dyn OutputSink>,
@@ -117,6 +118,7 @@ impl AgentBootstrap {
             isolate_skill_dirs: false,
             memory_dir: None,
             ask_manager: None,
+            plan_approval_manager: None,
             output,
             provider: None,
             resume_session: None,
@@ -194,6 +196,15 @@ impl AgentBootstrap {
     /// and hosts without a question channel never advertise it.
     pub fn ask_manager(mut self, ask_manager: Arc<QuestionManager>) -> Self {
         self.ask_manager = Some(ask_manager);
+        self
+    }
+
+    /// Attach the host plan approval manager for `ExitPlanMode`.
+    ///
+    /// When set, a valid `ExitPlanMode` call waits for the host's
+    /// approve/reject decision instead of exiting immediately.
+    pub fn plan_approval_manager(mut self, plan_approval_manager: Arc<PlanApprovalManager>) -> Self {
+        self.plan_approval_manager = Some(plan_approval_manager);
         self
     }
 
@@ -493,6 +504,7 @@ impl AgentBootstrap {
     ) -> AgentEngine {
         let runtime_env = self.runtime_env.clone();
         let ask_manager = self.ask_manager.clone();
+        let plan_approval_manager = self.plan_approval_manager.clone();
         let mut engine = if let Some(session) = self.resume_session {
             AgentEngine::resume_with_provider_and_env(
                 provider,
@@ -511,6 +523,9 @@ impl AgentBootstrap {
         engine.set_prompt_usage(prompt_usage);
         if let Some(ask_manager) = ask_manager {
             engine.set_ask_manager(ask_manager);
+        }
+        if let Some(plan_approval_manager) = plan_approval_manager {
+            engine.set_plan_approval_manager(plan_approval_manager);
         }
         engine
     }

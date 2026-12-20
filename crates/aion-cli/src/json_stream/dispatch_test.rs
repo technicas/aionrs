@@ -1,6 +1,6 @@
-use aion_protocol::{AskOutcome, QuestionAnswer, QuestionManager};
+use aion_protocol::{AskOutcome, PlanApprovalManager, PlanDecision, QuestionAnswer, QuestionManager};
 
-use super::deliver_answer;
+use super::{deliver_answer, deliver_plan_decision};
 
 #[tokio::test]
 async fn delivers_answers_to_pending_question() {
@@ -54,4 +54,57 @@ fn unknown_call_id_returns_false() {
     let mgr = QuestionManager::new();
     assert!(!deliver_answer(&mgr, "missing", None, true));
     assert!(!deliver_answer(&mgr, "missing", None, false));
+}
+
+#[tokio::test]
+async fn delivers_plan_approval_decision() {
+    let mgr = PlanApprovalManager::new();
+    let rx = mgr.request_decision("plan_1");
+
+    assert!(deliver_plan_decision(&mgr, "plan_1", true, Some("ignored".into())).unwrap());
+    assert_eq!(rx.await.unwrap(), PlanDecision::Approved);
+}
+
+#[tokio::test]
+async fn delivers_plan_rejection_with_trimmed_feedback() {
+    let mgr = PlanApprovalManager::new();
+    let rx = mgr.request_decision("plan_2");
+
+    assert!(deliver_plan_decision(&mgr, "plan_2", false, Some("  add tests  ".into())).unwrap());
+    assert_eq!(
+        rx.await.unwrap(),
+        PlanDecision::Rejected {
+            feedback: Some("add tests".into())
+        }
+    );
+}
+
+#[tokio::test]
+async fn plan_rejection_without_feedback_resolves_rejected_none() {
+    let mgr = PlanApprovalManager::new();
+    let rx = mgr.request_decision("plan_3");
+
+    assert!(deliver_plan_decision(&mgr, "plan_3", false, Some("   ".into())).unwrap());
+    assert_eq!(rx.await.unwrap(), PlanDecision::Rejected { feedback: None });
+}
+
+#[tokio::test]
+async fn plan_rejection_feedback_over_limit_is_rejected_without_deciding() {
+    let mgr = PlanApprovalManager::new();
+    let _rx = mgr.request_decision("plan_4");
+    let too_long = "x".repeat(aion_protocol::MAX_PLAN_FEEDBACK_CHARS + 1);
+
+    let err = deliver_plan_decision(&mgr, "plan_4", false, Some(too_long)).unwrap_err();
+    assert!(err.contains("feedback exceeds"), "{err}");
+    assert!(
+        mgr.has_pending("plan_4"),
+        "oversized feedback must not consume the pending request"
+    );
+}
+
+#[test]
+fn unknown_plan_call_id_returns_false() {
+    let mgr = PlanApprovalManager::new();
+    assert!(!deliver_plan_decision(&mgr, "missing", true, None).unwrap());
+    assert!(!deliver_plan_decision(&mgr, "missing", false, None).unwrap());
 }

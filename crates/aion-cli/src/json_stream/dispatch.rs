@@ -8,7 +8,9 @@ use aion_agent::engine::AgentEngine;
 use aion_protocol::commands::ProtocolCommand;
 use aion_protocol::events::ProtocolEvent;
 use aion_protocol::writer::ProtocolEmitter;
-use aion_protocol::{QuestionAnswer, QuestionManager, ToolApprovalResult};
+use aion_protocol::{
+    MAX_PLAN_FEEDBACK_CHARS, PlanApprovalManager, PlanDecision, QuestionAnswer, QuestionManager, ToolApprovalResult,
+};
 
 use super::context::StreamContext;
 
@@ -44,6 +46,45 @@ fn emit_answer_info(ctx: &StreamContext, call_id: &str, delivered: bool) {
     });
 }
 
+/// Deliver a host plan decision to a pending `ExitPlanMode` submission.
+///
+/// `approved=true` resolves as Approved (feedback ignored). Otherwise the
+/// trimmed feedback (optional, ≤ 2000 chars) resolves as Rejected. Returns
+/// `Ok(true)` when a pending plan approval existed.
+pub(super) fn deliver_plan_decision(
+    manager: &PlanApprovalManager,
+    call_id: &str,
+    approved: bool,
+    feedback: Option<String>,
+) -> Result<bool, String> {
+    if approved {
+        return Ok(manager.decide(call_id, PlanDecision::Approved));
+    }
+    let feedback = feedback
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(value) = &feedback
+        && value.chars().count() > MAX_PLAN_FEEDBACK_CHARS
+    {
+        return Err(format!(
+            "feedback exceeds the {MAX_PLAN_FEEDBACK_CHARS}-character limit"
+        ));
+    }
+    Ok(manager.decide(call_id, PlanDecision::Rejected { feedback }))
+}
+
+fn emit_plan_decision_info(ctx: &StreamContext, call_id: &str, result: Result<bool, String>) {
+    let message = match result {
+        Ok(true) => format!("plan decision delivered: {call_id}"),
+        Ok(false) => format!("no pending plan approval for call_id: {call_id}"),
+        Err(error) => format!("plan decision rejected: {error}"),
+    };
+    let _ = ctx.writer.emit(&ProtocolEvent::Info {
+        msg_id: String::new(),
+        message,
+    });
+}
+
 /// Outcome of handling one top-level command.
 pub(super) enum DispatchOutcome {
     /// Keep looping.
@@ -72,6 +113,14 @@ pub(super) fn handle(cmd: ProtocolCommand, engine: &mut AgentEngine, ctx: &Strea
         } => {
             let delivered = deliver_answer(&ctx.ask_manager, &call_id, answers, decline);
             emit_answer_info(ctx, &call_id, delivered);
+        }
+        ProtocolCommand::DecidePlan {
+            call_id,
+            approved,
+            feedback,
+        } => {
+            let result = deliver_plan_decision(&ctx.plan_approval_manager, &call_id, approved, feedback);
+            emit_plan_decision_info(ctx, &call_id, result);
         }
         ProtocolCommand::InitHistory { text } => {
             tracing::debug!(target: "aion_protocol", chars = text.len(), "InitHistory received");
