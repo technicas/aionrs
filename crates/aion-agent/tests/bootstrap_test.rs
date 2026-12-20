@@ -8,6 +8,7 @@ use aion_config::config::{Config, ProviderType};
 fn minimal_config() -> Config {
     Config {
         provider_label: "openai".into(),
+        memory_dir: None,
         provider: ProviderType::OpenAI,
         api_key: "sk-test".into(),
         base_url: "http://localhost:0".into(),

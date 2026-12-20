@@ -80,6 +80,30 @@ mod tests {
         assert!(section.contains("Step 2"));
     }
 
+    #[test]
+    fn how_to_save_uses_memory_tool_not_write_tool() {
+        let section = how_to_save_section();
+        assert!(
+            section.contains("`Memory`"),
+            "should direct the model to the Memory tool"
+        );
+        assert!(section.contains("action: \"write\""));
+        assert!(section.contains("action: \"read\""));
+        assert!(section.contains("action: \"list\""));
+        assert!(section.contains("action: \"delete\""));
+        assert!(
+            !section.contains("write to it directly with the Write tool"),
+            "must no longer instruct the model to write memory files with Write"
+        );
+    }
+
+    #[test]
+    fn dir_exists_guidance_names_memory_tool() {
+        assert!(DIR_EXISTS_GUIDANCE.contains("already exists"));
+        assert!(DIR_EXISTS_GUIDANCE.contains("Memory"));
+        assert!(!DIR_EXISTS_GUIDANCE.contains("with the Write tool"));
+    }
+
     // -- build_memory_instructions -------------------------------------------
 
     #[test]
@@ -225,6 +249,11 @@ mod tests {
             result.contains("MEMORY.md is the index"),
             "should mention MEMORY.md role"
         );
+        assert!(
+            result.contains("`Memory`"),
+            "should direct the model to the Memory tool"
+        );
+        assert!(result.contains("action") || result.contains("`list`"));
     }
 
     #[test]

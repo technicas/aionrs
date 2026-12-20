@@ -70,6 +70,7 @@ mod tests {
 
         Config {
             provider_label: provider_label.to_string(),
+            memory_dir: None,
             provider,
             api_key: api_key.to_string(),
             base_url: base_url.to_string(),

@@ -7,7 +7,7 @@ use aion_config::config::{Config, McpServerConfig};
 use aion_config::shell::{ResolvedShell, resolve_shell_config};
 use aion_mcp::manager::McpManager;
 use aion_mcp::tool_proxy::register_mcp_tools;
-use aion_memory::paths::{ENTRYPOINT_NAME, auto_memory_dir};
+use aion_memory::paths::{ENTRYPOINT_NAME, auto_memory_dir, ensure_memory_dir};
 use aion_providers::{LlmProvider, create_provider};
 use aion_skills::loader::load_all_skills;
 use aion_skills::permissions::SkillPermissionChecker;
@@ -31,6 +31,7 @@ use tracing::info;
 use crate::context::{SystemPromptCache, build_system_prompt_with_shell_and_tool_policy};
 use crate::context_usage::PromptUsage;
 use crate::engine::AgentEngine;
+use crate::memory_tool::MemoryTool;
 use crate::output::OutputSink;
 use crate::plan::tools::{EnterPlanModeTool, ExitPlanModeTool};
 use crate::session::Session;
@@ -67,6 +68,7 @@ pub struct AgentBootstrap {
     workspace: PathBuf,
     extra_skill_dirs: Vec<PathBuf>,
     isolate_skill_dirs: bool,
+    memory_dir: Option<PathBuf>,
 
     // Output integration.
     output: Arc<dyn OutputSink>,
@@ -109,6 +111,7 @@ impl AgentBootstrap {
             workspace: PathBuf::from(workspace.into()),
             extra_skill_dirs: Vec::new(),
             isolate_skill_dirs: false,
+            memory_dir: None,
             output,
             provider: None,
             resume_session: None,
@@ -171,6 +174,15 @@ impl AgentBootstrap {
         self
     }
 
+    /// Override the root directory of the persistent memory system.
+    ///
+    /// When unset, `Config.memory_dir` is used, and when that is also unset the
+    /// directory is derived from the workspace via `auto_memory_dir`.
+    pub fn memory_dir(mut self, memory_dir: Option<PathBuf>) -> Self {
+        self.memory_dir = memory_dir;
+        self
+    }
+
     /// Read-only access to the config (for session management before build).
     pub fn config(&self) -> &Config {
         &self.config
@@ -181,7 +193,7 @@ impl AgentBootstrap {
         let workspace = self.resolve_workspace_path();
         let provider = self.resolve_provider();
         let environment = self.resolve_environment(workspace)?;
-        let mut registry = self.build_builtin_registry(&environment.workspace);
+        let mut registry = self.build_builtin_registry(&environment.workspace, environment.memory_dir.as_deref());
 
         let builtin_names = registry.tool_names();
         let mcp = self.connect_mcp(&mut registry, &builtin_names).await;
@@ -222,9 +234,33 @@ impl AgentBootstrap {
     }
 
     fn resolve_environment(&self, workspace_path: PathBuf) -> Result<BootstrapEnvironment> {
+        let resolved_memory_dir = self
+            .memory_dir
+            .clone()
+            .or_else(|| self.config.memory_dir.clone())
+            .or_else(|| auto_memory_dir(&workspace_path));
+        let memory_dir = resolved_memory_dir.and_then(|dir| match ensure_memory_dir(&dir) {
+            Ok(()) => {
+                info!(
+                    target: "aion_agent",
+                    memory_dir = %dir.display(),
+                    "agent bootstrap: memory directory ready",
+                );
+                Some(dir)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "aion_agent",
+                    memory_dir = %dir.display(),
+                    error = %err,
+                    "agent bootstrap: failed to create memory directory; memory disabled",
+                );
+                None
+            }
+        });
         Ok(BootstrapEnvironment {
             resolved_shell: resolve_shell_config(&self.config.shell)?,
-            memory_dir: auto_memory_dir(&workspace_path),
+            memory_dir,
             workspace: workspace_path,
         })
     }
@@ -233,7 +269,7 @@ impl AgentBootstrap {
         self.provider.take().unwrap_or_else(|| create_provider(&self.config))
     }
 
-    fn build_builtin_registry(&self, workspace_path: &Path) -> ToolRegistry {
+    fn build_builtin_registry(&self, workspace_path: &Path, memory_dir: Option<&Path>) -> ToolRegistry {
         let file_cache = self.build_file_cache();
         let mut registry = ToolRegistry::new();
 
@@ -261,6 +297,9 @@ impl AgentBootstrap {
         registry.register(Box::new(BashOutputTool::new(Arc::clone(&background_tasks))));
         registry.register(Box::new(KillShellTool::new(Arc::clone(&background_tasks))));
         registry.register(Box::new(ListBackgroundTasksTool::new(background_tasks)));
+        if let Some(memory_dir) = memory_dir {
+            registry.register(Box::new(MemoryTool::new(memory_dir.to_path_buf())));
+        }
 
         registry
     }

@@ -288,6 +288,9 @@ pub struct Config {
     pub max_tool_call_malformed_turns: Option<usize>,
     pub max_tool_call_failure_turns: Option<usize>,
     pub system_prompt: Option<String>,
+    /// Root directory for the persistent memory system. `None` falls back to
+    /// `auto_memory_dir(workspace)` at agent bootstrap time.
+    pub memory_dir: Option<PathBuf>,
     pub thinking: Option<ThinkingConfig>,
     pub prompt_caching: bool,
     pub compat: ProviderCompat,
@@ -451,6 +454,7 @@ impl Config {
             max_tool_call_malformed_turns,
             max_tool_call_failure_turns,
             system_prompt,
+            memory_dir: None,
             thinking,
             prompt_caching,
             compat,

@@ -236,6 +236,7 @@ impl Tool for ExecMockTool {
 pub fn test_config() -> Config {
     Config {
         provider_label: "anthropic".to_string(),
+        memory_dir: None,
         provider: ProviderType::Anthropic,
         api_key: "test-key".to_string(),
         base_url: "http://localhost:0".to_string(),

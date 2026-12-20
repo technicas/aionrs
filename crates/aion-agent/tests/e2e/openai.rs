@@ -19,6 +19,7 @@ fn openai_config(api_key: &str) -> Config {
     Config {
         provider: ProviderType::OpenAI,
         provider_label: "openai".to_string(),
+        memory_dir: None,
         api_key: api_key.to_string(),
         base_url: "https://api.openai.com/v1".to_string(),
         model: "gpt-4o-mini".to_string(), // cheapest for e2e

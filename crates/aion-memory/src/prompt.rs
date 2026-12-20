@@ -20,10 +20,12 @@ const DISPLAY_NAME: &str = "auto memory";
 // ---------------------------------------------------------------------------
 
 /// Guidance appended to the memory directory prompt line so the model
-/// doesn't waste turns on `ls` / `mkdir -p` before writing.
-const DIR_EXISTS_GUIDANCE: &str = "This directory already exists \u{2014} \
-    write to it directly with the Write tool \
-    (do not run mkdir or check for its existence).";
+/// doesn't waste turns on `ls` / `mkdir -p` or on Write/Edit calls that the
+/// workspace write policy rejects.
+const DIR_EXISTS_GUIDANCE: &str = "This directory already exists and is managed by the \
+    Memory tool \u{2014} use `Memory` (action \"list\", \"read\", \"write\" or \"delete\") \
+    to work with memories; do not use Write/Edit on it and do not run mkdir or check for \
+    its existence.";
 
 // ---------------------------------------------------------------------------
 // Type taxonomy (individual-only, no team/private scope tags)
@@ -119,14 +121,16 @@ fn how_to_save_section() -> String {
         "\
 ## How to save memories
 
-Saving a memory is a two-step process:
+Save memories with the `Memory` tool \u{2014} do not use Write/Edit or shell commands on the memory directory:
 
-**Step 1** \u{2014} write the memory to its own file (e.g., `user_role.md`, `feedback_testing.md`) using this frontmatter format:
+**Step 1** \u{2014} call `Memory` with `action: \"write\"` and supply `type` (`user`, `feedback`, `project` or `reference`), `name` (short title), `description` (one-line summary) and `content` (Markdown body). The tool writes the memory to its own file (e.g., `user_role.md`, `feedback_testing.md`) using this frontmatter format:
 
 {FRONTMATTER_EXAMPLE}
 
-**Step 2** \u{2014} add a pointer to that file in `{ep}`. `{ep}` is an index, not a memory \u{2014} each entry should be one line, under ~150 characters: `- [Title](file.md) \u{2014} one-line hook`. It has no frontmatter. Never write memory content directly into `{ep}`.
+**Step 2** \u{2014} the tool updates `{ep}` for you. `{ep}` is an index, not a memory \u{2014} each entry should be one line: `- [Title](file.md) \u{2014} one-line hook`. It has no frontmatter. Never write memory content directly into `{ep}`.
 
+- To update an existing memory, call `Memory` with `action: \"write\"` using the same `type` and `name` \u{2014} the file is overwritten and its `{ep}` line is replaced
+- Use `Memory` with `action: \"read\"` (requires `filename`), `action: \"list\"` (returns the `{ep}` index and memory files) or `action: \"delete\"` (requires `filename`; removes the file and its `{ep}` line \u{2014} `{ep}` itself cannot be deleted)
 - `{ep}` is always loaded into your conversation context \u{2014} lines after {max_lines} will be truncated, so keep the index concise
 - Keep the name, description, and type fields in memory files up-to-date with the content
 - Organize memory semantically by topic, not chronologically
@@ -208,8 +212,13 @@ If the user explicitly asks you to remember something, save it immediately. \
 If they ask you to forget something, find and remove the relevant entry.
 
 Memory types: user, feedback, project, reference. Each memory is a Markdown file \
-with YAML frontmatter (name, description, type). MEMORY.md is the index — one \
+with YAML frontmatter (name, description, type). MEMORY.md is the index \u{2014} one \
 line per entry, never write content directly into it.
+
+Use the `Memory` tool for every memory operation: `list` existing memories, `read` \
+one by `filename`, `write` to create or update a memory (it maintains MEMORY.md for \
+you), and `delete` to remove one. Do not use Write/Edit or shell commands on the \
+memory directory.
 
 Before saving, read existing memories to avoid duplicates. \
 Verify file/function names from memory still exist before recommending them.";

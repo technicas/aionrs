@@ -664,7 +664,7 @@ mod tests {
     #[tokio::test]
     async fn builtin_registry_registers_todo_write_and_policy_filters_it() {
         let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
-        let registry = bootstrap.build_builtin_registry(Path::new("/tmp"));
+        let registry = bootstrap.build_builtin_registry(Path::new("/tmp"), None);
         let names = registry.tool_names();
         assert!(
             names.iter().any(|name| name == "TodoWrite"),
@@ -688,6 +688,86 @@ mod tests {
         assert!(
             hidden.iter().any(|def| def.name == "Read"),
             "deny policy must keep unrelated built-in tools"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_dir_override_is_resolved_and_created() {
+        let ws = tempfile::tempdir().unwrap();
+        let custom_root = tempfile::tempdir().unwrap();
+        let custom = custom_root.path().join("custom-memory");
+        assert!(!custom.exists());
+
+        let bootstrap = AgentBootstrap::new(test_config(), ws.path().to_string_lossy(), Arc::new(NullSink))
+            .memory_dir(Some(custom.clone()));
+        let env = bootstrap.resolve_environment(ws.path().to_path_buf()).unwrap();
+        assert_eq!(env.memory_dir.as_deref(), Some(custom.as_path()));
+        assert!(custom.is_dir(), "bootstrap must create the memory directory");
+    }
+
+    #[tokio::test]
+    async fn config_memory_dir_is_used_when_bootstrap_override_absent() {
+        let ws = tempfile::tempdir().unwrap();
+        let custom_root = tempfile::tempdir().unwrap();
+        let from_config = custom_root.path().join("from-config");
+        let mut config = test_config();
+        config.memory_dir = Some(from_config.clone());
+        let bootstrap = AgentBootstrap::new(config, ws.path().to_string_lossy(), Arc::new(NullSink));
+        let env = bootstrap.resolve_environment(ws.path().to_path_buf()).unwrap();
+        assert_eq!(env.memory_dir.as_deref(), Some(from_config.as_path()));
+        assert!(from_config.is_dir());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_memory_dir_override_wins_over_config_memory_dir() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let from_config = root.path().join("config-mem");
+        let from_bootstrap = root.path().join("bootstrap-mem");
+        let mut config = test_config();
+        config.memory_dir = Some(from_config.clone());
+        let bootstrap = AgentBootstrap::new(config, ws.path().to_string_lossy(), Arc::new(NullSink))
+            .memory_dir(Some(from_bootstrap.clone()));
+        let env = bootstrap.resolve_environment(ws.path().to_path_buf()).unwrap();
+        assert_eq!(env.memory_dir.as_deref(), Some(from_bootstrap.as_path()));
+        assert!(from_bootstrap.is_dir());
+        assert!(!from_config.exists());
+    }
+
+    #[tokio::test]
+    async fn memory_dir_falls_back_to_auto_memory_dir_for_workspace() {
+        let ws = tempfile::tempdir().unwrap();
+        let expected = auto_memory_dir(ws.path());
+        let bootstrap = AgentBootstrap::new(test_config(), ws.path().to_string_lossy(), Arc::new(NullSink));
+        let env = bootstrap.resolve_environment(ws.path().to_path_buf()).unwrap();
+        assert_eq!(env.memory_dir, expected);
+        if let Some(dir) = env.memory_dir {
+            assert!(dir.is_dir(), "fallback memory directory must be created");
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_registry_registers_memory_tool_only_with_memory_dir() {
+        let mem = tempfile::tempdir().unwrap();
+        let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
+        let with_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), Some(mem.path()));
+        let names = with_memory.tool_names();
+        assert!(
+            names.iter().any(|name| name == "Memory"),
+            "Memory must be registered: {names:?}"
+        );
+        let def = with_memory
+            .to_tool_defs_filtered(|_| true)
+            .into_iter()
+            .find(|d| d.name == "Memory")
+            .expect("Memory definition");
+        assert!(def.description.contains("MEMORY.md"));
+
+        let without_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), None);
+        let names = without_memory.tool_names();
+        assert!(
+            !names.iter().any(|name| name == "Memory"),
+            "Memory must be omitted without a memory directory: {names:?}"
         );
     }
 }

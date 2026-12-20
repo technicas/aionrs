@@ -15,6 +15,7 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 | **Glob** | Find files by pattern matching | Yes |
 | **ViewImage** | Load a local JPEG, PNG, GIF, or WebP image for model inspection | Yes |
 | **TodoWrite** | Record the task list as a full-snapshot todo update | Yes |
+| **Memory** | Read, list, write, or delete persistent memory files (maintains `MEMORY.md`) | No (read/list yes) |
 | **Spawn** | Spawn sub-agents for parallel tasks | No |
 | **ToolSearch** | Load schemas for deferred tools | Yes |
 
@@ -120,6 +121,24 @@ Record and update the current task list.
 - Up to 64 items; each `content` at most 2000 characters
 - Returns a short count summary; hosts render the list from the tool call input
 
+## Memory
+
+Read, list, write, and delete persistent memory files inside the agent's
+memory directory, keeping the `MEMORY.md` index in sync.
+
+- Parameters: `action` (`list`, `read`, `write`, `delete`); `filename` for
+  `read` / `delete`; `name`, `description`, `type` (`user`, `feedback`,
+  `project`, `reference`), `content` for `write`
+- `write` saves `<type>_<name>.md` and replaces the matching `MEMORY.md` line
+  (writing again with the same `type` and `name` updates the memory)
+- `delete` removes a memory file and its index line; `MEMORY.md` itself cannot
+  be deleted
+- `list` returns the `MEMORY.md` index and a manifest of memory files; `read`
+  returns one file's frontmatter and body
+- **Confined to the memory directory**: `..`, absolute paths, path separators,
+  and symlinks escaping the directory are rejected. `Write` / `Edit` keep their
+  own workspace + `write_allow_paths` boundary.
+
 ## Spawn
 
 See [Sub-Agent Spawning](advanced.md#sub-agent-spawning) in the Advanced Features guide.
@@ -146,8 +165,8 @@ User input → Build request (system prompt + history + tool definitions)
            → Output final reply → save session
 ```
 
-- Concurrent-safe tools (Read, Grep, Glob, ViewImage, TodoWrite, ListBackgroundTasks) execute in parallel
-- Non-concurrent tools (Write, Edit, ExecCommand, BashOutput, KillShell) execute sequentially
+- Concurrent-safe tools (Read, Grep, Glob, ViewImage, TodoWrite, ListBackgroundTasks; `Memory` read/list) execute in parallel
+- Non-concurrent tools (Write, Edit, ExecCommand, BashOutput, KillShell; `Memory` write/delete) execute sequentially
 - Tool output is auto-truncated to prevent context window overflow
 - Tool output can be compacted (see [Output Compaction](advanced.md#output-compaction))
 

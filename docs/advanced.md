@@ -331,9 +331,15 @@ Auth middleware rewrite is driven by legal/compliance requirements.
 
 ### Configuration
 
-Memory is enabled by default with no configuration required. The memory directory is auto-resolved from the current working directory.
+Memory is enabled by default with no configuration required. The memory directory is resolved at agent bootstrap in this order:
 
-Override the base directory via environment variable:
+1. `AgentBootstrap::memory_dir(Some(path))` (host-provided directory)
+2. `Config.memory_dir` (when set programmatically by a host)
+3. `auto_memory_dir(workspace)` — `<base>/projects/<sanitized-project-path>/memory/`, where `<base>` honors the `AIONRS_MEMORY_DIR` environment variable and otherwise falls back to the global config directory
+
+The resolved directory is created at bootstrap (`ensure_memory_dir`); if it cannot be created, memory is disabled for that session (no prompt section, no `Memory` tool).
+
+Override the base directory via environment variable (single-process/standalone use):
 
 ```bash
 export AIONRS_MEMORY_DIR=/custom/path
@@ -341,10 +347,10 @@ export AIONRS_MEMORY_DIR=/custom/path
 
 ### How It Works
 
-1. Agent starts → memory directory resolved from project path
+1. Agent starts → memory directory resolved and created
 2. `MEMORY.md` index loaded into system prompt (truncated at 200 lines / 25 KB)
-3. Agent reads/writes memory files using standard Read/Write tools
-4. Agent maintains the `MEMORY.md` index as memories are added or removed
+3. Agent reads/writes memory files with the `Memory` tool (`list`, `read`, `write`, `delete`), which only touches files inside the memory directory
+4. The `Memory` tool maintains the `MEMORY.md` index as memories are added, updated, or removed; `Write`/`Edit` keep their workspace boundary and are not used for memory
 
 ---
 

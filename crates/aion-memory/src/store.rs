@@ -50,13 +50,21 @@ pub fn read_memory(path: &Path) -> Result<MemoryEntry> {
 pub fn write_memory(dir: &Path, entry: &MemoryEntry) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
 
-    let filename = generate_filename(&entry.frontmatter);
+    let filename = memory_filename(&entry.frontmatter);
     let path = dir.join(&filename);
 
     let content = serialize_entry(entry);
     fs::write(&path, content)?;
 
     Ok(path)
+}
+
+/// Return the file name `write_memory` derives from an entry's frontmatter.
+///
+/// Exposed so callers can pre-validate the target path (for example to reject
+/// a pre-existing symlink) before writing.
+pub fn memory_filename(frontmatter: &MemoryFrontmatter) -> String {
+    generate_filename(frontmatter)
 }
 
 // ---------------------------------------------------------------------------

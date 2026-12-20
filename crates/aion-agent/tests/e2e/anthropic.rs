@@ -20,6 +20,7 @@ fn anthropic_config(api_key: &str) -> Config {
     Config {
         provider: ProviderType::Anthropic,
         provider_label: "anthropic".to_string(),
+        memory_dir: None,
         api_key: api_key.to_string(),
         base_url: "https://api.anthropic.com".to_string(),
         model: "claude-haiku-4-20250514".to_string(), // cheapest for e2e
