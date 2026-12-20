@@ -18,6 +18,7 @@ use aion_agent::session::{Session, SessionManager};
 use aion_compact::CompactLevel;
 use aion_config::config::{CliArgs, Config};
 use aion_config::logging::{LoggingGuard, create_file_layer};
+use aion_protocol::QuestionManager;
 
 use crate::cli::Cli;
 
@@ -95,9 +96,13 @@ pub(crate) async fn build_engine(
     output: Arc<dyn OutputSink>,
     resume_id: Option<&str>,
     fork_session: bool,
+    ask_manager: Option<Arc<QuestionManager>>,
     on_resume: impl FnOnce(&Session),
 ) -> anyhow::Result<BootstrapResult> {
     let mut agent_bootstrap = AgentBootstrap::new(config, cwd, output);
+    if let Some(ask_manager) = ask_manager {
+        agent_bootstrap = agent_bootstrap.ask_manager(ask_manager);
+    }
 
     if let Some(resume_id) = resume_id {
         let cfg = agent_bootstrap.config();

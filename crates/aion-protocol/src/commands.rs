@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use aion_types::message::ImageInputCapability;
 use serde::Deserialize;
 
+use crate::ask::QuestionAnswer;
+
 /// Commands sent from the client to the agent (Client -> Agent)
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "type")]
@@ -24,6 +26,13 @@ pub enum ProtocolCommand {
         call_id: String,
         #[serde(default)]
         reason: String,
+    },
+    AnswerQuestion {
+        call_id: String,
+        #[serde(default)]
+        answers: Option<Vec<QuestionAnswer>>,
+        #[serde(default)]
+        decline: bool,
     },
     InitHistory {
         text: String,

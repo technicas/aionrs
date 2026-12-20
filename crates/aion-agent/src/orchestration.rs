@@ -4,11 +4,12 @@ use crate::confirm::{ConfirmResult, ToolConfirmer};
 use aion_config::hooks::HookEngine;
 use aion_protocol::events::{OutputType, ProtocolEvent, ToolCategory, ToolInfo, ToolStatus};
 use aion_protocol::writer::ProtocolEmitter;
-use aion_protocol::{ToolApprovalManager, ToolApprovalResult};
+use aion_protocol::{AskOutcome, QuestionManager, ToolApprovalManager, ToolApprovalResult};
 use aion_types::message::ContentBlock;
 use aion_types::skill_types::ContextModifier;
 use aion_types::tool::ToolResult;
 
+use aion_tools::ask_user_question::{ASK_USER_QUESTION_TOOL_NAME, validate_questions};
 use aion_tools::registry::ToolRegistry;
 
 /// The combined output of a tool execution batch: protocol content blocks
@@ -244,6 +245,7 @@ pub async fn execute_tool_calls_with_approval(
     registry: &ToolRegistry,
     tool_calls: &[ContentBlock],
     approval_manager: &Arc<ToolApprovalManager>,
+    ask_manager: Option<&Arc<QuestionManager>>,
     writer: &Arc<dyn ProtocolEmitter>,
     msg_id: &str,
     auto_approve: bool,
@@ -260,6 +262,18 @@ pub async fn execute_tool_calls_with_approval(
         let ContentBlock::ToolUse { id, name, input, .. } = call else {
             continue;
         };
+
+        // Structured user questions are intercepted before approval: the host
+        // QuestionManager owns the wait, and approval policy (auto-approve /
+        // allow-list / session mode) must not skip or deny the prompt.
+        if name == ASK_USER_QUESTION_TOOL_NAME
+            && let Some(ask_manager) = ask_manager
+        {
+            let result = handle_ask_user_question(ask_manager, writer, msg_id, id, input).await?;
+            results.push(result);
+            modifiers.push(None);
+            continue;
+        }
 
         let tool = registry.get(name);
         let category = tool.map(|t| t.category()).unwrap_or(ToolCategory::Exec);
@@ -357,6 +371,97 @@ pub async fn execute_tool_calls_with_approval(
         modifiers,
         follow_up_blocks,
     })
+}
+
+/// Removes a pending question registration when the awaiting future is
+/// dropped (for example when the host cancels by dropping the run future).
+struct PendingQuestionGuard {
+    manager: Arc<QuestionManager>,
+    call_id: String,
+}
+
+impl Drop for PendingQuestionGuard {
+    fn drop(&mut self) {
+        self.manager.drop_pending(&self.call_id);
+    }
+}
+
+/// Validate and emit an `AskUserQuestion` event, then wait for the host's
+/// answer through `QuestionManager`.
+///
+/// Answered → JSON `{"answers":[...]}` (`is_error=false`).
+/// Declined / Cancelled → JSON `{"declined":true,"reason":...}`
+/// (`is_error=false`, so the tool-failure circuit breaker is not tripped).
+/// Invalid input → error ToolResult without emitting an event.
+/// Channel dropped → `ExecutionControl::Quit` (same as approval).
+async fn handle_ask_user_question(
+    ask_manager: &Arc<QuestionManager>,
+    writer: &Arc<dyn ProtocolEmitter>,
+    msg_id: &str,
+    call_id: &str,
+    input: &serde_json::Value,
+) -> Result<ContentBlock, ExecutionControl> {
+    let questions = match validate_questions(input) {
+        Ok(questions) => questions,
+        Err(message) => {
+            return Ok(ContentBlock::ToolResult {
+                tool_use_id: call_id.to_string(),
+                content: format!("Invalid AskUserQuestion input: {message}"),
+                is_error: true,
+            });
+        }
+    };
+
+    // Register before emitting so a fast host cannot answer before the
+    // pending entry exists.
+    let rx = ask_manager.request_answer(call_id);
+    let _guard = PendingQuestionGuard {
+        manager: Arc::clone(ask_manager),
+        call_id: call_id.to_string(),
+    };
+
+    let questions_value = serde_json::to_value(&questions).unwrap_or_else(|_| input.clone());
+    let _ = writer.emit(&ProtocolEvent::AskUserQuestion {
+        msg_id: msg_id.to_string(),
+        call_id: call_id.to_string(),
+        questions: questions_value,
+    });
+
+    match rx.await {
+        Ok(AskOutcome::Answered(answers)) => {
+            let payload = serde_json::json!({ "answers": answers });
+            Ok(ContentBlock::ToolResult {
+                tool_use_id: call_id.to_string(),
+                content: payload.to_string(),
+                is_error: false,
+            })
+        }
+        Ok(AskOutcome::Declined) => {
+            let payload = serde_json::json!({
+                "declined": true,
+                "reason": "user_declined",
+                "message": "User declined to answer the question card. Continue with your best judgment, or ask in plain text."
+            });
+            Ok(ContentBlock::ToolResult {
+                tool_use_id: call_id.to_string(),
+                content: payload.to_string(),
+                is_error: false,
+            })
+        }
+        Ok(AskOutcome::Cancelled) => {
+            let payload = serde_json::json!({
+                "declined": true,
+                "reason": "cancelled",
+                "message": "Question cancelled."
+            });
+            Ok(ContentBlock::ToolResult {
+                tool_use_id: call_id.to_string(),
+                content: payload.to_string(),
+                is_error: false,
+            })
+        }
+        Err(_) => Err(ExecutionControl::Quit),
+    }
 }
 
 /// If `call` is a Skill tool call that returned successfully, merge skill hooks into the engine.

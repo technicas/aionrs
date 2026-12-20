@@ -74,7 +74,24 @@ pub(super) async fn handle(
                         ProtocolCommand::ToolDeny { call_id, reason } => {
                             ctx.approval_manager.resolve(&call_id, ToolApprovalResult::Denied { reason });
                         }
+                        ProtocolCommand::AnswerQuestion {
+                            call_id,
+                            answers,
+                            decline,
+                        } => {
+                            let delivered = super::dispatch::deliver_answer(&ctx.ask_manager, &call_id, answers, decline);
+                            let message = if delivered {
+                                format!("question answered: {call_id}")
+                            } else {
+                                format!("no pending question for call_id: {call_id}")
+                            };
+                            let _ = ctx.writer.emit(&ProtocolEvent::Info {
+                                msg_id: String::new(),
+                                message,
+                            });
+                        }
                         ProtocolCommand::Stop => {
+                            ctx.ask_manager.cancel_all();
                             stopped = true;
                             break;
                         }

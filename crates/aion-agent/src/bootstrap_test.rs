@@ -664,7 +664,7 @@ mod tests {
     #[tokio::test]
     async fn builtin_registry_registers_todo_write_and_policy_filters_it() {
         let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
-        let registry = bootstrap.build_builtin_registry(Path::new("/tmp"), None);
+        let registry = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None);
         let names = registry.tool_names();
         assert!(
             names.iter().any(|name| name == "TodoWrite"),
@@ -750,7 +750,7 @@ mod tests {
     async fn builtin_registry_registers_memory_tool_only_with_memory_dir() {
         let mem = tempfile::tempdir().unwrap();
         let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
-        let with_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), Some(mem.path()));
+        let with_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), Some(mem.path()), None);
         let names = with_memory.tool_names();
         assert!(
             names.iter().any(|name| name == "Memory"),
@@ -763,11 +763,67 @@ mod tests {
             .expect("Memory definition");
         assert!(def.description.contains("MEMORY.md"));
 
-        let without_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), None);
+        let without_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None);
         let names = without_memory.tool_names();
         assert!(
             !names.iter().any(|name| name == "Memory"),
             "Memory must be omitted without a memory directory: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_user_question_is_registered_only_when_ask_manager_is_injected() {
+        let ask_manager = Arc::new(QuestionManager::new());
+        let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
+
+        let with_ask = bootstrap.build_builtin_registry(Path::new("/tmp"), None, Some(&ask_manager));
+        let names = with_ask.tool_names();
+        assert!(
+            names.iter().any(|name| name == "AskUserQuestion"),
+            "AskUserQuestion must be registered when a QuestionManager is attached: {names:?}"
+        );
+
+        let defs = with_ask.to_tool_defs_filtered(|tool| ToolPolicy::deny(["AskUserQuestion"]).allows(tool.name()));
+        assert!(
+            !defs.iter().any(|def| def.name == "AskUserQuestion"),
+            "ToolPolicy deny must hide AskUserQuestion"
+        );
+        assert!(
+            defs.iter().any(|def| def.name == "Read"),
+            "deny policy must keep unrelated tools"
+        );
+
+        let without_ask = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None);
+        let names = without_ask.tool_names();
+        assert!(
+            !names.iter().any(|name| name == "AskUserQuestion"),
+            "AskUserQuestion must not register without a QuestionManager: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_manager_builder_exposes_tool_on_built_engine() {
+        let workspace = tempfile::tempdir().unwrap();
+        let ask_manager = Arc::new(QuestionManager::new());
+        let built = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .ask_manager(ask_manager)
+            .build()
+            .await
+            .unwrap();
+        assert!(
+            built.engine.tool_names().iter().any(|name| name == "AskUserQuestion"),
+            "built engine must advertise AskUserQuestion when ask_manager is injected"
+        );
+
+        let plain = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .build()
+            .await
+            .unwrap();
+        assert!(
+            !plain.engine.tool_names().iter().any(|name| name == "AskUserQuestion"),
+            "built engine must omit AskUserQuestion without ask_manager"
         );
     }
 }

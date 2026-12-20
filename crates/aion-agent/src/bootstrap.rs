@@ -8,10 +8,12 @@ use aion_config::shell::{ResolvedShell, resolve_shell_config};
 use aion_mcp::manager::McpManager;
 use aion_mcp::tool_proxy::register_mcp_tools;
 use aion_memory::paths::{ENTRYPOINT_NAME, auto_memory_dir, ensure_memory_dir};
+use aion_protocol::QuestionManager;
 use aion_providers::{LlmProvider, create_provider};
 use aion_skills::loader::load_all_skills;
 use aion_skills::permissions::SkillPermissionChecker;
 use aion_skills::types::SkillMetadata;
+use aion_tools::ask_user_question::AskUserQuestionTool;
 use aion_tools::background::BackgroundTaskManager;
 use aion_tools::background_tools::{BashOutputTool, KillShellTool, ListBackgroundTasksTool};
 use aion_tools::edit::EditTool;
@@ -69,6 +71,7 @@ pub struct AgentBootstrap {
     extra_skill_dirs: Vec<PathBuf>,
     isolate_skill_dirs: bool,
     memory_dir: Option<PathBuf>,
+    ask_manager: Option<Arc<QuestionManager>>,
 
     // Output integration.
     output: Arc<dyn OutputSink>,
@@ -112,6 +115,7 @@ impl AgentBootstrap {
             extra_skill_dirs: Vec::new(),
             isolate_skill_dirs: false,
             memory_dir: None,
+            ask_manager: None,
             output,
             provider: None,
             resume_session: None,
@@ -183,6 +187,15 @@ impl AgentBootstrap {
         self
     }
 
+    /// Attach the host question manager for `AskUserQuestion`.
+    ///
+    /// The tool is only registered when this is set; interactive terminals
+    /// and hosts without a question channel never advertise it.
+    pub fn ask_manager(mut self, ask_manager: Arc<QuestionManager>) -> Self {
+        self.ask_manager = Some(ask_manager);
+        self
+    }
+
     /// Read-only access to the config (for session management before build).
     pub fn config(&self) -> &Config {
         &self.config
@@ -193,7 +206,11 @@ impl AgentBootstrap {
         let workspace = self.resolve_workspace_path();
         let provider = self.resolve_provider();
         let environment = self.resolve_environment(workspace)?;
-        let mut registry = self.build_builtin_registry(&environment.workspace, environment.memory_dir.as_deref());
+        let mut registry = self.build_builtin_registry(
+            &environment.workspace,
+            environment.memory_dir.as_deref(),
+            self.ask_manager.as_ref(),
+        );
 
         let builtin_names = registry.tool_names();
         let mcp = self.connect_mcp(&mut registry, &builtin_names).await;
@@ -269,7 +286,12 @@ impl AgentBootstrap {
         self.provider.take().unwrap_or_else(|| create_provider(&self.config))
     }
 
-    fn build_builtin_registry(&self, workspace_path: &Path, memory_dir: Option<&Path>) -> ToolRegistry {
+    fn build_builtin_registry(
+        &self,
+        workspace_path: &Path,
+        memory_dir: Option<&Path>,
+        ask_manager: Option<&Arc<QuestionManager>>,
+    ) -> ToolRegistry {
         let file_cache = self.build_file_cache();
         let mut registry = ToolRegistry::new();
 
@@ -299,6 +321,9 @@ impl AgentBootstrap {
         registry.register(Box::new(ListBackgroundTasksTool::new(background_tasks)));
         if let Some(memory_dir) = memory_dir {
             registry.register(Box::new(MemoryTool::new(memory_dir.to_path_buf())));
+        }
+        if ask_manager.is_some() {
+            registry.register(Box::new(AskUserQuestionTool::new()));
         }
 
         registry
@@ -461,6 +486,7 @@ impl AgentBootstrap {
         prompt_usage: PromptUsage,
     ) -> AgentEngine {
         let runtime_env = self.runtime_env.clone();
+        let ask_manager = self.ask_manager.clone();
         let mut engine = if let Some(session) = self.resume_session {
             AgentEngine::resume_with_provider_and_env(
                 provider,
@@ -477,6 +503,9 @@ impl AgentBootstrap {
         engine.set_plan_active_flag(plan_active_flag);
         engine.set_tool_policy(self.tool_policy);
         engine.set_prompt_usage(prompt_usage);
+        if let Some(ask_manager) = ask_manager {
+            engine.set_ask_manager(ask_manager);
+        }
         engine
     }
 }

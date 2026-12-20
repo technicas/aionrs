@@ -16,6 +16,7 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 | **ViewImage** | Load a local JPEG, PNG, GIF, or WebP image for model inspection | Yes |
 | **TodoWrite** | Record the task list as a full-snapshot todo update | Yes |
 | **Memory** | Read, list, write, or delete persistent memory files (maintains `MEMORY.md`) | No (read/list yes) |
+| **AskUserQuestion** | Ask the user structured multiple-choice / free-text questions (host-injected only) | No |
 | **Spawn** | Spawn sub-agents for parallel tasks | No |
 | **ToolSearch** | Load schemas for deferred tools | Yes |
 
@@ -138,6 +139,30 @@ memory directory, keeping the `MEMORY.md` index in sync.
 - **Confined to the memory directory**: `..`, absolute paths, path separators,
   and symlinks escaping the directory are rejected. `Write` / `Edit` keep their
   own workspace + `write_allow_paths` boundary.
+
+## AskUserQuestion
+
+Ask the user structured questions when a decision needs their input. Only
+registered when the host injects a `QuestionManager` (`AgentBootstrap::ask_manager`);
+interactive terminals and hosts without a question channel never see it.
+
+- Parameters: `questions` (1–4 items), each with `question` (required, ≤500
+  chars), optional `header` (≤24 chars), optional `multiSelect` (default false)
+  and `options` (empty for free-text, otherwise 2–6 choices `{label, description?}`;
+  labels unique, ≤80 chars; an `Other` label is reserved for the host UI)
+- The tool call is intercepted by the engine: it emits
+  `ProtocolEvent::AskUserQuestion` with the normalized questions and blocks
+  until the host answers, declines, or cancels through `QuestionManager`
+- Answered → JSON `{"answers":[{"question","labels":[...]}]}`; declined →
+  `{"declined":true,"reason":"user_declined"}`; cancelled →
+  `{"declined":true,"reason":"cancelled"}` (declined/cancelled are not error
+  results, so the tool-failure circuit breaker is not tripped)
+- No automatic timeout in this version: the user declines, or the host stops /
+  cancels the outstanding question (`QuestionManager::cancel_all`)
+- Does not emit ordinary tool_call / tool_result events; answers are written to
+  session history as a normal `tool_result`
+- `ToolPolicy::deny(["AskUserQuestion"])` hides and blocks it per session (e.g.
+  IM channel sessions have no question card)
 
 ## Spawn
 

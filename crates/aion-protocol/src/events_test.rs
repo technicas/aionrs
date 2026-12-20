@@ -199,4 +199,24 @@ mod tests {
         assert_eq!(json["capabilities"]["effort"], true);
         assert_eq!(json["capabilities"]["image_input"], "unsupported");
     }
+
+    #[test]
+    fn test_ask_user_question_event_serialization() {
+        let event = ProtocolEvent::AskUserQuestion {
+            msg_id: "msg-1".to_string(),
+            call_id: "call_ask".to_string(),
+            questions: serde_json::json!([{
+                "question": "Which database?",
+                "options": [{"label": "PostgreSQL"}, {"label": "SQLite"}],
+                "multiSelect": false
+            }]),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "ask_user_question");
+        assert_eq!(json["msg_id"], "msg-1");
+        assert_eq!(json["call_id"], "call_ask");
+        assert_eq!(json["questions"][0]["question"], "Which database?");
+        assert_eq!(json["questions"][0]["options"][0]["label"], "PostgreSQL");
+        assert_eq!(json["questions"][0]["multiSelect"], false);
+    }
 }

@@ -34,10 +34,11 @@ use aion_config::compact::CompactConfig;
 use aion_config::compat::ProviderCompat;
 use aion_config::config::Config;
 use aion_config::hooks::HookEngine;
-use aion_protocol::ToolApprovalManager;
 use aion_protocol::events::ToolCategory;
 use aion_protocol::writer::ProtocolEmitter;
+use aion_protocol::{QuestionManager, ToolApprovalManager};
 use aion_providers::provider::{LlmProvider, create_provider};
+use aion_tools::ask_user_question::ASK_USER_QUESTION_TOOL_NAME;
 use aion_tools::registry::ToolRegistry;
 use aion_types::llm::{LlmEvent, LlmRequest, ThinkingConfig};
 use aion_types::message::{ContentBlock, ImageInputCapability, Message, Role, StopReason, TokenUsage};
@@ -135,6 +136,8 @@ pub struct AgentEngine {
     output: Arc<dyn OutputSink>,
     /// Optional host approval manager for JSON stream tool approvals.
     approval_manager: Option<Arc<ToolApprovalManager>>,
+    /// Optional host question manager for the `AskUserQuestion` tool.
+    ask_manager: Option<Arc<QuestionManager>>,
     /// Optional protocol emitter used to send structured host events.
     protocol_writer: Option<Arc<dyn ProtocolEmitter>>,
 
@@ -234,6 +237,7 @@ impl AgentEngine {
             current_session: None,
             output,
             approval_manager: None,
+            ask_manager: None,
             protocol_writer: None,
             compact_config,
             compact_state: CompactState::new(),
@@ -331,6 +335,7 @@ impl AgentEngine {
             current_session: Some(session),
             output,
             approval_manager: None,
+            ask_manager: None,
             protocol_writer: None,
             compact_config,
             compact_state,
@@ -411,6 +416,10 @@ impl AgentEngine {
 
     pub fn set_approval_manager(&mut self, mgr: Arc<ToolApprovalManager>) {
         self.approval_manager = Some(mgr);
+    }
+
+    pub fn set_ask_manager(&mut self, mgr: Arc<QuestionManager>) {
+        self.ask_manager = Some(mgr);
     }
 
     pub fn set_protocol_writer(&mut self, writer: Arc<dyn ProtocolEmitter>) {
@@ -822,6 +831,7 @@ impl AgentEngine {
                 &self.tools,
                 &executable_tool_calls,
                 approval_mgr,
+                self.ask_manager.as_ref(),
                 writer,
                 &self.msg_id,
                 auto_approve,
@@ -913,6 +923,11 @@ impl AgentEngine {
                     })
                     .unwrap_or("unknown");
                 let status = if *is_error { "error" } else { "completed" };
+                // AskUserQuestion answers ride the ask event channel; keep
+                // them out of the generic tool-result stream.
+                if tool_name == ASK_USER_QUESTION_TOOL_NAME && self.ask_manager.is_some() {
+                    continue;
+                }
                 if tool_use_id.trim().is_empty() {
                     error!(
                         target: "aion_agent",
@@ -1070,7 +1085,11 @@ impl AgentEngine {
                         );
                     }
                     let input_str = to_string(&input).unwrap_or_default();
-                    self.output.emit_tool_call(&id, &name, &input_str);
+                    // AskUserQuestion is surfaced as a dedicated ask event by the
+                    // host; do not emit an ordinary tool-call step for it.
+                    if !(name == ASK_USER_QUESTION_TOOL_NAME && self.ask_manager.is_some()) {
+                        self.output.emit_tool_call(&id, &name, &input_str);
+                    }
                     tool_calls.push(ContentBlock::ToolUse { id, name, input, extra });
                 }
                 LlmEvent::ThinkingDelta(text) => {
@@ -1642,7 +1661,9 @@ impl AgentEngine {
                     tool = %name,
                     "closing pending tool_use after abort"
                 );
-                self.output.emit_tool_result(&tool_use_id, &name, true, reason);
+                if !(name == ASK_USER_QUESTION_TOOL_NAME && self.ask_manager.is_some()) {
+                    self.output.emit_tool_result(&tool_use_id, &name, true, reason);
+                }
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content: reason.to_string(),

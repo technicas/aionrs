@@ -306,6 +306,34 @@ Response to a `ping` command from the client. Used for heartbeat/liveness detect
 
 No additional fields. The agent emits `pong` immediately upon receiving a `ping` command, regardless of whether a message turn is active.
 
+### 1.15 `ask_user_question`
+
+The agent wants the user to answer one or more structured questions (`AskUserQuestion` tool). The agent PAUSES the tool round until it receives an `answer_question` command for this `call_id` or the pending question is cancelled.
+
+```json
+{
+  "type": "ask_user_question",
+  "msg_id": "msg-1",
+  "call_id": "call_ask_1",
+  "questions": [
+    {
+      "question": "Which database?",
+      "header": "DB",
+      "options": [{"label": "PostgreSQL", "description": "Relational"}, {"label": "SQLite"}],
+      "multiSelect": false
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `msg_id` | string | Message id of the active turn |
+| `call_id` | string | Tool-use id; answer with the same id |
+| `questions` | array | Normalized questions (`question`, optional `header`, `options`, `multiSelect`) |
+
+No `tool_request` / `tool_running` / `tool_result` events are emitted for this call. To decline, send `answer_question` with `decline: true` (or empty/omitted answers); the tool result is JSON `{"declined":true,...}`.
+
 ## 2. Client → Agent Commands (stdin)
 
 Every line is a JSON object with a `type` field.
@@ -490,6 +518,32 @@ Heartbeat probe. The agent responds immediately with a `pong` event.
 ```
 
 Can be sent at any time — during idle, during message processing, or during tool execution. The agent always responds with `{"type":"pong"}`.
+
+### 2.10 `answer_question`
+
+Deliver the user's answer (or decline) to a pending `ask_user_question` event.
+
+```json
+{
+  "type": "answer_question",
+  "call_id": "call_ask_1",
+  "answers": [
+    {"question": "Which database?", "labels": ["PostgreSQL"]}
+  ]
+}
+```
+
+Decline form:
+
+```json
+{
+  "type": "answer_question",
+  "call_id": "call_ask_1",
+  "decline": true
+}
+```
+
+`answers` with a non-empty list resolves the question as answered; `decline: true` or missing/empty answers resolves it as declined. The agent emits an `info` event reporting whether a pending question existed. A `stop` command cancels all pending questions.
 
 After the first `message`, any further `add_mcp_server` commands are rejected:
 

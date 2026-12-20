@@ -299,3 +299,485 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod ask_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use aion_protocol::events::ProtocolEvent;
+    use aion_protocol::writer::ProtocolEmitter;
+    use aion_protocol::{QuestionAnswer, QuestionManager, ToolApprovalManager};
+    use aion_tools::Tool;
+    use aion_tools::ask_user_question::AskUserQuestionTool;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::message::ContentBlock;
+    use serde_json::{Value, json};
+
+    use crate::orchestration::{ExecutionControl, execute_tool_calls_with_approval};
+
+    #[derive(Default)]
+    struct RecordingEmitter {
+        events: Mutex<Vec<Value>>,
+    }
+
+    impl RecordingEmitter {
+        fn events(&self) -> Vec<Value> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl ProtocolEmitter for RecordingEmitter {
+        fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
+            self.events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+            Ok(())
+        }
+    }
+
+    struct EchoTool;
+
+    #[async_trait::async_trait]
+    impl Tool for EchoTool {
+        fn name(&self) -> &str {
+            "Echo"
+        }
+        fn description(&self) -> &str {
+            "echo"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            false
+        }
+        async fn execute(&self, input: Value) -> aion_types::tool::ToolResult {
+            aion_types::tool::ToolResult {
+                content: input.to_string(),
+                is_error: false,
+            }
+        }
+        fn category(&self) -> aion_protocol::events::ToolCategory {
+            aion_protocol::events::ToolCategory::Info
+        }
+    }
+
+    fn ask_registry() -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(AskUserQuestionTool::new()));
+        registry.register(Box::new(EchoTool));
+        registry
+    }
+
+    fn ask_call(id: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: "AskUserQuestion".to_string(),
+            input: json!({
+                "questions": [{
+                    "question": "Which database?",
+                    "header": "DB",
+                    "options": [{"label": "PostgreSQL"}, {"label": "SQLite"}],
+                    "multiSelect": false
+                }]
+            }),
+            extra: None,
+        }
+    }
+
+    fn sample_answers() -> Vec<QuestionAnswer> {
+        vec![QuestionAnswer {
+            question: "Which database?".into(),
+            labels: vec!["PostgreSQL".into()],
+        }]
+    }
+
+    fn spawn_responder<F>(
+        manager: Arc<QuestionManager>,
+        call_id: &'static str,
+        action: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: FnOnce(&QuestionManager) + Send + 'static,
+    {
+        tokio::spawn(async move {
+            for _ in 0..400 {
+                if manager.has_pending(call_id) {
+                    action(&manager);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("question {call_id} never became pending");
+        })
+    }
+
+    #[tokio::test]
+    async fn answered_question_returns_json_and_emits_only_ask_event() {
+        let registry = ask_registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let ask_manager = Arc::new(QuestionManager::new());
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+        let responder = spawn_responder(Arc::clone(&ask_manager), "call_ask_1", |mgr| {
+            assert!(mgr.answer("call_ask_1", Some(sample_answers())));
+        });
+
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &[ask_call("call_ask_1")],
+            &approval,
+            Some(&ask_manager),
+            &emitter,
+            "msg_1",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+
+        assert_eq!(outcome.results.len(), 1);
+        match &outcome.results[0] {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                assert_eq!(tool_use_id, "call_ask_1");
+                assert!(!is_error, "{content}");
+                let parsed: Value = serde_json::from_str(content).unwrap();
+                assert_eq!(parsed["answers"][0]["question"], "Which database?");
+                assert_eq!(parsed["answers"][0]["labels"][0], "PostgreSQL");
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        assert!(outcome.modifiers.iter().all(Option::is_none));
+
+        let events = recorder.events();
+        assert_eq!(events.len(), 1, "only the ask event may be emitted: {events:?}");
+        assert_eq!(events[0]["type"], "ask_user_question");
+        assert_eq!(events[0]["msg_id"], "msg_1");
+        assert_eq!(events[0]["call_id"], "call_ask_1");
+        assert_eq!(events[0]["questions"][0]["question"], "Which database?");
+        assert_eq!(events[0]["questions"][0]["header"], "DB");
+        assert_eq!(events[0]["questions"][0]["multiSelect"], false);
+        assert_eq!(events[0]["questions"][0]["options"][0]["label"], "PostgreSQL");
+    }
+
+    #[tokio::test]
+    async fn declined_question_returns_structured_declined_without_error_flag() {
+        let registry = ask_registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let ask_manager = Arc::new(QuestionManager::new());
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+        let responder = spawn_responder(Arc::clone(&ask_manager), "call_ask_2", |mgr| {
+            assert!(mgr.answer("call_ask_2", None));
+        });
+
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &[ask_call("call_ask_2")],
+            &approval,
+            Some(&ask_manager),
+            &emitter,
+            "msg_1",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+
+        match &outcome.results[0] {
+            ContentBlock::ToolResult { content, is_error, .. } => {
+                assert!(!is_error, "declined must not be an error result: {content}");
+                let parsed: Value = serde_json::from_str(content).unwrap();
+                assert_eq!(parsed["declined"], true);
+                assert_eq!(parsed["reason"], "user_declined");
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_question_returns_structured_declined_with_cancel_reason() {
+        let registry = ask_registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let ask_manager = Arc::new(QuestionManager::new());
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+        let responder = spawn_responder(Arc::clone(&ask_manager), "call_ask_3", |mgr| {
+            mgr.cancel("call_ask_3");
+        });
+
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &[ask_call("call_ask_3")],
+            &approval,
+            Some(&ask_manager),
+            &emitter,
+            "msg_1",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+
+        match &outcome.results[0] {
+            ContentBlock::ToolResult { content, is_error, .. } => {
+                assert!(!is_error, "{content}");
+                let parsed: Value = serde_json::from_str(content).unwrap();
+                assert_eq!(parsed["declined"], true);
+                assert_eq!(parsed["reason"], "cancelled");
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_all_cancels_the_pending_question() {
+        let registry = ask_registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let ask_manager = Arc::new(QuestionManager::new());
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+        let responder = spawn_responder(Arc::clone(&ask_manager), "call_ask_4", |mgr| {
+            mgr.cancel_all();
+        });
+
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &[ask_call("call_ask_4")],
+            &approval,
+            Some(&ask_manager),
+            &emitter,
+            "msg_1",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+
+        match &outcome.results[0] {
+            ContentBlock::ToolResult { content, is_error, .. } => {
+                assert!(!is_error, "{content}");
+                assert!(content.contains("\"cancelled\""));
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_ask_input_returns_error_without_emitting_event_or_approval() {
+        let registry = ask_registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let ask_manager = Arc::new(QuestionManager::new());
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+
+        let call = ContentBlock::ToolUse {
+            id: "call_bad".to_string(),
+            name: "AskUserQuestion".to_string(),
+            input: json!({ "questions": [] }),
+            extra: None,
+        };
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &[call],
+            &approval,
+            Some(&ask_manager),
+            &emitter,
+            "msg_1",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .unwrap();
+
+        match &outcome.results[0] {
+            ContentBlock::ToolResult { content, is_error, .. } => {
+                assert!(is_error);
+                assert!(content.contains("Invalid AskUserQuestion input"), "{content}");
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        assert!(
+            recorder.events().is_empty(),
+            "invalid input must not emit ask or approval events"
+        );
+        assert!(!ask_manager.has_pending("call_bad"));
+    }
+
+    #[tokio::test]
+    async fn ask_bypasses_approval_and_runs_before_following_tools() {
+        let registry = ask_registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let ask_manager = Arc::new(QuestionManager::new());
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+        let responder = spawn_responder(Arc::clone(&ask_manager), "call_first", |mgr| {
+            assert!(mgr.answer("call_first", Some(sample_answers())));
+        });
+
+        let echo = ContentBlock::ToolUse {
+            id: "call_second".to_string(),
+            name: "Echo".to_string(),
+            input: json!({ "v": 1 }),
+            extra: None,
+        };
+        // auto_approve=false and empty allow-list: Echo requires approval, Ask must not.
+        let calls = [ask_call("call_first"), echo];
+        let fut = execute_tool_calls_with_approval(
+            &registry,
+            &calls,
+            &approval,
+            Some(&ask_manager),
+            &emitter,
+            "msg_1",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        );
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = &mut fut => panic!("Echo should block on approval after Ask resolved"),
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+        }
+        let pending: Vec<Value> = recorder
+            .events()
+            .into_iter()
+            .filter(|e| e["type"] == "tool_request")
+            .collect();
+        assert_eq!(pending.len(), 1, "only Echo should request approval");
+        assert_eq!(pending[0]["tool"]["name"], "Echo");
+        assert!(
+            recorder.events().iter().any(|e| e["type"] == "ask_user_question"),
+            "ask event must be emitted before Echo approval"
+        );
+
+        // Resolve Echo approval so the future finishes.
+        approval.resolve("call_second", aion_protocol::ToolApprovalResult::Approved);
+        let outcome = fut.await.unwrap();
+        responder.await.unwrap();
+        assert_eq!(outcome.results.len(), 2);
+        assert!(
+            matches!(&outcome.results[1], ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == "call_second")
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_awaiting_future_clears_pending_question() {
+        let registry = ask_registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let ask_manager = Arc::new(QuestionManager::new());
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(60),
+            execute_tool_calls_with_approval(
+                &registry,
+                &[ask_call("call_drop")],
+                &approval,
+                Some(&ask_manager),
+                &emitter,
+                "msg_1",
+                false,
+                &[],
+                None,
+                aion_compact::CompactLevel::Off,
+                false,
+            ),
+        )
+        .await;
+        assert!(result.is_err(), "ask should still be awaiting");
+        assert!(
+            !ask_manager.has_pending("call_drop"),
+            "dropped future must clear the pending question via RAII guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_host_channel_quits_execution() {
+        let registry = ask_registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let ask_manager = Arc::new(QuestionManager::new());
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+        let responder = spawn_responder(Arc::clone(&ask_manager), "call_quit", |mgr| {
+            mgr.drop_pending("call_quit");
+        });
+
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &[ask_call("call_quit")],
+            &approval,
+            Some(&ask_manager),
+            &emitter,
+            "msg_1",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await;
+        responder.await.unwrap();
+        assert!(matches!(outcome, Err(ExecutionControl::Quit)));
+    }
+
+    #[tokio::test]
+    async fn without_ask_manager_ask_tool_is_not_intercepted_and_uses_fallback_execute() {
+        let registry = ask_registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+
+        // auto_approve=true so the call reaches execute_single.
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &[ask_call("call_nohost")],
+            &approval,
+            None,
+            &emitter,
+            "msg_1",
+            true,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .unwrap();
+
+        match &outcome.results[0] {
+            ContentBlock::ToolResult { content, is_error, .. } => {
+                assert!(is_error);
+                assert!(content.contains("host engine"), "{content}");
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        assert!(recorder.events().iter().any(|e| e["type"] == "tool_running"));
+        assert!(recorder.events().iter().all(|e| e["type"] != "ask_user_question"));
+    }
+}

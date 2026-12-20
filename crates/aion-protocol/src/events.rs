@@ -49,6 +49,11 @@ pub enum ProtocolEvent {
         call_id: String,
         reason: String,
     },
+    AskUserQuestion {
+        msg_id: String,
+        call_id: String,
+        questions: Value,
+    },
     StreamEnd {
         msg_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]

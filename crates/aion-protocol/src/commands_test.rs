@@ -177,4 +177,41 @@ mod tests {
             _ => panic!("expected AddMcpServer"),
         }
     }
+
+    #[test]
+    fn answer_question_deserialize_answers() {
+        let json = r#"{
+            "type": "answer_question",
+            "call_id": "call_ask_1",
+            "answers": [
+                {"question": "Which database?", "labels": ["PostgreSQL", "Other text"]}
+            ]
+        }"#;
+        let cmd: ProtocolCommand = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cmd,
+            ProtocolCommand::AnswerQuestion {
+                call_id: "call_ask_1".to_string(),
+                answers: Some(vec![QuestionAnswer {
+                    question: "Which database?".to_string(),
+                    labels: vec!["PostgreSQL".to_string(), "Other text".to_string()],
+                }]),
+                decline: false,
+            }
+        );
+    }
+
+    #[test]
+    fn answer_question_deserialize_decline() {
+        let json = r#"{"type":"answer_question","call_id":"call_ask_2","decline":true}"#;
+        let cmd: ProtocolCommand = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cmd,
+            ProtocolCommand::AnswerQuestion {
+                call_id: "call_ask_2".to_string(),
+                answers: None,
+                decline: true,
+            }
+        );
+    }
 }

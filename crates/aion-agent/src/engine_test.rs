@@ -69,6 +69,7 @@ mod tests_set_config {
             current_session: None,
             output: Arc::new(NullOutput),
             approval_manager: None,
+            ask_manager: None,
             protocol_writer: None,
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: super::CompactState::new(),
@@ -447,6 +448,7 @@ mod tests_phase6 {
             current_session: None,
             output: Arc::new(NullOutput),
             approval_manager: None,
+            ask_manager: None,
             protocol_writer: None,
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: super::CompactState::new(),
@@ -734,6 +736,7 @@ mod tests_compact {
             current_session: None,
             output,
             approval_manager: None,
+            ask_manager: None,
             protocol_writer: None,
             compact_config,
             compact_state,
@@ -1495,6 +1498,7 @@ mod tests_plan_mode {
             current_session: None,
             output: Arc::new(NullOutput),
             approval_manager: None,
+            ask_manager: None,
             protocol_writer: None,
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: CompactState::new(),
@@ -1717,6 +1721,7 @@ mod tests_handle_command {
             current_session: None,
             output: Arc::new(NullOutput),
             approval_manager: None,
+            ask_manager: None,
             protocol_writer: None,
             compact_config: CompactConfig::default(),
             compact_state: CompactState::new(),
@@ -2755,6 +2760,7 @@ mod tests_tool_policy_enforcement {
             current_session: None,
             output: Arc::new(NullOutput),
             approval_manager: None,
+            ask_manager: None,
             protocol_writer: None,
             compact_config: Default::default(),
             compact_state: CompactState::new(),
@@ -2954,5 +2960,299 @@ mod tests_tool_policy_enforcement {
         ));
         assert!(!output.all_tool_results_error);
         assert!(output.tool_call_failure_fingerprint.is_some());
+    }
+}
+
+#[cfg(test)]
+mod ask_engine_tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use aion_config::config::{CliArgs, Config};
+    use aion_protocol::events::ProtocolEvent;
+    use aion_protocol::writer::ProtocolEmitter;
+    use aion_protocol::{QuestionAnswer, QuestionManager, ToolApprovalManager};
+    use aion_providers::error::ProviderError;
+    use aion_providers::provider::LlmProvider;
+    use aion_tools::ask_user_question::AskUserQuestionTool;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::llm::{LlmEvent, LlmRequest};
+    use aion_types::message::{ContentBlock, StopReason, TokenUsage};
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    use crate::engine::AgentEngine;
+    use crate::output::OutputSink;
+
+    #[derive(Default)]
+    struct RecordingOutput {
+        tool_calls: Mutex<Vec<(String, String)>>,
+        tool_results: Mutex<Vec<(String, String, bool)>>,
+        errors: Mutex<Vec<String>>,
+    }
+
+    impl OutputSink for RecordingOutput {
+        fn emit_text_delta(&self, _: &str, _: &str) {}
+        fn emit_thinking(&self, _: &str, _: &str) {}
+        fn emit_tool_call(&self, tool_use_id: &str, name: &str, _input: &str) {
+            self.tool_calls
+                .lock()
+                .unwrap()
+                .push((tool_use_id.to_string(), name.to_string()));
+        }
+        fn emit_tool_result(&self, tool_use_id: &str, name: &str, is_error: bool, _content: &str) {
+            self.tool_results
+                .lock()
+                .unwrap()
+                .push((tool_use_id.to_string(), name.to_string(), is_error));
+        }
+        fn emit_stream_start(&self, _: &str) {}
+        fn emit_stream_end(&self, _: &str, _: usize, _: u64, _: u64, _: u64, _: u64) {}
+        fn emit_error(&self, msg: &str) {
+            self.errors.lock().unwrap().push(msg.to_string());
+        }
+        fn emit_info(&self, _: &str) {}
+    }
+
+    #[derive(Default)]
+    struct RecordingEmitter {
+        events: Mutex<Vec<Value>>,
+    }
+
+    impl RecordingEmitter {
+        fn events(&self) -> Vec<Value> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl ProtocolEmitter for RecordingEmitter {
+        fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
+            self.events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+            Ok(())
+        }
+    }
+
+    struct ScriptedAskProvider {
+        turn: AtomicUsize,
+        requests: Arc<Mutex<Vec<LlmRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedAskProvider {
+        async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let turn = self.turn.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(8);
+            if turn == 0 {
+                tx.send(LlmEvent::ToolUse {
+                    id: "call_ask_1".into(),
+                    name: "AskUserQuestion".into(),
+                    input: json!({
+                        "questions": [{
+                            "question": "Which database?",
+                            "options": [{"label": "PostgreSQL"}, {"label": "SQLite"}],
+                            "multiSelect": false
+                        }]
+                    }),
+                    extra: None,
+                })
+                .await
+                .unwrap();
+                tx.send(LlmEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                })
+                .await
+                .unwrap();
+            } else {
+                tx.send(LlmEvent::TextDelta("done after ask".into())).await.unwrap();
+                tx.send(LlmEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                })
+                .await
+                .unwrap();
+            }
+            Ok(rx)
+        }
+    }
+
+    fn test_config() -> Config {
+        let mut config = Config::resolve(&CliArgs {
+            provider: Some("anthropic".to_string()),
+            api_key: Some("sk-test".to_string()),
+            base_url: None,
+            model: Some("test-model".to_string()),
+            max_tokens: Some(4096),
+            thinking: None,
+            thinking_budget: None,
+            max_turns: Some(4),
+            max_tool_call_malformed_turns: Some(2),
+            max_tool_call_failure_turns: Some(1),
+            system_prompt: None,
+            profile: None,
+            auto_approve: false,
+            project_dir: None,
+        })
+        .unwrap();
+        config.session.enabled = false;
+        config.tools.auto_approve = false;
+        config.tools.allow_list.clear();
+        config
+    }
+
+    fn build_engine(
+        workspace: &std::path::Path,
+        requests: Arc<Mutex<Vec<LlmRequest>>>,
+        output: Arc<RecordingOutput>,
+        emitter: Arc<RecordingEmitter>,
+        ask_manager: Arc<QuestionManager>,
+    ) -> AgentEngine {
+        let provider = Arc::new(ScriptedAskProvider {
+            turn: AtomicUsize::new(0),
+            requests,
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(AskUserQuestionTool::new()));
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider,
+            test_config(),
+            registry,
+            output,
+            PathBuf::from(workspace),
+            Vec::new(),
+        );
+        engine.set_approval_manager(Arc::new(ToolApprovalManager::new()));
+        engine.set_protocol_writer(emitter);
+        engine.set_ask_manager(ask_manager);
+        engine
+    }
+
+    fn spawn_answer(ask_manager: Arc<QuestionManager>, answers: Option<Vec<QuestionAnswer>>) {
+        tokio::spawn(async move {
+            for _ in 0..400 {
+                if ask_manager.has_pending("call_ask_1") {
+                    assert!(ask_manager.answer("call_ask_1", answers));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("question never became pending");
+        });
+    }
+
+    #[tokio::test]
+    async fn answered_ask_round_suppresses_tool_output_and_feeds_answers_to_next_turn() {
+        let workspace = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::new(RecordingOutput::default());
+        let emitter = Arc::new(RecordingEmitter::default());
+        let ask_manager = Arc::new(QuestionManager::new());
+        let mut engine = build_engine(
+            workspace.path(),
+            Arc::clone(&requests),
+            Arc::clone(&output),
+            Arc::clone(&emitter),
+            Arc::clone(&ask_manager),
+        );
+
+        let answers = vec![QuestionAnswer {
+            question: "Which database?".into(),
+            labels: vec!["PostgreSQL".into()],
+        }];
+        spawn_answer(Arc::clone(&ask_manager), Some(answers));
+
+        let result = engine.run("hello", "msg_ask_1").await.unwrap();
+        assert_eq!(result.text, "done after ask");
+        assert!(output.errors.lock().unwrap().is_empty());
+
+        // No ordinary tool-call/tool-result events leak for AskUserQuestion.
+        assert!(
+            output.tool_calls.lock().unwrap().is_empty(),
+            "AskUserQuestion must not emit a generic tool_call: {:?}",
+            output.tool_calls.lock().unwrap()
+        );
+        assert!(
+            output.tool_results.lock().unwrap().is_empty(),
+            "AskUserQuestion must not emit a generic tool_result: {:?}",
+            output.tool_results.lock().unwrap()
+        );
+
+        // Exactly one ask event; no approval request / tool_running / tool_result.
+        let events = emitter.events();
+        assert_eq!(events.len(), 1, "unexpected protocol events: {events:?}");
+        assert_eq!(events[0]["type"], "ask_user_question");
+        assert_eq!(events[0]["call_id"], "call_ask_1");
+
+        // The next provider request must carry the tool_result with the answers.
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let tool_result = recorded[1]
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } if tool_use_id == "call_ask_1" => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .expect("tool_result for call_ask_1 in second request");
+        assert!(!tool_result.1, "answered ask must not be an error result");
+        let parsed: Value = serde_json::from_str(&tool_result.0).unwrap();
+        assert_eq!(parsed["answers"][0]["labels"][0], "PostgreSQL");
+    }
+
+    #[tokio::test]
+    async fn declined_ask_continues_turn_without_tripping_failure_guard() {
+        let workspace = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::new(RecordingOutput::default());
+        let emitter = Arc::new(RecordingEmitter::default());
+        let ask_manager = Arc::new(QuestionManager::new());
+        let mut engine = build_engine(
+            workspace.path(),
+            Arc::clone(&requests),
+            Arc::clone(&output),
+            Arc::clone(&emitter),
+            Arc::clone(&ask_manager),
+        );
+
+        spawn_answer(Arc::clone(&ask_manager), None);
+
+        // max_tool_call_failure_turns is 1: if declined were is_error=true the
+        // round guard would abort instead of continuing to the final text.
+        let result = engine.run("hello", "msg_ask_2").await.unwrap();
+        assert_eq!(result.text, "done after ask");
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "declined ask must continue to the next model turn");
+        let tool_result = recorded[1]
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } if tool_use_id == "call_ask_1" => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .expect("tool_result for call_ask_1 in second request");
+        assert!(!tool_result.1, "declined ask must not be an error result");
+        let parsed: Value = serde_json::from_str(&tool_result.0).unwrap();
+        assert_eq!(parsed["declined"], true);
+        assert_eq!(parsed["reason"], "user_declined");
+
+        assert!(output.tool_calls.lock().unwrap().is_empty());
+        assert!(output.tool_results.lock().unwrap().is_empty());
+        let events = emitter.events();
+        assert_eq!(events.len(), 1, "unexpected protocol events: {events:?}");
+        assert_eq!(events[0]["type"], "ask_user_question");
     }
 }
