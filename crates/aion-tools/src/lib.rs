@@ -6,6 +6,7 @@ pub mod grep;
 mod path_policy;
 pub mod read;
 pub mod registry;
+pub mod todo_write;
 mod tool;
 pub mod tool_search;
 pub mod view_image;

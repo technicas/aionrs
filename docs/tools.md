@@ -11,6 +11,7 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 | **Grep** | Regex search file contents (via ripgrep) | Yes |
 | **Glob** | Find files by pattern matching | Yes |
 | **ViewImage** | Load a local JPEG, PNG, GIF, or WebP image for model inspection | Yes |
+| **TodoWrite** | Record the task list as a full-snapshot todo update | Yes |
 | **Spawn** | Spawn sub-agents for parallel tasks | No |
 | **ToolSearch** | Load schemas for deferred tools | Yes |
 
@@ -74,6 +75,18 @@ Load a supported local image and attach it to the next model turn.
 - Supports JPEG, PNG, GIF, and WebP files up to 20 MB
 - Validates that the file content matches its extension
 
+## TodoWrite
+
+Record and update the current task list.
+
+- Full-snapshot semantics: every call replaces the whole list, so always send
+  all items including completed ones
+- Each item has `content`, `status` (`pending`, `in_progress`, `completed`,
+  `failed`, `cancelled`, `skipped`), and optional `active_text` / `priority`
+  (`low`, `medium`, `high`)
+- Up to 64 items; each `content` at most 2000 characters
+- Returns a short count summary; hosts render the list from the tool call input
+
 ## Spawn
 
 See [Sub-Agent Spawning](advanced.md#sub-agent-spawning) in the Advanced Features guide.
@@ -100,7 +113,7 @@ User input → Build request (system prompt + history + tool definitions)
            → Output final reply → save session
 ```
 
-- Concurrent-safe tools (Read, Grep, Glob, ViewImage) execute in parallel
+- Concurrent-safe tools (Read, Grep, Glob, ViewImage, TodoWrite) execute in parallel
 - Non-concurrent tools (Write, Edit, ExecCommand) execute sequentially
 - Tool output is auto-truncated to prevent context window overflow
 - Tool output can be compacted (see [Output Compaction](advanced.md#output-compaction))

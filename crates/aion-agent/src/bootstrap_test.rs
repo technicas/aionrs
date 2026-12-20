@@ -660,4 +660,34 @@ mod tests {
         );
         assert!(!denied.content.contains("\"name\": \"Skill\""));
     }
+
+    #[tokio::test]
+    async fn builtin_registry_registers_todo_write_and_policy_filters_it() {
+        let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
+        let registry = bootstrap.build_builtin_registry(Path::new("/tmp"));
+        let names = registry.tool_names();
+        assert!(
+            names.iter().any(|name| name == "TodoWrite"),
+            "TodoWrite must be a built-in tool: {names:?}"
+        );
+
+        let unrestricted = ToolPolicy::Unrestricted;
+        let visible = registry.to_tool_defs_filtered(|tool| unrestricted.allows(tool.name()));
+        assert!(
+            visible.iter().any(|def| def.name == "TodoWrite"),
+            "unrestricted policy must advertise TodoWrite"
+        );
+
+        let denied = ToolPolicy::deny(["TodoWrite"]);
+        assert!(!denied.allows("TodoWrite"));
+        let hidden = registry.to_tool_defs_filtered(|tool| denied.allows(tool.name()));
+        assert!(
+            !hidden.iter().any(|def| def.name == "TodoWrite"),
+            "deny policy must hide TodoWrite"
+        );
+        assert!(
+            hidden.iter().any(|def| def.name == "Read"),
+            "deny policy must keep unrelated built-in tools"
+        );
+    }
 }
