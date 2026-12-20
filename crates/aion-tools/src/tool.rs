@@ -72,6 +72,17 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether executing this tool with the given input requires image-input
+    /// support from the model.
+    ///
+    /// Defaults to the tool-level [`Tool::requires_image_input`]. Tools that
+    /// mix text and image inputs (such as `Read`) override this so text calls
+    /// stay available on non-vision models while image calls are rejected with
+    /// an explicit capability error.
+    fn requires_image_input_for(&self, _input: &Value) -> bool {
+        self.requires_image_input()
+    }
+
     /// Return an optional context modifier based on the tool input.
     /// Called after execute() to collect any engine-level overrides.
     /// Only SkillTool overrides this; all other tools return None.

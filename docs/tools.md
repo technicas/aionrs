@@ -4,9 +4,10 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 
 | Tool | Function | Concurrent |
 |------|----------|------------|
-| **Read** | Read file contents (with line numbers) | Yes |
+| **Read** | Read text files (line numbers), images (attached to next turn), or PDF text (by page) | Yes |
 | **Write** | Write files (auto-creates directories) | No |
 | **Edit** | Precise string replacement | No |
+| **ApplyPatch** | Multi-file structured patch: add / update / delete / move | No |
 | **ExecCommand** | Execute shell commands (foreground or background) | No |
 | **BashOutput** | Read/wait for output of a background ExecCommand task | No |
 | **KillShell** | Terminate a background ExecCommand task | No |
@@ -24,11 +25,21 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 
 ## Read
 
-Read file contents with line numbers, similar to `cat -n`.
+Read local files. Text files return line-numbered content; images and PDFs
+use dedicated paths.
 
-- Supports `offset` and `limit` parameters for reading file slices
-- Auto-detects binary files
-- Output format: line-numbered text
+- Text: supports `offset` and `limit` for partial reads; binary files return
+  `(binary file, N bytes)`; output uses `   1\t<line>` numbering
+- Images (`jpg`/`jpeg`/`png`/`gif`/`webp`): validated and attached to the next
+  model turn as an image block (same loader as `ViewImage`; 20 MB limit). Needs
+  a vision-capable model: on non-vision models the call is rejected with
+  `Image input is not supported by the selected model` while text reads keep
+  working (`requires_image_input_for`). Image reads skip the dedup cache.
+- PDF (`.pdf`): pure-Rust text extraction via `pdf-extract`; optional `pages`
+  (1-based, e.g. `"1-3"` or `"1,4,7-9"`; default first 5 pages; max 50
+  pages per call; 50 MB file limit; 100,000-char output cap). Pages with no
+  text layer report `(page has no extractable text)`; encrypted/corrupt files
+  return an explicit error. PDF reads skip the dedup cache.
 
 ## Write
 
@@ -48,6 +59,28 @@ Find and replace exact strings in a file.
 - Requires a unique match by default; errors on multiple matches
 - Use `replace_all` to replace all occurrences
 - **Confined to the workspace** (same rule as Write)
+
+## ApplyPatch
+
+Apply a structured multi-file patch in one call with `operations` (1–20
+items), each `{ op, path, ... }`:
+
+- `add`: `content` required; fails if the target already exists
+- `update`: `edits` (`[{old_string, new_string, replace_all?}]`) applied in
+  order using the same exact-match + EOL-normalization rules as `Edit`; the
+  file must have been Read first
+- `delete`: removes a regular file; the file must have been Read first
+- `move`: `new_path` required; destination must not exist; the source must
+  have been Read first
+- Paths may be absolute or workspace-relative and are confined to the
+  workspace + `write_allow_paths` (every target, including `move` destinations);
+  duplicate target paths in one patch are rejected; total payload limit 200 KB
+- Two-phase: validation failures reject the whole patch with zero disk changes;
+  commit writes temp files then applies operations in order, rolling back
+  already-applied operations where possible on failure and reporting per-op
+  status (cross-file atomicity is best effort)
+- `category = Edit` (approval card in Default mode, auto-approved in AutoEdit,
+  hidden in Plan Mode); prefer `Edit` for single-file changes
 
 ## ExecCommand
 
@@ -191,7 +224,7 @@ User input → Build request (system prompt + history + tool definitions)
 ```
 
 - Concurrent-safe tools (Read, Grep, Glob, ViewImage, TodoWrite, ListBackgroundTasks; `Memory` read/list) execute in parallel
-- Non-concurrent tools (Write, Edit, ExecCommand, BashOutput, KillShell; `Memory` write/delete) execute sequentially
+- Non-concurrent tools (Write, Edit, ApplyPatch, ExecCommand, BashOutput, KillShell; `Memory` write/delete) execute sequentially
 - Tool output is auto-truncated to prevent context window overflow
 - Tool output can be compacted (see [Output Compaction](advanced.md#output-compaction))
 

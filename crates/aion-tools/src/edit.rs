@@ -114,6 +114,42 @@ fn convert_line_endings(text: &str, line_ending: LineEnding) -> Cow<'_, str> {
     }
 }
 
+/// Apply one exact-string edit to `content` using the same matching rules as
+/// the `Edit` tool (exact bytes first, EOL-normalized fallback, ambiguity
+/// detection, optional `replace_all`).
+///
+/// Shared with `ApplyPatch` so multi-file patches behave identically to Edit.
+pub(crate) fn apply_edit_text(
+    content: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Result<(String, usize), EditApplyError> {
+    let selected = match select_old_string(content, old_string) {
+        Ok(selected) => selected,
+        Err(MatchSelectionError::NotFound) => return Err(EditApplyError::NotFound),
+        Err(MatchSelectionError::AmbiguousLineEndings) => return Err(EditApplyError::AmbiguousLineEndings),
+    };
+    let match_count = selected.match_count;
+    let replacement = convert_line_endings(new_string, selected.line_ending);
+    if match_count > 1 && !replace_all {
+        return Err(EditApplyError::MultipleMatches(match_count));
+    }
+    let updated = if replace_all {
+        content.replace(selected.old_string.as_ref(), replacement.as_ref())
+    } else {
+        content.replacen(selected.old_string.as_ref(), replacement.as_ref(), 1)
+    };
+    Ok((updated, match_count))
+}
+
+/// Error applying an exact-string edit.
+pub(crate) enum EditApplyError {
+    NotFound,
+    AmbiguousLineEndings,
+    MultipleMatches(usize),
+}
+
 pub struct EditTool {
     file_cache: Option<Arc<RwLock<FileStateCache>>>,
     /// When set, edits are confined to this root (plus `write_allow_paths`).
@@ -285,15 +321,15 @@ impl Tool for EditTool {
 
         // Prefer the exact bytes supplied by the caller. Only fall back to an
         // EOL-adapted old_string when the exact form is absent.
-        let selected = match select_old_string(&content, old_string) {
-            Ok(selected) => selected,
-            Err(MatchSelectionError::NotFound) => {
+        let (new_content, match_count) = match apply_edit_text(&content, old_string, new_string, replace_all) {
+            Ok(result) => result,
+            Err(EditApplyError::NotFound) => {
                 return ToolResult {
                     content: "old_string not found in file".to_string(),
                     is_error: true,
                 };
             }
-            Err(MatchSelectionError::AmbiguousLineEndings) => {
+            Err(EditApplyError::AmbiguousLineEndings) => {
                 return ToolResult {
                     content: "Ambiguous line-ending match: old_string matches both LF and CRLF text. \
                               Provide more surrounding context."
@@ -301,24 +337,15 @@ impl Tool for EditTool {
                     is_error: true,
                 };
             }
-        };
-        let match_count = selected.match_count;
-        let new_string = convert_line_endings(new_string, selected.line_ending);
-
-        if match_count > 1 && !replace_all {
-            return ToolResult {
-                content: format!(
-                    "Multiple matches found ({}). Use replace_all or provide more context.",
-                    match_count
-                ),
-                is_error: true,
-            };
-        }
-
-        let new_content = if replace_all {
-            content.replace(selected.old_string.as_ref(), new_string.as_ref())
-        } else {
-            content.replacen(selected.old_string.as_ref(), new_string.as_ref(), 1)
+            Err(EditApplyError::MultipleMatches(count)) => {
+                return ToolResult {
+                    content: format!(
+                        "Multiple matches found ({}). Use replace_all or provide more context.",
+                        count
+                    ),
+                    is_error: true,
+                };
+            }
         };
 
         if let Err(e) = std::fs::write(&path, &new_content) {

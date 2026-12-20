@@ -670,6 +670,10 @@ mod tests {
             names.iter().any(|name| name == "TodoWrite"),
             "TodoWrite must be a built-in tool: {names:?}"
         );
+        assert!(
+            names.iter().any(|name| name == "ApplyPatch"),
+            "ApplyPatch must be a built-in tool: {names:?}"
+        );
 
         let unrestricted = ToolPolicy::Unrestricted;
         let visible = registry.to_tool_defs_filtered(|tool| unrestricted.allows(tool.name()));

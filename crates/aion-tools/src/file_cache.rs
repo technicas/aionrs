@@ -172,6 +172,20 @@ fn normalize_path(path: &Path) -> PathBuf {
     for c in &components {
         result.push(c);
     }
+    // Windows `canonicalize()` returns verbatim paths (`\\?\C:\...`) while
+    // tool inputs are usually plain drive paths (`C:\...`). Strip the verbatim
+    // drive prefix so Read (plain path) and Edit/ApplyPatch (resolved path)
+    // share the same cache key.
+    #[cfg(windows)]
+    {
+        let text = result.to_string_lossy();
+        if let Some(stripped) = text.strip_prefix(r"\\?\")
+            && stripped.len() >= 2
+            && stripped.as_bytes()[1] == b':'
+        {
+            result = PathBuf::from(stripped);
+        }
+    }
     result
 }
 

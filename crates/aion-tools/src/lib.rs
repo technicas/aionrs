@@ -1,3 +1,4 @@
+pub mod apply_patch;
 pub mod ask_user_question;
 pub mod background;
 pub mod background_tools;
@@ -6,7 +7,9 @@ pub mod exec_command;
 pub mod file_cache;
 pub mod glob;
 pub mod grep;
+mod image_loader;
 mod path_policy;
+pub mod pdf;
 pub mod read;
 pub mod registry;
 pub mod todo_write;

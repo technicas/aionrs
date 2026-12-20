@@ -13,6 +13,7 @@ use aion_providers::{LlmProvider, create_provider};
 use aion_skills::loader::load_all_skills;
 use aion_skills::permissions::SkillPermissionChecker;
 use aion_skills::types::SkillMetadata;
+use aion_tools::apply_patch::ApplyPatchTool;
 use aion_tools::ask_user_question::AskUserQuestionTool;
 use aion_tools::background::BackgroundTaskManager;
 use aion_tools::background_tools::{BashOutputTool, KillShellTool, ListBackgroundTasksTool};
@@ -302,6 +303,11 @@ impl AgentBootstrap {
             self.config.tools.write_allow_paths.clone(),
         )));
         registry.register(Box::new(EditTool::new_with_policy(
+            file_cache.clone(),
+            workspace_path.to_path_buf(),
+            self.config.tools.write_allow_paths.clone(),
+        )));
+        registry.register(Box::new(ApplyPatchTool::new_with_policy(
             file_cache,
             workspace_path.to_path_buf(),
             self.config.tools.write_allow_paths.clone(),

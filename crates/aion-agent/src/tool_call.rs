@@ -162,14 +162,32 @@ pub(crate) fn tool_call_failure_fingerprint(tool_calls: &[ContentBlock]) -> Opti
 /// into the original `tool_calls` order.
 ///
 /// `tool_call_malformed_reasons[i]` is `Some` when call `i` was malformed (and gets a
-/// synthetic error result). `policy_denied_tool_names[i]` is `Some` when the
-/// runtime policy rejected an otherwise valid call. Remaining calls consume
-/// the next result/modifier from the `executable_*` iterators. Kept as a free
-/// function so the interleaving invariant can be unit-tested in isolation.
+/// synthetic error result). `denied_tool_calls[i]` is `Some` when the runtime
+/// policy or model image capability rejected an otherwise valid call. Remaining
+/// calls consume the next result/modifier from the `executable_*` iterators.
+/// Kept as a free function so the interleaving invariant can be unit-tested in
+/// isolation.
+/// Why a tool call was rejected before execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolCallDenialReason {
+    /// Denied by `ToolPolicy` (or an explicitly denied capability).
+    Policy,
+    /// The tool needs image input for this call, but the selected model does
+    /// not support vision.
+    ImageUnsupported,
+}
+
+/// A tool call rejected before execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeniedToolCall {
+    pub name: String,
+    pub reason: ToolCallDenialReason,
+}
+
 pub(crate) fn merge_tool_results(
     tool_calls: &[ContentBlock],
     tool_call_malformed_reasons: &[Option<ToolCallMalformedReason>],
-    policy_denied_tool_names: &[Option<String>],
+    denied_tool_calls: &[Option<DeniedToolCall>],
     executable_results: Vec<ContentBlock>,
     executable_modifiers: Vec<Option<ContextModifier>>,
 ) -> (Vec<ContentBlock>, Vec<Option<ContextModifier>>) {
@@ -178,10 +196,10 @@ pub(crate) fn merge_tool_results(
     let mut tool_results = Vec::with_capacity(tool_calls.len());
     let mut tool_modifiers = Vec::with_capacity(tool_calls.len());
 
-    for ((call, reason), denied_name) in tool_calls
+    for ((call, reason), denied_call) in tool_calls
         .iter()
         .zip(tool_call_malformed_reasons)
-        .zip(policy_denied_tool_names)
+        .zip(denied_tool_calls)
     {
         if let Some(reason) = reason {
             let ContentBlock::ToolUse { id, name, .. } = call else {
@@ -205,23 +223,42 @@ pub(crate) fn merge_tool_results(
                 is_error: true,
             });
             tool_modifiers.push(None);
-        } else if let Some(denied_name) = denied_name {
+        } else if let Some(denied_call) = denied_call {
             let ContentBlock::ToolUse { id, .. } = call else {
                 continue;
             };
-            tracing::warn!(
-                target: "aion_agent",
-                event = "agent.tool_policy.denied",
-                tool_call_id = %id,
-                tool = %denied_name,
-                "rejected tool call by runtime policy"
-            );
+            let denied_name = &denied_call.name;
+            let message = match denied_call.reason {
+                ToolCallDenialReason::Policy => {
+                    tracing::warn!(
+                        target: "aion_agent",
+                        event = "agent.tool_policy.denied",
+                        tool_call_id = %id,
+                        tool = %denied_name,
+                        "rejected tool call by runtime policy"
+                    );
+                    format!(
+                        "Tool '{denied_name}' is not available in this runtime. Use an available tool or answer in text."
+                    )
+                }
+                ToolCallDenialReason::ImageUnsupported => {
+                    tracing::warn!(
+                        target: "aion_agent",
+                        event = "agent.tool_call.image_unsupported",
+                        tool_call_id = %id,
+                        tool = %denied_name,
+                        "rejected image-input tool call for non-vision model"
+                    );
+                    format!(
+                        "Image input is not supported by the selected model; '{denied_name}' was not run. \
+                         Read text files with Read or use another tool for non-image work."
+                    )
+                }
+            };
 
             tool_results.push(ContentBlock::ToolResult {
                 tool_use_id: id.clone(),
-                content: format!(
-                    "Tool '{denied_name}' is not available in this runtime. Use an available tool or answer in text."
-                ),
+                content: message,
                 is_error: true,
             });
             tool_modifiers.push(None);

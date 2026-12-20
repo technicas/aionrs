@@ -2218,8 +2218,8 @@ mod tests_loop_helpers {
     use super::{AgentError, build_assistant_content, merge_tool_results, tool_call_malformed_fingerprint};
     use crate::stream::StreamOutcome;
     use crate::tool_call::{
-        DEFAULT_MAX_ALL_ERROR_TOOL_ROUNDS, DEFAULT_MAX_TOOL_CALL_FAILURE, ToolCallFailureFingerprint,
-        ToolCallMalformedReason, tool_call_failure_fingerprint,
+        DEFAULT_MAX_ALL_ERROR_TOOL_ROUNDS, DEFAULT_MAX_TOOL_CALL_FAILURE, DeniedToolCall, ToolCallDenialReason,
+        ToolCallFailureFingerprint, ToolCallMalformedReason, tool_call_failure_fingerprint,
     };
     use crate::turn::{FinalizationReason, ToolLoopWarning, TurnGuardAction, TurnGuards, TurnKind, TurnOutcome};
 
@@ -2303,7 +2303,13 @@ mod tests_loop_helpers {
     fn merge_interleaves_policy_denial_without_executing_it() {
         let calls = vec![tool_use("denied", "ExecCommand"), tool_use("ok", "Read")];
         let reasons = vec![None, None];
-        let denied = vec![Some("ExecCommand".to_string()), None];
+        let denied = vec![
+            Some(DeniedToolCall {
+                name: "ExecCommand".to_string(),
+                reason: ToolCallDenialReason::Policy,
+            }),
+            None,
+        ];
         let executed = vec![executed_result("ok")];
 
         let (results, mods) = merge_tool_results(&calls, &reasons, &denied, executed, vec![None]);
@@ -2960,6 +2966,66 @@ mod tests_tool_policy_enforcement {
         ));
         assert!(!output.all_tool_results_error);
         assert!(output.tool_call_failure_fingerprint.is_some());
+    }
+
+    #[tokio::test]
+    async fn read_image_is_capability_denied_while_text_read_still_works() {
+        let read_executions = Arc::new(AtomicUsize::new(0));
+        let exec_executions = Arc::new(AtomicUsize::new(0));
+        let mut engine = make_engine(read_executions, exec_executions);
+        engine.tools = ToolRegistry::new();
+        engine.tools.register(Box::new(aion_tools::read::ReadTool::new(None)));
+        engine.tool_policy = ToolPolicy::default();
+        engine.compat.image_input = Some(ImageInputCapability::Unsupported);
+
+        let dir = tempfile::tempdir().unwrap();
+        let text_path = dir.path().join("note.txt");
+        std::fs::write(&text_path, "hello text\n").unwrap();
+        let image_path = dir.path().join("pic.png");
+        std::fs::write(&image_path, b"\x89PNG\r\n\x1a\nfakedata").unwrap();
+
+        let calls = vec![
+            ContentBlock::ToolUse {
+                id: "img".into(),
+                name: "Read".into(),
+                input: json!({ "file_path": image_path.to_str().unwrap() }),
+                extra: None,
+            },
+            ContentBlock::ToolUse {
+                id: "txt".into(),
+                name: "Read".into(),
+                input: json!({ "file_path": text_path.to_str().unwrap() }),
+                extra: None,
+            },
+        ];
+
+        let output = engine.execute_tool_round(&calls).await.unwrap();
+
+        assert!(
+            matches!(
+                &output.tool_results[0],
+                ContentBlock::ToolResult { is_error: true, content, .. }
+                    if content.contains("Image input is not supported")
+            ),
+            "image Read on a non-vision model must be rejected explicitly: {:?}",
+            output.tool_results[0]
+        );
+        assert!(
+            matches!(
+                &output.tool_results[1],
+                ContentBlock::ToolResult { is_error: false, content, .. }
+                    if content.contains("hello text")
+            ),
+            "text Read must keep working on a non-vision model: {:?}",
+            output.tool_results[1]
+        );
+
+        // Read stays advertised to non-vision models (capability is per-input).
+        let request = engine.build_request(TurnKind::Normal);
+        assert!(
+            request.tools.iter().any(|tool| tool.name == "Read"),
+            "Read must remain in the tool list for non-vision models"
+        );
     }
 }
 

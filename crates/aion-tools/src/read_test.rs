@@ -241,4 +241,160 @@ mod tests {
         assert!(!r2.is_error);
         assert_eq!(r2.content, FILE_UNCHANGED_STUB);
     }
+
+    // -- REQ-047: image and PDF support ---
+
+    const PNG_1X1_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL3WQAAAABJRU5ErkJggg==";
+
+    fn write_png(path: &std::path::Path) {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(PNG_1X1_B64).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_image_attaches_follow_up_block_and_skips_cache() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pixel.png");
+        write_png(&path);
+        let cache = make_cache();
+        let tool = ReadTool::new(Some(cache.clone()));
+        let input = json!({ "file_path": path.to_str().unwrap() });
+
+        let out = tool.execute_with_follow_up(input.clone()).await;
+        assert!(!out.result.is_error, "{}", out.result.content);
+        assert!(
+            out.result.content.contains("Image loaded from"),
+            "{}",
+            out.result.content
+        );
+        assert_eq!(out.follow_up_blocks.len(), 1);
+        assert!(matches!(
+            &out.follow_up_blocks[0],
+            aion_types::message::ContentBlock::Image { image_url }
+                if image_url.url.starts_with("data:image/png;base64,")
+        ));
+        assert!(
+            cache.read().unwrap().is_empty(),
+            "image reads must not populate dedup cache"
+        );
+
+        // Re-reading the same image must attach it again (never a dedup stub).
+        let again = tool.execute_with_follow_up(input).await;
+        assert!(!again.result.is_error);
+        assert_eq!(again.follow_up_blocks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_image_direct_execute_returns_success_text_without_block() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        // Minimal JPEG magic is sufficient for extension/magic agreement.
+        std::fs::write(&path, b"\xff\xd8\xff\xe0fakejpegbytes").unwrap();
+        let tool = ReadTool::new(None);
+        let result = tool.execute(json!({ "file_path": path.to_str().unwrap() })).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("Image loaded from"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn read_image_rejects_invalid_content_and_relative_path() {
+        let dir = tempdir().unwrap();
+        let bad = dir.path().join("bad.png");
+        std::fs::write(&bad, b"not an image").unwrap();
+        let tool = ReadTool::new(None);
+
+        let invalid = tool
+            .execute_with_follow_up(json!({ "file_path": bad.to_str().unwrap() }))
+            .await;
+        assert!(invalid.result.is_error);
+        assert!(
+            invalid.result.content.contains("File content is not a supported"),
+            "{}",
+            invalid.result.content
+        );
+        assert!(invalid.follow_up_blocks.is_empty());
+
+        let relative = tool
+            .execute_with_follow_up(json!({ "file_path": "relative.png" }))
+            .await;
+        assert!(relative.result.is_error);
+        assert!(
+            relative.result.content.contains("absolute path"),
+            "{}",
+            relative.result.content
+        );
+    }
+
+    #[test]
+    fn requires_image_input_for_is_input_dependent() {
+        let tool = ReadTool::new(None);
+        assert!(!tool.requires_image_input(), "Read itself is not a pure image tool");
+        for image in ["/tmp/a.png", "/tmp/a.JPG", "/tmp/a.jpeg", "/tmp/a.gif", "/tmp/a.webp"] {
+            assert!(
+                tool.requires_image_input_for(&json!({ "file_path": image })),
+                "{image} should require vision"
+            );
+        }
+        for text in ["/tmp/a.txt", "/tmp/a.pdf", "/tmp/a.PDF", "/tmp/a", ""] {
+            assert!(
+                !tool.requires_image_input_for(&json!({ "file_path": text })),
+                "{text} must not require vision"
+            );
+        }
+        assert!(!tool.requires_image_input_for(&json!({})));
+        assert!(!tool.requires_image_input_for(&json!({ "file_path": 5 })));
+    }
+
+    #[tokio::test]
+    async fn read_pdf_routes_to_pdf_extractor_and_validates_pages_type() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("doc.pdf");
+        std::fs::write(&path, b"not a real pdf").unwrap();
+        let tool = ReadTool::new(None);
+
+        let result = tool
+            .execute_with_follow_up(json!({ "file_path": path.to_str().unwrap() }))
+            .await;
+        assert!(result.result.is_error);
+        assert!(
+            result.result.content.contains("missing %PDF- header"),
+            "PDF route should surface the extractor error, not a binary placeholder: {}",
+            result.result.content
+        );
+        assert!(result.follow_up_blocks.is_empty());
+
+        let bad_pages = tool
+            .execute_with_follow_up(json!({ "file_path": path.to_str().unwrap(), "pages": 3 }))
+            .await;
+        assert!(bad_pages.result.is_error);
+        assert!(
+            bad_pages.result.content.contains("`pages` must be a string"),
+            "{}",
+            bad_pages.result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pdf_error_is_not_cached_and_text_cache_still_works() {
+        let dir = tempdir().unwrap();
+        let pdf = dir.path().join("broken.pdf");
+        std::fs::write(&pdf, b"broken").unwrap();
+        let text = dir.path().join("note.txt");
+        std::fs::write(&text, b"hello\n").unwrap();
+        let cache = make_cache();
+        let tool = ReadTool::new(Some(cache.clone()));
+
+        let failed = tool
+            .execute_with_follow_up(json!({ "file_path": pdf.to_str().unwrap() }))
+            .await;
+        assert!(failed.result.is_error);
+        assert!(cache.read().unwrap().is_empty(), "failed PDF reads must not cache");
+
+        let first = tool.execute(json!({ "file_path": text.to_str().unwrap() })).await;
+        assert!(first.content.contains("hello"));
+        let second = tool.execute(json!({ "file_path": text.to_str().unwrap() })).await;
+        assert_eq!(second.content, FILE_UNCHANGED_STUB);
+    }
 }

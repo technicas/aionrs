@@ -118,6 +118,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "regis
 
 unicode-width = "0.2.2"
 
+# Pure-Rust PDF text extraction (Read PDF support, REQ-047)
+pdf-extract = "0.12.1"
+
 # Unix file flags (O_NOFOLLOW) for secure bundled skill file extraction
 libc = "0.2"
 

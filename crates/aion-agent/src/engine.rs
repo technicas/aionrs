@@ -23,9 +23,9 @@ use crate::plan::state::PlanState;
 use crate::session::{Session, SessionManager};
 use crate::stream::StreamOutcome;
 use crate::tool_call::{
-    DEFAULT_MAX_TOOL_CALL_FAILURE, DEFAULT_MAX_TOOL_CALL_MALFORMED, ToolCallFailureFingerprint,
-    ToolCallMalformedFingerprint, merge_tool_results, tool_call_failure_fingerprint, tool_call_malformed_fingerprint,
-    tool_call_malformed_reason,
+    DEFAULT_MAX_TOOL_CALL_FAILURE, DEFAULT_MAX_TOOL_CALL_MALFORMED, DeniedToolCall, ToolCallDenialReason,
+    ToolCallFailureFingerprint, ToolCallMalformedFingerprint, merge_tool_results, tool_call_failure_fingerprint,
+    tool_call_malformed_fingerprint, tool_call_malformed_reason,
 };
 use crate::tool_policy::ToolPolicy;
 use crate::turn::{FinalizationReason, ToolLoopWarning, TurnGuardAction, TurnGuards, TurnKind, TurnOutcome};
@@ -793,28 +793,36 @@ impl AgentEngine {
             })
             .collect();
         let tool_call_malformed_fingerprint = tool_call_malformed_fingerprint(tool_calls, &tool_call_malformed_reasons);
-        let policy_denied_tool_names: Vec<_> = tool_calls
+        let denied_tool_calls: Vec<_> = tool_calls
             .iter()
             .zip(&tool_call_malformed_reasons)
             .map(|(call, malformed_reason)| {
                 if malformed_reason.is_some() {
                     return None;
                 }
-                let ContentBlock::ToolUse { name, .. } = call else {
+                let ContentBlock::ToolUse { name, input, .. } = call else {
                     return None;
                 };
-                let capability_denied = self
-                    .tools
-                    .get(name)
-                    .is_some_and(|tool| tool.requires_image_input() && !self.compat.image_input().supports_images());
-                (!self.tool_policy.allows(name) || capability_denied).then(|| name.clone())
+                if !self.tool_policy.allows(name) {
+                    return Some(DeniedToolCall {
+                        name: name.clone(),
+                        reason: ToolCallDenialReason::Policy,
+                    });
+                }
+                let capability_denied = self.tools.get(name).is_some_and(|tool| {
+                    tool.requires_image_input_for(input) && !self.compat.image_input().supports_images()
+                });
+                capability_denied.then(|| DeniedToolCall {
+                    name: name.clone(),
+                    reason: ToolCallDenialReason::ImageUnsupported,
+                })
             })
             .collect();
         let executable_tool_calls: Vec<_> = tool_calls
             .iter()
             .zip(&tool_call_malformed_reasons)
-            .zip(&policy_denied_tool_names)
-            .filter(|((_, malformed_reason), denied_name)| malformed_reason.is_none() && denied_name.is_none())
+            .zip(&denied_tool_calls)
+            .filter(|((_, malformed_reason), denied_call)| malformed_reason.is_none() && denied_call.is_none())
             .map(|((call, _), _)| call.clone())
             .collect();
 
@@ -871,7 +879,7 @@ impl AgentEngine {
         let (tool_results, tool_modifiers) = merge_tool_results(
             tool_calls,
             &tool_call_malformed_reasons,
-            &policy_denied_tool_names,
+            &denied_tool_calls,
             executable_results,
             executable_modifiers,
         );
