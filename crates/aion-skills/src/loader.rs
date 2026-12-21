@@ -57,6 +57,23 @@ pub async fn load_all_skills(
     .await
 }
 
+/// Load skills exclusively from plain skills roots.
+///
+/// Each entry in `roots` is itself a skills directory (for example a
+/// host-owned view `{view}/skills/{name}/SKILL.md`), not a project root
+/// containing `.aionrs/skills`. User-level, project-level, legacy, MCP, and
+/// bundled skills are not consulted.
+///
+/// Roots are scanned in order. Skills are deduplicated first by canonical
+/// path, then by name (first root wins on collision).
+pub async fn load_skills_from_roots(roots: &[PathBuf]) -> Vec<SkillMetadata> {
+    let mut all: Vec<LoadedSkill> = Vec::new();
+    for root in roots {
+        all.extend(load_skills_from_dir(root, SkillSource::Project, LoadedFrom::Skills).await);
+    }
+    deduplicate_by_name(deduplicate(all))
+}
+
 /// Implementation of [`load_all_skills`] with injectable user-level roots.
 ///
 /// Production callers go through [`load_all_skills`]; unit tests use this to

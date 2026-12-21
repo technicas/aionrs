@@ -15,7 +15,7 @@ use aion_mcp::tool_proxy::register_mcp_tools;
 use aion_memory::paths::{ENTRYPOINT_NAME, auto_memory_dir, ensure_memory_dir};
 use aion_protocol::{PlanApprovalManager, QuestionManager};
 use aion_providers::{LlmProvider, create_provider};
-use aion_skills::loader::load_all_skills;
+use aion_skills::loader::{load_all_skills, load_skills_from_roots};
 use aion_skills::permissions::SkillPermissionChecker;
 use aion_skills::types::SkillMetadata;
 use aion_tools::apply_patch::ApplyPatchTool;
@@ -69,6 +69,17 @@ pub struct BootstrapResult {
     pub subagent_manager: Arc<SubagentManager>,
 }
 
+/// How the skill roots stored in `extra_skill_dirs` are interpreted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SkillDirMode {
+    /// Each root is a project root containing `.aionrs/skills`.
+    #[default]
+    ProjectRoots,
+    /// Each root is itself a skills root directly containing `{name}/SKILL.md`.
+    /// Implies isolation and excludes bundled skills.
+    DirectRoots,
+}
+
 /// Builder for creating a fully-initialized `AgentEngine`.
 ///
 /// Encapsulates the complete initialization pipeline so all consumers
@@ -83,7 +94,9 @@ pub struct AgentBootstrap {
     config: Config,
     workspace: PathBuf,
     extra_skill_dirs: Vec<PathBuf>,
+    skill_dir_mode: SkillDirMode,
     isolate_skill_dirs: bool,
+    include_skills_prompt: bool,
     memory_dir: Option<PathBuf>,
     ask_manager: Option<Arc<QuestionManager>>,
     plan_approval_manager: Option<Arc<PlanApprovalManager>>,
@@ -129,7 +142,9 @@ impl AgentBootstrap {
             config,
             workspace: PathBuf::from(workspace.into()),
             extra_skill_dirs: Vec::new(),
+            skill_dir_mode: SkillDirMode::ProjectRoots,
             isolate_skill_dirs: false,
+            include_skills_prompt: true,
             memory_dir: None,
             ask_manager: None,
             plan_approval_manager: None,
@@ -168,12 +183,17 @@ impl AgentBootstrap {
 
     /// Add extra directories to scan for skills.
     ///
-    /// Shares the directory list with [`Self::isolated_skill_dirs`]: the last
-    /// call to either method wins for the directory list. This method does not
-    /// change whether discovery is isolated; if `isolated_skill_dirs` was
-    /// called earlier, isolation stays enabled and only the roots are replaced.
+    /// Each directory is interpreted as a project root containing
+    /// `.aionrs/skills`.
+    ///
+    /// Shares the directory list with [`Self::isolated_skill_dirs`] and
+    /// [`Self::skill_roots`]: the last call to any of them wins for the
+    /// directory list. This method does not change whether discovery is
+    /// isolated; if `isolated_skill_dirs` was called earlier, isolation stays
+    /// enabled and only the roots are replaced.
     pub fn extra_skill_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.extra_skill_dirs = dirs;
+        self.skill_dir_mode = SkillDirMode::ProjectRoots;
         self
     }
 
@@ -182,17 +202,49 @@ impl AgentBootstrap {
     /// Each directory is interpreted as a project root containing
     /// `.aionrs/skills`.
     ///
-    /// Shares the directory list with [`Self::extra_skill_dirs`]: this method
-    /// replaces any directories set earlier and enables isolation. A later
-    /// call to `extra_skill_dirs` replaces the roots but keeps isolation on.
+    /// Shares the directory list with [`Self::extra_skill_dirs`] and
+    /// [`Self::skill_roots`]: this method replaces any directories set earlier
+    /// and enables isolation. A later call to `extra_skill_dirs` replaces the
+    /// roots but keeps isolation on.
     ///
-    /// TODO(P5-509): hosts whose skill tree is a plain skills root (for
-    /// example `{view}/skills/{name}/SKILL.md`) still need a `.aionrs/skills`
-    /// wrapper directory; a direct skill-root entry point is a separate
-    /// follow-up and is intentionally not part of this API.
+    /// Hosts whose skill tree is a plain skills root (for example
+    /// `{view}/skills/{name}/SKILL.md`) should use [`Self::skill_roots`]
+    /// instead.
     pub fn isolated_skill_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.extra_skill_dirs = dirs;
+        self.skill_dir_mode = SkillDirMode::ProjectRoots;
         self.isolate_skill_dirs = true;
+        self
+    }
+
+    /// Discover skills only from the supplied plain skills roots.
+    ///
+    /// Each directory is itself a skills root directly containing
+    /// `{name}/SKILL.md` (nested directories are namespaced with `:`, like
+    /// `db:migrate`), not a project root wrapping `.aionrs/skills`. Discovery
+    /// is isolated: user-level, project-level, legacy, MCP, and bundled skills
+    /// are all excluded. Roots are scanned in order; the first root wins on a
+    /// name collision.
+    ///
+    /// Shares the directory list with [`Self::extra_skill_dirs`] and
+    /// [`Self::isolated_skill_dirs`] (last call wins) and enables isolation.
+    /// Direct-root mode with zero loaded skills does not register the `Skill`
+    /// tool, so a host never advertises an empty skill registry.
+    pub fn skill_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.extra_skill_dirs = roots;
+        self.skill_dir_mode = SkillDirMode::DirectRoots;
+        self.isolate_skill_dirs = true;
+        self
+    }
+
+    /// Whether aionrs appends its own available-skills reminder to the system
+    /// prompt. Defaults to `true`.
+    ///
+    /// Set to `false` when the host owns the skill index (for example it
+    /// already injects its own index into the custom system prompt); the
+    /// native `Skill` tool stays registered and callable.
+    pub fn skills_prompt(mut self, enabled: bool) -> Self {
+        self.include_skills_prompt = enabled;
         self
     }
 
@@ -454,7 +506,12 @@ impl AgentBootstrap {
     }
 
     async fn load_skills(&self, workspace: &Path, mcp_manager: Option<&McpManager>) -> Vec<SkillMetadata> {
-        load_all_skills(workspace, &self.extra_skill_dirs, self.isolate_skill_dirs, mcp_manager).await
+        match self.skill_dir_mode {
+            SkillDirMode::DirectRoots => load_skills_from_roots(&self.extra_skill_dirs).await,
+            SkillDirMode::ProjectRoots => {
+                load_all_skills(workspace, &self.extra_skill_dirs, self.isolate_skill_dirs, mcp_manager).await
+            }
+        }
     }
 
     fn configure_system_prompt(&mut self, environment: &BootstrapEnvironment, skills: &[SkillMetadata]) -> PromptUsage {
@@ -472,6 +529,7 @@ impl AgentBootstrap {
             false,
             self.config.compact.toon,
             &self.tool_policy,
+            self.include_skills_prompt,
         );
         let memory_prompt = prompt_cache.sections.get("memory").map(String::as_str);
         let skills_prompt = prompt_cache.sections.get("skills").map(String::as_str);
@@ -510,11 +568,19 @@ impl AgentBootstrap {
         workspace: &Path,
         skills: Vec<SkillMetadata>,
     ) -> Arc<SubagentManager> {
-        let skill_tool_enabled = self.tool_policy.allows("Skill");
+        let skill_tool_requested = self.tool_policy.allows("Skill");
+        // Direct-root hosts supply the complete skill selection; when it is
+        // empty, fail closed instead of advertising an empty `Skill` tool.
+        let skill_tool_enabled =
+            skill_tool_requested && !(self.skill_dir_mode == SkillDirMode::DirectRoots && skills.is_empty());
         info!(
             target: "aion_agent",
             skill_tool_enabled,
+            skill_tool_requested,
+            skill_dir_mode = ?self.skill_dir_mode,
+            skill_roots = self.extra_skill_dirs.len(),
             skills_loaded = skills.len(),
+            skills_prompt_enabled = self.include_skills_prompt,
             "agent bootstrap: agent tool registration",
         );
         if skill_tool_enabled {

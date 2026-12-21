@@ -27,10 +27,10 @@ mod tests {
 
     use super::*;
 
-    const TEST_BUNDLED_SKILL: &str = "p5-513-bundled-probe";
+    pub(super) const TEST_BUNDLED_SKILL: &str = "p5-513-bundled-probe";
     const TEST_BUNDLED_DESCRIPTION: &str = "bundled probe description";
 
-    fn register_test_bundled_skill() {
+    pub(super) fn register_test_bundled_skill() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             register_bundled_skill(BundledSkillDefinition {
@@ -60,7 +60,7 @@ mod tests {
         }
     }
 
-    fn dummy_provider() -> Arc<dyn LlmProvider> {
+    pub(super) fn dummy_provider() -> Arc<dyn LlmProvider> {
         Arc::new(DummyProvider)
     }
 
@@ -100,7 +100,7 @@ mod tests {
         }
     }
 
-    fn test_config() -> Config {
+    pub(super) fn test_config() -> Config {
         Config::resolve(&CliArgs {
             provider: Some("anthropic".to_string()),
             api_key: Some("sk-test".to_string()),
@@ -120,7 +120,7 @@ mod tests {
         .unwrap()
     }
 
-    fn write_skill(project_root: &std::path::Path, name: &str) {
+    pub(super) fn write_skill(project_root: &std::path::Path, name: &str) {
         let skill_dir = project_root.join(".aionrs").join("skills").join(name);
         fs::create_dir_all(&skill_dir).unwrap();
         fs::write(skill_dir.join("SKILL.md"), "---\ndescription: test skill\n---\n").unwrap();
@@ -861,5 +861,273 @@ mod mcp_resource_tool_tests {
         let visible = registry.to_tool_defs_filtered(|tool| denied.allows(tool.name()));
         assert!(!visible.iter().any(|def| def.name == "ReadMcpResource"));
         assert!(visible.iter().any(|def| def.name == "ListMcpResources"));
+    }
+}
+
+// -----------------------------------------------------------------------
+// skill_roots / skills_prompt (BUG-122 plan B, direct skills roots)
+// -----------------------------------------------------------------------
+
+#[cfg(test)]
+mod direct_skill_roots_tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use aion_config::shell::default_shell;
+    use aion_skills::bundled::{BundledSkillDefinition, register_bundled_skill};
+    use aion_skills::types::SkillSource;
+    use serde_json::json;
+
+    use crate::bootstrap::{AgentBootstrap, BootstrapEnvironment};
+    use crate::output::null_sink::NullSink;
+    use crate::tool_policy::ToolPolicy;
+
+    use super::tests::{TEST_BUNDLED_SKILL, dummy_provider, register_test_bundled_skill, test_config, write_skill};
+
+    const DIRECT_BUNDLED_PROBE: &str = "p5-1040-bundled-probe";
+
+    fn register_direct_bundled_probe() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            register_bundled_skill(BundledSkillDefinition {
+                name: DIRECT_BUNDLED_PROBE,
+                description: "bundled probe for direct roots",
+                when_to_use: None,
+                argument_hint: None,
+                allowed_tools: &[],
+                model: None,
+                disable_model_invocation: false,
+                user_invocable: true,
+                context: None,
+                agent: None,
+                files: &[],
+                content: "bundled body\n",
+            });
+        });
+    }
+
+    fn write_plain_skill(root: &std::path::Path, name: &str, description: &str, body: &str) {
+        let skill_dir = root.join(name);
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\ndescription: {description}\n---\n\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn skill_roots_load_plain_root_and_exclude_workspace_and_bundled() {
+        register_test_bundled_skill();
+        register_direct_bundled_probe();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        write_plain_skill(root.path(), "p5-1040-plain", "plain root skill", "plain root payload");
+        write_plain_skill(root.path(), "db/migrate", "nested plain skill", "nested payload");
+        // A project-root skill in the workspace must not leak into direct-root mode.
+        write_skill(workspace.path(), "p5-1040-workspace-only");
+
+        let bootstrap = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .skill_roots(vec![root.path().to_path_buf()]);
+        let skills = bootstrap.load_skills(workspace.path(), None).await;
+        let names: Vec<_> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert!(names.contains(&"p5-1040-plain"), "{names:?}");
+        assert!(names.contains(&"db:migrate"), "{names:?}");
+        assert!(
+            !names.contains(&"p5-1040-workspace-only"),
+            "workspace project skills must be excluded: {names:?}"
+        );
+        assert!(
+            !names.contains(&TEST_BUNDLED_SKILL) && !names.contains(&DIRECT_BUNDLED_PROBE),
+            "bundled skills must be excluded in direct-root mode: {names:?}"
+        );
+        assert!(
+            skills.iter().all(|skill| skill.source == SkillSource::Project),
+            "direct roots load as Project source: {skills:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_roots_build_registers_skill_tool_that_resolves_plain_root_body() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        write_plain_skill(root.path(), "p5-1040-body", "body skill", "plain root payload");
+        write_plain_skill(root.path(), "ns/nested", "nested skill", "nested payload");
+
+        let mut built = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .skill_roots(vec![root.path().to_path_buf()])
+            .build()
+            .await
+            .expect("skill_roots build should succeed");
+        let tool = built
+            .engine
+            .registry_mut()
+            .get("Skill")
+            .expect("Skill tool should be registered when direct roots yield skills");
+        let result = tool.execute(json!({"skill": "p5-1040-body"})).await;
+        assert!(
+            !result.is_error,
+            "Skill tool should resolve direct-root skill: {}",
+            result.content
+        );
+        assert!(
+            result.content.contains("plain root payload"),
+            "Skill tool should return direct-root body: {}",
+            result.content
+        );
+        let nested = tool.execute(json!({"skill": "ns:nested"})).await;
+        assert!(
+            !nested.is_error,
+            "nested direct-root skill should resolve: {}",
+            nested.content
+        );
+        assert!(nested.content.contains("nested payload"), "{}", nested.content);
+    }
+
+    #[tokio::test]
+    async fn skills_prompt_false_suppresses_reminder_but_keeps_skill_tool() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        write_plain_skill(root.path(), "p5-1040-prompt", "prompt skill", "prompt body");
+        let env = BootstrapEnvironment {
+            workspace: workspace.path().to_path_buf(),
+            resolved_shell: default_shell(),
+            memory_dir: None,
+        };
+
+        let mut suppressed = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .skill_roots(vec![root.path().to_path_buf()])
+            .skills_prompt(false);
+        let skills = suppressed.load_skills(workspace.path(), None).await;
+        let usage = suppressed.configure_system_prompt(&env, &skills);
+        assert_eq!(
+            usage.skills,
+            vec!["p5-1040-prompt".to_string()],
+            "loaded skills stay reported in prompt usage"
+        );
+        let prompt = suppressed.config.system_prompt.as_deref().expect("system prompt set");
+        assert!(
+            !prompt.contains("The following skills are available for use with the Skill tool"),
+            "suppressed prompt must not advertise the Skill tool listing"
+        );
+        assert!(
+            !prompt.contains("p5-1040-prompt"),
+            "suppressed prompt must not duplicate the host-owned skill index"
+        );
+
+        let mut defaulted = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .skill_roots(vec![root.path().to_path_buf()]);
+        let skills = defaulted.load_skills(workspace.path(), None).await;
+        defaulted.configure_system_prompt(&env, &skills);
+        let prompt = defaulted.config.system_prompt.as_deref().expect("system prompt set");
+        assert!(
+            prompt.contains("The following skills are available for use with the Skill tool"),
+            "default skills_prompt(true) must keep the aionrs skill reminder"
+        );
+        assert!(prompt.contains("p5-1040-prompt"), "{}", prompt);
+
+        let mut built = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .skill_roots(vec![root.path().to_path_buf()])
+            .skills_prompt(false)
+            .build()
+            .await
+            .expect("suppressed-prompt build should succeed");
+        let tool = built
+            .engine
+            .registry_mut()
+            .get("Skill")
+            .expect("Skill tool must stay registered when skills_prompt(false)");
+        let result = tool.execute(json!({"skill": "p5-1040-prompt"})).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("prompt body"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn skill_roots_with_no_loaded_skills_skips_skill_tool_registration() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+
+        let mut built = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .skill_roots(vec![root.path().to_path_buf(), root.path().join("missing")])
+            .build()
+            .await
+            .expect("empty direct-root build should succeed");
+        assert!(
+            built.engine.tool_names().iter().all(|name| name != "Skill"),
+            "direct-root mode with zero skills must not advertise Skill: {:?}",
+            built.engine.tool_names()
+        );
+        assert!(
+            built.engine.registry_mut().get("Skill").is_none(),
+            "direct-root mode with zero skills must not register Skill"
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_roots_with_deny_policy_still_skips_skill_tool() {
+        register_test_bundled_skill();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        write_plain_skill(root.path(), "p5-1040-denied", "denied skill", "denied body");
+
+        let mut built = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .skill_roots(vec![root.path().to_path_buf()])
+            .tool_policy(ToolPolicy::deny(["Skill"]))
+            .build()
+            .await
+            .expect("deny-policy build should succeed");
+        assert!(
+            built.engine.registry_mut().get("Skill").is_none(),
+            "tool policy deny must still suppress Skill even with direct roots"
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_roots_and_project_root_builders_share_list_and_last_call_wins() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let plain = tempfile::TempDir::new().unwrap();
+        write_plain_skill(plain.path(), "p5-1040-direct", "direct", "direct body");
+        let project = tempfile::TempDir::new().unwrap();
+        write_skill(project.path(), "p5-1040-project");
+
+        let bootstrap = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .skill_roots(vec![plain.path().to_path_buf()])
+            .extra_skill_dirs(vec![project.path().to_path_buf()]);
+        let skills = bootstrap.load_skills(workspace.path(), None).await;
+        let names: Vec<_> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert!(names.contains(&"p5-1040-project"), "{names:?}");
+        assert!(
+            !names.contains(&"p5-1040-direct"),
+            "extra_skill_dirs after skill_roots restores project-root layout: {names:?}"
+        );
+
+        let bootstrap = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .skill_roots(vec![plain.path().to_path_buf()])
+            .isolated_skill_dirs(vec![project.path().to_path_buf()]);
+        let skills = bootstrap.load_skills(workspace.path(), None).await;
+        let names: Vec<_> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert!(names.contains(&"p5-1040-project"), "{names:?}");
+        assert!(
+            !names.contains(&"p5-1040-direct"),
+            "isolated_skill_dirs after skill_roots restores project-root layout: {names:?}"
+        );
+
+        let bootstrap = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .extra_skill_dirs(vec![project.path().to_path_buf()])
+            .skill_roots(vec![plain.path().to_path_buf()]);
+        let skills = bootstrap.load_skills(workspace.path(), None).await;
+        let names: Vec<_> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert!(names.contains(&"p5-1040-direct"), "{names:?}");
+        assert!(
+            !names.contains(&"p5-1040-project"),
+            "skill_roots after extra_skill_dirs switches to direct-root layout: {names:?}"
+        );
     }
 }

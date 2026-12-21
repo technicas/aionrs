@@ -465,3 +465,114 @@ async fn tc_4_5_mcp_manager_none_returns_no_mcp_skills() {
     }
     assert!(names.contains(&"local-skill"));
 }
+
+// -----------------------------------------------------------------------
+// load_skills_from_roots: plain skills roots (no .aionrs/skills wrapping)
+// -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn load_skills_from_roots_scans_plain_root_and_nested_namespaces() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("skills-root");
+    write_skill(
+        &root,
+        "alpha/SKILL.md",
+        "---\ndescription: alpha skill\n---\n\nalpha body\n",
+    );
+    write_skill(
+        &root,
+        "db/migrate/SKILL.md",
+        "---\ndescription: migrate skill\n---\n\nmigrate body\n",
+    );
+
+    let skills = load_skills_from_roots(&[root]).await;
+    let names: Vec<_> = skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.len(), 2, "expected two plain-root skills: {names:?}");
+    assert!(names.contains(&"alpha"), "{names:?}");
+    assert!(names.contains(&"db:migrate"), "{names:?}");
+    assert!(
+        skills
+            .iter()
+            .all(|s| s.source == SkillSource::Project && s.loaded_from == LoadedFrom::Skills),
+        "plain skill roots must load as Project/Skills: {skills:?}"
+    );
+}
+
+#[tokio::test]
+async fn load_skills_from_roots_first_root_wins_name_collision_and_loads_unique_from_later_roots() {
+    let tmp = TempDir::new().unwrap();
+    let root_a = tmp.path().join("root-a");
+    let root_b = tmp.path().join("root-b");
+    write_skill(
+        &root_a,
+        "shared/SKILL.md",
+        "---\ndescription: from root a\n---\n\nbody a\n",
+    );
+    write_skill(
+        &root_b,
+        "shared/SKILL.md",
+        "---\ndescription: from root b\n---\n\nbody b\n",
+    );
+    write_skill(
+        &root_b,
+        "only-b/SKILL.md",
+        "---\ndescription: only in b\n---\n\nbody b\n",
+    );
+
+    let skills = load_skills_from_roots(&[root_a, root_b]).await;
+    let shared: Vec<_> = skills.iter().filter(|s| s.name == "shared").collect();
+    assert_eq!(shared.len(), 1, "same-named skills must be deduplicated");
+    assert_eq!(shared[0].description, "from root a", "first root must win");
+    assert!(skills.iter().any(|s| s.name == "only-b"));
+}
+
+#[tokio::test]
+async fn load_skills_from_roots_missing_or_empty_roots_yield_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let empty = tmp.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let missing = tmp.path().join("does-not-exist");
+
+    let skills = load_skills_from_roots(&[empty, missing]).await;
+    assert!(skills.is_empty(), "empty/missing roots must load nothing: {skills:?}");
+    assert!(
+        skills.iter().all(|s| s.source == SkillSource::Project),
+        "plain skill roots must never include bundled skills"
+    );
+}
+
+#[tokio::test]
+async fn load_skills_from_roots_deduplicates_repeated_root_by_canonical_path() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    write_skill(&root, "once/SKILL.md", "---\ndescription: once\n---\n\nbody\n");
+
+    let skills = load_skills_from_roots(&[root.clone(), root]).await;
+    assert_eq!(skills.len(), 1, "repeated root must not duplicate skills: {skills:?}");
+    assert_eq!(skills[0].name, "once");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn load_skills_from_roots_deduplicates_symlinked_skill_directory() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let root_a = tmp.path().join("root-a");
+    let root_b = tmp.path().join("root-b");
+    write_skill(
+        &root_a,
+        "shared/SKILL.md",
+        "---\ndescription: from target\n---\n\nbody\n",
+    );
+    fs::create_dir_all(&root_b).unwrap();
+    symlink(root_a.join("shared"), root_b.join("alias")).unwrap();
+
+    let skills = load_skills_from_roots(&[root_a, root_b]).await;
+    assert_eq!(
+        skills.len(),
+        1,
+        "same canonical path via symlink must be deduplicated: {skills:?}"
+    );
+    assert_eq!(skills[0].name, "shared");
+}

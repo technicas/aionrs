@@ -29,6 +29,8 @@ pub struct SystemPromptCache {
     pub(crate) last_shell_prompt: Option<String>,
     /// Track runtime tool authorization to keep guidance and skill reminders aligned.
     pub(crate) last_tool_policy: ToolPolicy,
+    /// Track whether the host opted out of the aionrs skills reminder section.
+    pub(crate) last_skills_prompt: bool,
 }
 
 impl SystemPromptCache {
@@ -40,6 +42,7 @@ impl SystemPromptCache {
             last_toon_enabled: false,
             last_shell_prompt: None,
             last_tool_policy: ToolPolicy::default(),
+            last_skills_prompt: true,
         }
     }
 
@@ -199,11 +202,16 @@ pub fn build_system_prompt_with_shell(
         plan_mode_active,
         toon_enabled,
         &ToolPolicy::Unrestricted,
+        true,
     )
 }
 
 /// Build the system prompt while keeping tool guidance consistent with the
 /// runtime authorization policy.
+///
+/// When `include_skills` is false the aionrs available-skills reminder section
+/// is omitted (the host owns the skill index); `tool_policy` still controls
+/// whether the `Skill` tool itself is advertised.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_system_prompt_with_shell_and_tool_policy(
     cache: &mut SystemPromptCache,
@@ -217,11 +225,16 @@ pub(crate) fn build_system_prompt_with_shell_and_tool_policy(
     plan_mode_active: bool,
     toon_enabled: bool,
     tool_policy: &ToolPolicy,
+    include_skills: bool,
 ) -> String {
     if cache.last_tool_policy != *tool_policy {
         cache.invalidate("tool_guidance");
         cache.invalidate("skills");
         cache.last_tool_policy = tool_policy.clone();
+    }
+    if cache.last_skills_prompt != include_skills {
+        cache.invalidate("skills");
+        cache.last_skills_prompt = include_skills;
     }
 
     let shell_prompt = render_shell_prompt(shell);
@@ -308,7 +321,7 @@ pub(crate) fn build_system_prompt_with_shell_and_tool_policy(
     }
 
     // Section: skills (cached, event-invalidated)
-    let visible_skills: Vec<SkillMetadata> = if tool_policy.allows("Skill") {
+    let visible_skills: Vec<SkillMetadata> = if include_skills && tool_policy.allows("Skill") {
         skills.iter().filter(|s| !s.disable_model_invocation).cloned().collect()
     } else {
         Vec::new()

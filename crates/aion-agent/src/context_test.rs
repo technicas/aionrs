@@ -842,6 +842,7 @@ mod tests {
             false,
             false,
             &policy,
+            true,
         );
 
         assert!(result.contains("File search: Glob"));
@@ -872,6 +873,7 @@ mod tests {
             false,
             false,
             &policy,
+            true,
         );
 
         // Deny leaves the rest of the tool surface intact, so the prompt must
@@ -902,6 +904,7 @@ mod tests {
             false,
             false,
             &policy,
+            true,
         );
 
         assert!(result.contains("Read files: Read"));
@@ -926,6 +929,7 @@ mod tests {
             false,
             false,
             &restricted,
+            true,
         );
         assert!(!restricted_prompt.contains("ExecCommand"));
 
@@ -941,6 +945,7 @@ mod tests {
             false,
             false,
             &ToolPolicy::Unrestricted,
+            true,
         );
         assert!(unrestricted_prompt.contains("ExecCommand"));
     }
@@ -1089,6 +1094,76 @@ mod tests {
         assert!(
             !result.contains("TOON"),
             "toon_disabled should not inject TOON format instructions"
+        );
+    }
+
+    #[test]
+    fn include_skills_false_suppresses_reminder_but_keeps_tool_guidance() {
+        let skills = vec![make_test_skill("host-owned-skill", "Host skill", false, false)];
+        let result = build_system_prompt_with_shell_and_tool_policy(
+            &mut SystemPromptCache::new(),
+            None,
+            "/tmp",
+            "test-model",
+            &default_shell(),
+            &skills,
+            None,
+            None,
+            false,
+            false,
+            &ToolPolicy::Unrestricted,
+            false,
+        );
+        assert!(
+            !result.contains("The following skills are available"),
+            "suppressed skills prompt must not advertise the aionrs skill listing"
+        );
+        assert!(!result.contains("host-owned-skill"), "{}", result);
+        assert!(
+            result.contains("ExecCommand"),
+            "tool guidance must remain when only the skills prompt is suppressed"
+        );
+    }
+
+    #[test]
+    fn changing_include_skills_invalidates_cached_skill_section() {
+        let mut cache = SystemPromptCache::new();
+        let shell = default_shell();
+        let skills = vec![make_test_skill("cached-skill", "Cached skill", false, false)];
+
+        let with_skills = build_system_prompt_with_shell_and_tool_policy(
+            &mut cache,
+            None,
+            "/tmp",
+            "test-model",
+            &shell,
+            &skills,
+            None,
+            None,
+            false,
+            false,
+            &ToolPolicy::Unrestricted,
+            true,
+        );
+        assert!(with_skills.contains("cached-skill"));
+
+        let suppressed = build_system_prompt_with_shell_and_tool_policy(
+            &mut cache,
+            None,
+            "/tmp",
+            "test-model",
+            &shell,
+            &skills,
+            None,
+            None,
+            false,
+            false,
+            &ToolPolicy::Unrestricted,
+            false,
+        );
+        assert!(
+            !suppressed.contains("cached-skill"),
+            "toggling include_skills must invalidate the cached skills section"
         );
     }
 }

@@ -200,6 +200,44 @@ A small set of skills is compiled into the binary.  Bundled skills:
   skill list is shortened to stay within token limits)
 - Cannot be overridden by a user skill with the same name
 
+## Host-Provided Skill Roots (Embedded Integrations)
+
+Embedded hosts (for example AionUI) can supply a per-session skills tree
+directly through `AgentBootstrap::skill_roots(dirs)` instead of placing links
+inside the workspace:
+
+```rust
+AgentBootstrap::new(config, &workspace, sink)
+    .skill_roots(vec![view_skills_dir]) // {view}/skills/{name}/SKILL.md
+    .skills_prompt(false)
+```
+
+Semantics of `skill_roots`:
+
+- Each root is itself a **skills root** — it directly contains
+  `{name}/SKILL.md` (nested directories are namespaced with `:`, such as
+  `db:migrate`). It is not a project root wrapping `.aionrs/skills`.
+- Discovery is isolated: user-level, project-level, legacy `commands/`, MCP,
+  and bundled skills are all excluded. Only the supplied roots are scanned.
+- Roots are scanned in order; the first root wins on a duplicate name, and
+  identical canonical paths (for example a symlink and its target) are
+  deduplicated.
+- Loaded skills use the `Project` source, so hooks declared by a skill are
+  gated by `trust_project_hooks` (disabled by default).
+- When the supplied roots yield zero skills, the `Skill` tool is not
+  registered — the agent never advertises an empty skill registry.
+- `skill_roots`, `isolated_skill_dirs`, and `extra_skill_dirs` share one root
+  list; the last builder call wins, and `skill_roots` implies isolation.
+
+`skills_prompt(false)` keeps the native `Skill` tool registered and callable
+but omits aionrs's own `<system-reminder>` skill listing from the system
+prompt. Use it when the host already injects its own skill index (for example
+into `system_prompt`), so the model sees one index rather than two.
+
+Known limitation: the `Skill` tool holds a snapshot of the roots loaded during
+bootstrap. Skills added to or removed from a root while an engine is running
+are not refreshed until the engine is rebuilt.
+
 ## Prompt Budget
 
 When the total size of all skill descriptions exceeds the prompt budget, the
