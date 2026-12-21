@@ -88,6 +88,7 @@ mod tests {
             compact: CompactConfig::default(),
             plan: PlanConfig::default(),
             subagent: Default::default(),
+            lsp: Default::default(),
             shell: ShellConfig::default(),
             file_cache: FileCacheConfig::default(),
             hooks: HooksConfig::default(),
