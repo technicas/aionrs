@@ -255,9 +255,9 @@ on a UTF-8 boundary and end with `...[truncated]`.
 | `SESSION_ID` | Current session id (when available) |
 | `TOOL_NAME` | Tool name (tool events and `permission_request`) |
 | `TOOL_INPUT` | Full tool input JSON (tool events and `permission_request`) |
-| `TOOL_INPUT_FILE_PATH` | File path (if the tool has a file_path parameter) |
-| `TOOL_INPUT_COMMAND` | Command (if the tool has a command parameter) |
-| `TOOL_INPUT_PATTERN` | Search pattern (if the tool has a pattern parameter) |
+| `TOOL_INPUT_FILE_PATH` | File path (if the tool has a `file_path` parameter: `Read`, `Write`, `Edit`, `ViewImage`) |
+| `TOOL_INPUT_COMMAND` | Shell command: reads `command` when present, otherwise `cmd` (`ExecCommand` uses `cmd`). `ApplyPatch` and other tools without these keys expose their input via `TOOL_INPUT` |
+| `TOOL_INPUT_PATTERN` | Search pattern (if the tool has a `pattern` parameter: `Grep`, `Glob`) |
 | `TOOL_OUTPUT` | Tool output or error content (`post_tool_use`, `post_tool_use_failure`) |
 | `PERMISSION_CATEGORY` | Tool category (`info`, `edit`, `exec`, …) for `permission_request` |
 | `SESSION_SOURCE` | `startup`, `resume`, `clear`, or `compact` for `session_start` |

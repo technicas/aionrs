@@ -604,7 +604,10 @@ impl HookEngine {
             if let Some(fp) = input["file_path"].as_str() {
                 insert("TOOL_INPUT_FILE_PATH", fp);
             }
-            if let Some(cmd) = input["command"].as_str() {
+            // `ExecCommand` names its command parameter `cmd`; other tools
+            // (and MCP tools) may use `command`. Prefer `command` when both
+            // are present so existing behavior is unchanged.
+            if let Some(cmd) = input["command"].as_str().or_else(|| input["cmd"].as_str()) {
                 insert("TOOL_INPUT_COMMAND", cmd);
             }
             if let Some(pattern) = input["pattern"].as_str() {

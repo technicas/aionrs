@@ -409,6 +409,32 @@ async fn successful_tool_runs_only_post_tool_use() {
     );
 }
 
+#[tokio::test]
+async fn pre_tool_use_hook_receives_exec_command_cmd_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("exec-cmd.txt");
+    let mut config = test_config();
+    config.hooks.pre_tool_use = vec![hook_for_tools(
+        "audit-exec",
+        &["ExecCommand"],
+        &write_env_marker(&marker, "TOOL_INPUT_COMMAND"),
+    )];
+    let provider = Arc::new(RecordingProvider::new(vec![
+        vec![
+            tool_use_event("call-exec", "ExecCommand", json!({ "cmd": "echo p1069-probe" })),
+            done_event(StopReason::ToolUse, 80, 30),
+        ],
+        final_text_turn("done"),
+    ]));
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(MockTool::new("ExecCommand", "exec-ok", false)));
+    let mut engine = make_engine_with_config(provider, config, registry, dir.path());
+
+    engine.run("run it", "m1").await.expect("run should complete");
+
+    assert_eq!(read_marker(&marker).as_deref(), Some("echo p1069-probe"));
+}
+
 // ---------------------------------------------------------------------------
 // permission_request (protocol approval path)
 // ---------------------------------------------------------------------------

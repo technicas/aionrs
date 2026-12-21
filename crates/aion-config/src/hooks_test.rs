@@ -1190,3 +1190,88 @@ mod later_event_tests {
         assert!(injected.ends_with("...[truncated]"));
     }
 }
+
+#[cfg(test)]
+mod tool_input_key_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn hook(name: &str) -> HookDef {
+        HookDef {
+            name: name.to_string(),
+            tool_match: Vec::new(),
+            file_match: Vec::new(),
+            matcher: None,
+            command: "exit 0".to_string(),
+            timeout_ms: 5_000,
+        }
+    }
+
+    #[test]
+    fn tool_input_command_reads_exec_command_cmd_key() {
+        let engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+        let ctx = HookContext::tool("ExecCommand", &json!({ "cmd": "echo p1069-probe" }));
+        let env = engine.build_env(HookEvent::PreToolUse, &hook("probe"), &ctx);
+        assert_eq!(
+            env.get("TOOL_INPUT_COMMAND").map(String::as_str),
+            Some("echo p1069-probe")
+        );
+        assert_eq!(env.get("TOOL_NAME").map(String::as_str), Some("ExecCommand"));
+    }
+
+    #[test]
+    fn tool_input_command_keeps_command_key_and_prefers_it() {
+        let engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+
+        let command_ctx = HookContext::tool("CustomThing", &json!({ "command": "ls -la" }));
+        let env = engine.build_env(HookEvent::PreToolUse, &hook("probe"), &command_ctx);
+        assert_eq!(env.get("TOOL_INPUT_COMMAND").map(String::as_str), Some("ls -la"));
+
+        let both_ctx = HookContext::tool("ExecCommand", &json!({ "command": "primary", "cmd": "fallback" }));
+        let env = engine.build_env(HookEvent::PreToolUse, &hook("probe"), &both_ctx);
+        assert_eq!(
+            env.get("TOOL_INPUT_COMMAND").map(String::as_str),
+            Some("primary"),
+            "`command` keeps priority when both keys are present"
+        );
+
+        let none_ctx = HookContext::tool("Read", &json!({ "file_path": "a.rs" }));
+        let env = engine.build_env(HookEvent::PreToolUse, &hook("probe"), &none_ctx);
+        assert!(!env.contains_key("TOOL_INPUT_COMMAND"));
+        assert_eq!(env.get("TOOL_INPUT_FILE_PATH").map(String::as_str), Some("a.rs"));
+    }
+
+    #[test]
+    fn non_string_cmd_key_is_ignored() {
+        let engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+        let ctx = HookContext::tool("ExecCommand", &json!({ "cmd": 42 }));
+        let env = engine.build_env(HookEvent::PreToolUse, &hook("probe"), &ctx);
+        assert!(!env.contains_key("TOOL_INPUT_COMMAND"));
+    }
+
+    #[test]
+    fn other_extracted_keys_still_match_their_tool_schemas() {
+        let engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+        let hook = hook("probe");
+
+        for tool in ["Read", "Write", "Edit", "ViewImage"] {
+            let ctx = HookContext::tool(tool, &json!({ "file_path": "src/lib.rs" }));
+            let env = engine.build_env(HookEvent::PreToolUse, &hook, &ctx);
+            assert_eq!(
+                env.get("TOOL_INPUT_FILE_PATH").map(String::as_str),
+                Some("src/lib.rs"),
+                "{tool} file_path extraction"
+            );
+        }
+        for tool in ["Grep", "Glob"] {
+            let ctx = HookContext::tool(tool, &json!({ "pattern": "fn main" }));
+            let env = engine.build_env(HookEvent::PreToolUse, &hook, &ctx);
+            assert_eq!(
+                env.get("TOOL_INPUT_PATTERN").map(String::as_str),
+                Some("fn main"),
+                "{tool} pattern extraction"
+            );
+        }
+    }
+}
