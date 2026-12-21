@@ -26,6 +26,20 @@ pub struct SubagentConfig {
     /// Range: 1..=128.
     #[serde(default = "default_max_total")]
     pub max_total: usize,
+
+    /// Notify the parent agent when a background sub-agent reaches a terminal
+    /// `completed` or `failed` state. The notice is injected into the parent
+    /// conversation at the next turn boundary (or the start of the next run)
+    /// unless the parent already observed the result through a lifecycle tool.
+    /// Default true.
+    #[serde(default = "default_notify_parent")]
+    pub notify_parent: bool,
+
+    /// Maximum characters of the result or error excerpt included in a
+    /// completion notice. Range: 0..=4000 (0 omits the excerpt). The rendered
+    /// notice message is additionally capped at 4 KiB in total.
+    #[serde(default = "default_notify_excerpt_chars")]
+    pub notify_excerpt_chars: usize,
 }
 
 impl Default for SubagentConfig {
@@ -35,6 +49,8 @@ impl Default for SubagentConfig {
             max_turns: default_max_turns(),
             max_output_tokens: default_max_output_tokens(),
             max_total: default_max_total(),
+            notify_parent: default_notify_parent(),
+            notify_excerpt_chars: default_notify_excerpt_chars(),
         }
     }
 }
@@ -48,6 +64,8 @@ impl SubagentConfig {
     pub const MAX_MAX_OUTPUT_TOKENS: u32 = 32768;
     pub const MIN_MAX_TOTAL: usize = 1;
     pub const MAX_MAX_TOTAL: usize = 128;
+    pub const MIN_NOTIFY_EXCERPT_CHARS: usize = 0;
+    pub const MAX_NOTIFY_EXCERPT_CHARS: usize = 4000;
 
     /// Clamp every field into its supported range, logging a warning for each
     /// value that had to be adjusted.
@@ -94,6 +112,18 @@ impl SubagentConfig {
             );
             self.max_total = self.max_total.clamp(Self::MIN_MAX_TOTAL, Self::MAX_MAX_TOTAL);
         }
+        if !(Self::MIN_NOTIFY_EXCERPT_CHARS..=Self::MAX_NOTIFY_EXCERPT_CHARS).contains(&self.notify_excerpt_chars) {
+            tracing::warn!(
+                target: "aion_config",
+                configured = self.notify_excerpt_chars,
+                min = Self::MIN_NOTIFY_EXCERPT_CHARS,
+                max = Self::MAX_NOTIFY_EXCERPT_CHARS,
+                "[subagent] notify_excerpt_chars out of range; clamped"
+            );
+            self.notify_excerpt_chars = self
+                .notify_excerpt_chars
+                .clamp(Self::MIN_NOTIFY_EXCERPT_CHARS, Self::MAX_NOTIFY_EXCERPT_CHARS);
+        }
         self
     }
 }
@@ -112,6 +142,14 @@ fn default_max_output_tokens() -> u32 {
 
 fn default_max_total() -> usize {
     32
+}
+
+fn default_notify_parent() -> bool {
+    true
+}
+
+fn default_notify_excerpt_chars() -> usize {
+    1000
 }
 
 /// Effective sub-agent limits consumed by the runtime.

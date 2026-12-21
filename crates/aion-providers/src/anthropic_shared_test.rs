@@ -1005,4 +1005,52 @@ mod tests {
         let any_image = content.iter().any(|b| b["type"] == "image");
         assert!(!any_image, "no image block should be emitted for invalid data URI");
     }
+    #[test]
+    fn test_synthetic_user_notification_after_tool_result_merges_and_projects() {
+        let messages = vec![
+            Message::new(Role::User, vec![ContentBlock::Text { text: "task".into() }]),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "call_1".into(),
+                    name: "Spawn".into(),
+                    input: json!({"tasks": []}),
+                    extra: None,
+                }],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".into(),
+                    content: "Started subagent sa_1".into(),
+                    is_error: false,
+                }],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "[Background subagent notifications - automatic notices, not user requests]\n- worker (sa_1): completed".into(),
+                }],
+            ),
+        ];
+        let result = build_messages(&messages, &anthropic_compat());
+        assert_eq!(result.len(), 3, "consecutive user messages must merge: {result:?}");
+        assert_eq!(result[0]["role"], "user");
+        assert_eq!(result[1]["role"], "assistant");
+        assert_eq!(result[2]["role"], "user");
+        let content = result[2]["content"].as_array().unwrap();
+        assert!(
+            content
+                .iter()
+                .any(|block| block["type"] == "tool_result" && block["tool_use_id"] == "call_1"),
+            "tool result block must be preserved: {content:?}"
+        );
+        assert!(
+            content.iter().any(|block| block["type"] == "text"
+                && block["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("worker (sa_1): completed"))),
+            "synthetic user notification must stay attached after the tool result: {content:?}"
+        );
+    }
 }

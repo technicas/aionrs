@@ -15,6 +15,7 @@ use crate::spawner::{AgentSpawner, SubAgentConfig};
 use crate::tool_policy::ToolPolicy;
 
 use super::manager::SubagentManager;
+use super::notifier::SubagentNotifier;
 
 /// One scripted provider response used by `ScriptedProvider`.
 #[derive(Debug, Clone)]
@@ -267,6 +268,7 @@ pub(crate) struct Fixture {
     pub(crate) provider: Arc<ScriptedProvider>,
     pub(crate) spawner: Arc<AgentSpawner>,
     pub(crate) manager: Arc<SubagentManager>,
+    pub(crate) notifier: Arc<SubagentNotifier>,
     pub(crate) sink: Arc<RecordingSink>,
     pub(crate) _workspace: tempfile::TempDir,
 }
@@ -275,17 +277,23 @@ pub(crate) fn fixture(scripts: Vec<Script>, config: Config) -> Fixture {
     let workspace = tempfile::tempdir().expect("tempdir");
     let provider = Arc::new(ScriptedProvider::new(scripts));
     let sink = Arc::new(RecordingSink::default());
+    let notifier = Arc::new(SubagentNotifier::from_settings(&config.subagent));
     let spawner = Arc::new(AgentSpawner::new(
         provider.clone(),
         config,
         workspace.path().to_path_buf(),
         ToolPolicy::Unrestricted,
     ));
-    let manager = Arc::new(SubagentManager::new(spawner.clone(), sink.clone()));
+    let manager = Arc::new(SubagentManager::new_with_notifier(
+        spawner.clone(),
+        sink.clone(),
+        Arc::clone(&notifier),
+    ));
     Fixture {
         provider,
         spawner,
         manager,
+        notifier,
         sink,
         _workspace: workspace,
     }

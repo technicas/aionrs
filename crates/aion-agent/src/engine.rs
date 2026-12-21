@@ -25,6 +25,7 @@ use crate::plan::state::PlanState;
 use crate::plan::tools::EXIT_PLAN_MODE_TOOL_NAME;
 use crate::session::{Session, SessionManager};
 use crate::stream::StreamOutcome;
+use crate::subagent::SubagentNotifier;
 use crate::tool_call::{
     DEFAULT_MAX_TOOL_CALL_FAILURE, DEFAULT_MAX_TOOL_CALL_MALFORMED, DeniedToolCall, ToolCallDenialReason,
     ToolCallFailureFingerprint, ToolCallMalformedFingerprint, merge_tool_results, tool_call_failure_fingerprint,
@@ -151,6 +152,9 @@ pub struct AgentEngine {
     protocol_writer: Option<Arc<dyn ProtocolEmitter>>,
     /// Optional cooperative cancellation flag (used by background sub-agents).
     cancel_flag: Option<Arc<CancelFlag>>,
+    /// Optional queue of background sub-agent completion notices injected at
+    /// the start of a run and before every model turn.
+    subagent_notifier: Option<Arc<SubagentNotifier>>,
 
     // Compaction and plan-mode state.
     /// Static compaction thresholds, flags, and sizing configuration.
@@ -263,6 +267,7 @@ impl AgentEngine {
             plan_directory,
             protocol_writer: None,
             cancel_flag: None,
+            subagent_notifier: None,
             compact_config,
             compact_state: CompactState::new(),
             context_state: ContextState::default(),
@@ -370,6 +375,7 @@ impl AgentEngine {
             plan_directory,
             protocol_writer: None,
             cancel_flag: None,
+            subagent_notifier: None,
             compact_config,
             compact_state,
             context_state,
@@ -468,6 +474,40 @@ impl AgentEngine {
     /// [`AgentError::Interrupted`] when it is set.
     pub fn set_cancel_flag(&mut self, flag: Arc<CancelFlag>) {
         self.cancel_flag = Some(flag);
+    }
+
+    /// Attach the background sub-agent completion notifier shared with the
+    /// sub-agent runtime. Pending notices are drained into synthetic user
+    /// messages at the start of a run and before every model turn.
+    pub(crate) fn set_subagent_notifier(&mut self, notifier: Arc<SubagentNotifier>) {
+        self.subagent_notifier = Some(notifier);
+    }
+
+    fn drain_subagent_notice_message(&mut self) -> Option<String> {
+        self.subagent_notifier.as_ref()?.drain_message()
+    }
+
+    /// Prepend pending completion notices to the first user message of a run.
+    fn inject_subagent_notices_at_run_start(&mut self, content_blocks: &mut Vec<ContentBlock>) {
+        if let Some(text) = self.drain_subagent_notice_message() {
+            content_blocks.insert(0, ContentBlock::Text { text });
+            info!(target: "aion_agent", "injected background subagent notifications at run start");
+        }
+    }
+
+    /// Append pending completion notices as a synthetic user message at a turn
+    /// boundary so the next model call observes them without interrupting the
+    /// current stream or tool round.
+    fn inject_subagent_notices_at_boundary(&mut self) {
+        let Some(text) = self.drain_subagent_notice_message() else {
+            return;
+        };
+        let blocks = vec![ContentBlock::Text { text }];
+        let added_tokens = estimate_content_tokens(&blocks);
+        self.push_history(Role::User, blocks);
+        self.record_local_context_addition(added_tokens);
+        self.save_session();
+        info!(target: "aion_agent", "injected background subagent notifications at turn boundary");
     }
 
     pub fn clear_cancel_flag(&mut self) {
@@ -594,6 +634,7 @@ impl AgentEngine {
                 .unwrap_or_else(|| Uuid::now_v7().to_string()),
         );
         self.apply_user_prompt_hooks(&mut content_blocks).await?;
+        self.inject_subagent_notices_at_run_start(&mut content_blocks);
         self.output.emit_stream_start(msg_id);
 
         let user_tokens = estimate_content_tokens(&content_blocks);
@@ -611,6 +652,7 @@ impl AgentEngine {
                 self.save_session();
                 return Err(AgentError::Interrupted);
             }
+            self.inject_subagent_notices_at_boundary();
             if let Some(limit) = guards.turn_budget_reached() {
                 self.save_session();
                 let message = format!(

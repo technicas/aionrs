@@ -445,6 +445,7 @@ fn limits_are_clamped_when_config_is_out_of_range() {
         max_turns: 5000,
         max_output_tokens: 1,
         max_total: 0,
+        ..Default::default()
     };
     let fx = fixture(vec![], config);
     let limits = fx.manager.limits();
@@ -665,5 +666,204 @@ async fn interrupt_discards_queued_messages_so_resume_runs_only_resume_message()
         "stale queued message leaked into the resume run: {second}"
     );
 
+    fx.manager.close_all_and_wait().await;
+}
+
+// ---------------------------------------------------------------------------
+// Completion notifications (REQ-049 phase 2a)
+// ---------------------------------------------------------------------------
+
+async fn wait_for_notice_count(notifier: &super::super::notifier::SubagentNotifier, expected: usize) {
+    for _ in 0..400 {
+        if notifier.pending_len() >= expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "expected at least {expected} queued notice(s), got {}",
+        notifier.pending_len()
+    );
+}
+
+async fn wait_for_entry_status(manager: &SubagentManager, id: &str, status: SubagentStatus) {
+    for _ in 0..400 {
+        if manager.get_entry(id).expect("entry").status() == status {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("entry {id} never reached {status}");
+}
+
+#[tokio::test]
+async fn completed_subagent_queues_notice_with_result_and_metadata() {
+    let fx = fixture(vec![Script::Text("the result payload".to_string())], test_config());
+    let snapshot = fx
+        .manager
+        .start_background(task("worker", "do work"), Some("call_spawn".to_string()))
+        .unwrap();
+    wait_for_notice_count(&fx.notifier, 1).await;
+
+    let message = fx.notifier.drain_message().expect("completion notice");
+    assert!(message.contains("worker"), "{message}");
+    assert!(message.contains(&snapshot.id), "{message}");
+    assert!(message.contains("completed"), "{message}");
+    assert!(message.contains("turns=1"), "{message}");
+    assert!(message.contains("tokens=10 in / 5 out"), "{message}");
+    assert!(message.contains("result: the result payload"), "{message}");
+    assert!(message.contains("automatic notices, not user requests"), "{message}");
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn failed_subagent_queues_failed_notice_with_error_excerpt() {
+    let fx = fixture(vec![Script::Error("upstream boom".to_string())], test_config());
+    let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
+    wait_for_notice_count(&fx.notifier, 1).await;
+
+    let message = fx.notifier.drain_message().expect("failure notice");
+    assert!(message.contains("worker"), "{message}");
+    assert!(message.contains(&snapshot.id), "{message}");
+    assert!(message.contains("failed"), "{message}");
+    assert!(message.contains("error:"), "{message}");
+    assert!(message.contains("upstream boom"), "{message}");
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn wait_acks_completed_notice_so_it_is_not_delivered_twice() {
+    let fx = fixture(vec![Script::Text("done".to_string())], test_config());
+    let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+
+    assert_eq!(fx.notifier.pending_len(), 0, "WaitAgent must ack the terminal run");
+    assert!(fx.notifier.drain_message().is_none());
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn list_acks_terminal_notice() {
+    let fx = fixture(vec![Script::Text("done".to_string())], test_config());
+    let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
+    wait_for_entry_status(&fx.manager, &snapshot.id, SubagentStatus::Completed).await;
+    wait_for_notice_count(&fx.notifier, 1).await;
+
+    let listed = fx.manager.list(false);
+    assert_eq!(listed[0].status, SubagentStatus::Completed);
+    assert_eq!(fx.notifier.pending_len(), 0, "ListAgents must ack terminal entries");
+    assert!(fx.notifier.drain_message().is_none());
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn interrupted_run_does_not_notify_and_resumed_run_gets_new_run_seq() {
+    let fx = fixture(
+        vec![Script::Block, Script::Text("after resume".to_string())],
+        test_config(),
+    );
+    let snapshot = fx.manager.start_background(task("worker", "long task"), None).unwrap();
+    wait_for_requests(&fx.provider, 1).await;
+    assert_eq!(
+        fx.manager.interrupt(&snapshot.id).await.unwrap(),
+        InterruptOutcome::Interrupted
+    );
+    assert_eq!(fx.notifier.pending_len(), 0, "interrupted runs must not notify");
+    assert!(fx.notifier.drain_message().is_none());
+
+    assert_eq!(
+        fx.manager.resume(&snapshot.id, Some("continue")).unwrap(),
+        ResumeOutcome::Resumed
+    );
+    wait_for_notice_count(&fx.notifier, 1).await;
+    let notices = fx.notifier.drain();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].run_seq, 2, "resumed run must use a new run_seq");
+    assert_eq!(notices[0].excerpt, "after resume");
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn close_acks_queued_completion_notice() {
+    let fx = fixture(vec![Script::Text("done".to_string())], test_config());
+    let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
+    wait_for_entry_status(&fx.manager, &snapshot.id, SubagentStatus::Completed).await;
+    wait_for_notice_count(&fx.notifier, 1).await;
+
+    fx.manager.close(&snapshot.id).await.unwrap();
+    assert_eq!(fx.notifier.pending_len(), 0, "CloseAgent must ack the observed run");
+    assert!(fx.notifier.drain_message().is_none());
+}
+
+#[tokio::test]
+async fn send_message_to_completed_starts_new_run_and_drops_stale_notice() {
+    let fx = fixture(
+        vec![
+            Script::Text("first answer".to_string()),
+            Script::Text("second answer".to_string()),
+        ],
+        test_config(),
+    );
+    let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
+    wait_for_entry_status(&fx.manager, &snapshot.id, SubagentStatus::Completed).await;
+    wait_for_notice_count(&fx.notifier, 1).await;
+
+    assert_eq!(
+        fx.manager.send_message(&snapshot.id, "one more").unwrap(),
+        SendOutcome::Resumed
+    );
+    assert_eq!(fx.notifier.pending_len(), 0, "starting a new run acks the old run");
+    wait_for_notice_count(&fx.notifier, 1).await;
+    let notices = fx.notifier.drain();
+    assert_eq!(notices.len(), 1, "only the new run may notify");
+    assert_eq!(notices[0].run_seq, 2);
+    assert_eq!(notices[0].excerpt, "second answer");
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn notify_parent_false_suppresses_notices() {
+    let mut config = test_config();
+    config.subagent.notify_parent = false;
+    let fx = fixture(vec![Script::Text("done".to_string())], config);
+    let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
+    wait_for_entry_status(&fx.manager, &snapshot.id, SubagentStatus::Completed).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert_eq!(fx.notifier.pending_len(), 0);
+    assert!(fx.notifier.drain_message().is_none());
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn close_all_and_interrupt_leave_no_queued_notices() {
+    let fx = fixture(vec![Script::Block], test_config());
+    let snapshot = fx.manager.start_background(task("worker", "long task"), None).unwrap();
+    wait_for_requests(&fx.provider, 1).await;
+    fx.manager.close_all_and_wait().await;
+    assert_eq!(fx.notifier.pending_len(), 0);
+    assert!(fx.notifier.drain_message().is_none());
+
+    let fx = fixture(vec![Script::Block], test_config());
+    let snapshot2 = fx
+        .manager
+        .start_background(task("worker-2", "long task"), None)
+        .unwrap();
+    wait_for_requests(&fx.provider, 1).await;
+    assert_eq!(
+        fx.manager.interrupt(&snapshot2.id).await.unwrap(),
+        InterruptOutcome::Interrupted
+    );
+    assert!(fx.notifier.drain_message().is_none());
+    let _ = snapshot;
     fx.manager.close_all_and_wait().await;
 }

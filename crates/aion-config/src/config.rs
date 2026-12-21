@@ -1150,6 +1150,8 @@ max_sessions = 20                # auto-cleanup oldest
 # max_turns = 200                # default model turns per sub-agent run (1-1000)
 # max_output_tokens = 4096       # default output token limit per response (256-32768)
 # max_total = 32                 # retained sub-agent entries per session, excluding closed (1-128)
+# notify_parent = true           # notify the parent when a background sub-agent completes or fails
+# notify_excerpt_chars = 1000    # max result/error excerpt chars per notice (0-4000; message capped at 4 KiB)
 
 # hook system: run shell commands at lifecycle events
 # Events: pre_tool_use, post_tool_use, post_tool_use_failure, stop,

@@ -139,4 +139,65 @@ mod tests {
 
         assert_eq!(body["input"], json!([]));
     }
+    #[test]
+    fn projects_synthetic_user_notification_after_tool_result() {
+        let messages = vec![
+            Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "task".into(),
+                }],
+            ),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "call_1".to_string(),
+                    name: "Spawn".to_string(),
+                    input: json!({"tasks": []}),
+                    extra: None,
+                }],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: "Started subagent sa_1".to_string(),
+                    is_error: false,
+                }],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "[Background subagent notifications - automatic notices, not user requests]\n- worker (sa_1): completed"
+                        .to_string(),
+                }],
+            ),
+        ];
+
+        let body =
+            OpenAiResponsesProjector::project(&request(messages, Vec::new()), &ProviderCompat::openai_defaults())
+                .expect("Responses body should project");
+        let input = body["input"].as_array().expect("input array");
+        let has_output = input.iter().any(|item| {
+            item["type"] == "function_call_output"
+                && item["call_id"] == "call_1"
+                && item["output"]
+                    .as_str()
+                    .is_some_and(|output| output.contains("Started subagent sa_1"))
+        });
+        assert!(has_output, "tool output must project: {input:?}");
+        let texts: Vec<&str> = input
+            .iter()
+            .filter_map(|item| {
+                item.get("content")
+                    .and_then(|content| content.as_array())
+                    .and_then(|blocks| blocks.iter().find_map(|block| block["text"].as_str()))
+            })
+            .collect();
+        let notification = texts
+            .iter()
+            .find(|text| text.contains("worker (sa_1): completed"))
+            .unwrap_or_else(|| panic!("notification input text missing: {input:?}"));
+        assert!(notification.contains("not user requests"), "{notification}");
+    }
 }

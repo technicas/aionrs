@@ -35,9 +35,38 @@ Sub-agents are session-scoped and in-process. They are distinct from team member
   - `CloseAgent { id }` — interrupt, release engine/buffers, and free the
     concurrency and retention slots (idempotent)
 
-Background completion does **not** notify the parent turn: the parent polls
-with `WaitAgent` or `ListAgents`. Sub-agent internal tool steps are not nested
-into the parent stream; only lifecycle updates and the final result are exposed.
+Background completion notifies the parent automatically: when a background
+sub-agent reaches `completed` or `failed`, a compact notice (name, id, status,
+turns, token usage, elapsed time, and a truncated result/error excerpt) is
+queued immediately at the terminal transition. The parent model sees pending
+notices before its next model turn while the current run is still active, or
+at the start of its next run (for example the next user message) if the run had
+already finished. Injection appends a synthetic `user` message that clearly
+states it is an automatic notice, not a user request; it never interrupts the
+current stream or tool round and never starts a new turn by itself.
+
+Notification rules:
+
+- Only `completed` and `failed` runs notify; `interrupted` and `closed` do not.
+- `WaitAgent` and `ListAgents` acknowledge terminal entries they return, and
+  `InterruptAgent`, `CloseAgent`, and starting a new run with
+  `SendMessage`/`ResumeAgent` acknowledge the observed run. Acknowledged
+  results are not repeated as notifications.
+- `SendMessage`/`ResumeAgent` start a new run version of the sub-agent; its
+  terminal state notifies again.
+- The queue holds at most 16 undelivered notices (the oldest is dropped with a
+  warning). Each excerpt is capped at `notify_excerpt_chars` characters and
+  each rendered notice message at 4 KiB.
+- `notify_parent = false` disables notice generation and leaves the parent
+  prompt unchanged.
+- Sub-agent internal tool steps are not nested into the parent stream; only
+  lifecycle updates, completion notices, and the final result are exposed.
+
+Known limitations: sub-agent state, results, and queued notices live only in
+memory — rebuilding the engine/session drops undelivered notices. An idle
+parent turn is not woken automatically; notices wait for the next user message
+or run start (IM channel sessions therefore deliver them with the next message
+or final answer).
 
 ### Lifecycle states
 
@@ -53,6 +82,8 @@ be resumed; `CloseAgent` is permanent.
 | `max_turns` | 200 | 1–1000 | Default per-sub-agent run turn limit (override per task, ≤ config) |
 | `max_output_tokens` | 4096 | 256–32768 | Default per-response output token limit (override per task, ≤ config) |
 | `max_total` | 32 | 1–128 | Non-closed entries retained per session (running/completed/failed/interrupted; closed excluded) |
+| `notify_parent` | `true` | `true` / `false` | Queue a completion notice for the parent when a background sub-agent finishes (`completed` or `failed`) |
+| `notify_excerpt_chars` | 1000 | 0–4000 | Maximum result/error excerpt characters per notice (0 omits the excerpt) |
 
 ### Configuration
 
@@ -67,6 +98,8 @@ max_parallel = 5
 max_turns = 200
 max_output_tokens = 4096
 max_total = 32
+notify_parent = true
+notify_excerpt_chars = 1000
 ```
 
 Exceeding `max_parallel` or `max_total` returns an explicit error and starts

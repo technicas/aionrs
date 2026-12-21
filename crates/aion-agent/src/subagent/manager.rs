@@ -11,6 +11,7 @@ use crate::cancel::CancelFlag;
 use crate::output::OutputSink;
 use crate::spawner::{AgentSpawner, SubAgentConfig};
 
+use super::notifier::SubagentNotifier;
 use super::runtime::{next_run_msg_id, run_driver};
 use super::state::{SendDecision, SubagentCommand, SubagentEntry, SubagentSnapshot, text_blocks};
 
@@ -68,17 +69,29 @@ pub struct SubagentManager {
     output: Arc<dyn OutputSink>,
     entries: Mutex<HashMap<String, Arc<SubagentEntry>>>,
     updates: Arc<watch::Sender<u64>>,
+    notifier: Arc<SubagentNotifier>,
     next_order: AtomicU64,
 }
 
 impl SubagentManager {
     pub fn new(spawner: Arc<AgentSpawner>, output: Arc<dyn OutputSink>) -> Self {
+        let notifier = Arc::new(SubagentNotifier::from_settings(&SubagentSettings::default()));
+        Self::new_with_notifier(spawner, output, notifier)
+    }
+
+    /// Create a manager sharing `notifier` with the parent agent engine.
+    pub(crate) fn new_with_notifier(
+        spawner: Arc<AgentSpawner>,
+        output: Arc<dyn OutputSink>,
+        notifier: Arc<SubagentNotifier>,
+    ) -> Self {
         let (updates, _rx) = watch::channel(0u64);
         Self {
             spawner,
             output,
             entries: Mutex::new(HashMap::new()),
             updates: Arc::new(updates),
+            notifier,
             next_order: AtomicU64::new(0),
         }
     }
@@ -166,6 +179,7 @@ impl SubagentManager {
                 Arc::clone(&cancel),
                 cmd_tx.clone(),
                 Arc::clone(&self.updates),
+                Arc::clone(&self.notifier),
             ));
             let engine = self
                 .spawner
@@ -189,6 +203,7 @@ impl SubagentManager {
             };
             if cmd_tx.send(initial).is_err() {
                 entry.finish_failed("failed to start subagent driver".to_string());
+                self.notifier.ack(&id, entry.run_seq());
                 tracing::error!(target: "aion_agent", subagent_id = %id, "failed to start subagent driver");
             }
             snapshots.push(entry.snapshot());
@@ -207,7 +222,15 @@ impl SubagentManager {
             .cloned()
             .collect();
         list.sort_by_key(|entry| entry.order);
-        list.iter().map(|entry| entry.snapshot()).collect()
+        let mut snapshots = Vec::with_capacity(list.len());
+        for entry in &list {
+            let (snapshot, run_seq) = entry.snapshot_with_seq();
+            if snapshot.status.is_terminal() {
+                self.notifier.ack(&entry.id, run_seq);
+            }
+            snapshots.push(snapshot);
+        }
+        snapshots
     }
 
     /// Deliver a message to a sub-agent.
@@ -221,6 +244,8 @@ impl SubagentManager {
             SendDecision::Closed => Err(format!("Subagent {id} is closed and cannot accept messages")),
             SendDecision::Queued => Ok(SendOutcome::Queued),
             SendDecision::Start(message) => {
+                let new_seq = entry.run_seq();
+                self.notifier.ack(&entry.id, new_seq.saturating_sub(1));
                 self.send_run(&entry, message)?;
                 Ok(SendOutcome::Resumed)
             }
@@ -238,6 +263,8 @@ impl SubagentManager {
             None => DEFAULT_RESUME_PROMPT.to_string(),
         };
         entry.prepare_resume()?;
+        let new_seq = entry.run_seq();
+        self.notifier.ack(&entry.id, new_seq.saturating_sub(1));
         self.send_run(&entry, message)?;
         Ok(ResumeOutcome::Resumed)
     }
@@ -285,16 +312,20 @@ impl SubagentManager {
         loop {
             let snapshots: Vec<SubagentSnapshot> = targets.iter().map(|entry| entry.snapshot()).collect();
             if snapshots.iter().all(|snapshot| snapshot.status.is_terminal()) {
+                self.ack_terminal(&targets);
                 return Ok(snapshots);
             }
             if tokio::time::Instant::now() >= deadline {
+                self.ack_terminal(&targets);
                 return Ok(snapshots);
             }
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {}
                 changed = rx.changed() => {
                     if changed.is_err() {
-                        return Ok(targets.iter().map(|entry| entry.snapshot()).collect());
+                        let snapshots: Vec<SubagentSnapshot> = targets.iter().map(|entry| entry.snapshot()).collect();
+                        self.ack_terminal(&targets);
+                        return Ok(snapshots);
                     }
                 }
             }
@@ -304,7 +335,9 @@ impl SubagentManager {
     /// Request cooperative interruption of a running sub-agent.
     pub async fn interrupt(&self, id: &str) -> Result<InterruptOutcome, String> {
         let entry = self.get_entry(id)?;
-        let status = entry.status();
+        let (snapshot, run_seq) = entry.snapshot_with_seq();
+        let status = snapshot.status;
+        self.notifier.ack(id, run_seq);
         if status != SubagentStatus::Running {
             return Ok(InterruptOutcome::Was(status));
         }
@@ -330,7 +363,9 @@ impl SubagentManager {
     /// non-error no-op.
     pub async fn close(&self, id: &str) -> Result<CloseOutcome, String> {
         let entry = self.get_entry(id)?;
-        let prior = entry.status();
+        let (snapshot, run_seq) = entry.snapshot_with_seq();
+        self.notifier.ack(&entry.id, run_seq);
+        let prior = snapshot.status;
         if prior == SubagentStatus::Closed {
             return Ok(CloseOutcome::AlreadyClosed);
         }
@@ -348,6 +383,7 @@ impl SubagentManager {
             if entry.status() == SubagentStatus::Closed {
                 continue;
             }
+            self.notifier.ack(&entry.id, entry.run_seq());
             self.signal_close(&entry);
         }
     }
@@ -359,12 +395,24 @@ impl SubagentManager {
             if entry.status() == SubagentStatus::Closed {
                 continue;
             }
+            self.notifier.ack(&entry.id, entry.run_seq());
             self.signal_close(entry);
         }
         for entry in &entries {
             self.join_driver(entry).await;
             if entry.ensure_closed() {
                 self.output.emit_subagent_update(&entry.update_event());
+            }
+        }
+    }
+
+    /// Acknowledge every target whose current run is already terminal, using
+    /// the run version captured together with the observed snapshot.
+    fn ack_terminal(&self, targets: &[Arc<SubagentEntry>]) {
+        for entry in targets {
+            let (snapshot, run_seq) = entry.snapshot_with_seq();
+            if snapshot.status.is_terminal() {
+                self.notifier.ack(&entry.id, run_seq);
             }
         }
     }
@@ -394,6 +442,7 @@ impl SubagentManager {
         };
         if entry.cmd_tx.send(command).is_err() {
             entry.finish_failed("subagent driver is not running".to_string());
+            self.notifier.ack(&entry.id, entry.run_seq());
             self.output.emit_subagent_update(&entry.update_event());
             return Err(format!("Subagent {} driver is not running", entry.id));
         }

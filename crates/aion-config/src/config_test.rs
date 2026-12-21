@@ -1866,6 +1866,7 @@ max_tokens_field = "max_tokens"
                 max_turns: 40,
                 max_output_tokens: 2048,
                 max_total: 12,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1886,6 +1887,7 @@ max_tokens_field = "max_tokens"
                 max_turns: 40,
                 max_output_tokens: 2048,
                 max_total: 12,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1895,6 +1897,7 @@ max_tokens_field = "max_tokens"
                 max_turns: 1000,
                 max_output_tokens: 32768,
                 max_total: 128,
+                ..Default::default()
             },
             ..Default::default()
         };

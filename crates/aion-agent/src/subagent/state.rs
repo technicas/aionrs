@@ -13,6 +13,8 @@ use crate::engine::AgentResult;
 use crate::output::SubagentUpdateEvent;
 use crate::spawner::SubAgentConfig;
 
+use super::notifier::{NoticeStatus, SubagentNotice, SubagentNotifier};
+
 /// Commands delivered to a background sub-agent driver task.
 pub(crate) enum SubagentCommand {
     /// Start a model run with the given content blocks.
@@ -56,6 +58,8 @@ struct SubagentInner {
     elapsed_ms: u64,
     active_since: Option<Instant>,
     pending_messages: VecDeque<String>,
+    /// Monotonic run version; bumped when a terminal entry starts a new run.
+    run_seq: u64,
 }
 
 /// Shared state for one session-scoped sub-agent.
@@ -71,9 +75,11 @@ pub(crate) struct SubagentEntry {
     handle: Mutex<Option<JoinHandle<()>>>,
     inner: Mutex<SubagentInner>,
     updates: Arc<watch::Sender<u64>>,
+    notifier: Arc<SubagentNotifier>,
 }
 
 impl SubagentEntry {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         id: String,
         order: u64,
@@ -82,6 +88,7 @@ impl SubagentEntry {
         cancel: Arc<CancelFlag>,
         cmd_tx: mpsc::UnboundedSender<SubagentCommand>,
         updates: Arc<watch::Sender<u64>>,
+        notifier: Arc<SubagentNotifier>,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -103,8 +110,10 @@ impl SubagentEntry {
                 elapsed_ms: 0,
                 active_since: Some(now),
                 pending_messages: VecDeque::new(),
+                run_seq: 1,
             }),
             updates,
+            notifier,
         }
     }
 
@@ -118,6 +127,18 @@ impl SubagentEntry {
 
     pub(crate) fn status(&self) -> SubagentStatus {
         self.lock_inner().status
+    }
+
+    /// Current run version of this entry.
+    pub(crate) fn run_seq(&self) -> u64 {
+        self.lock_inner().run_seq
+    }
+
+    /// Snapshot paired with the run version it was taken at, so callers can
+    /// acknowledge exactly the run they observed.
+    pub(crate) fn snapshot_with_seq(&self) -> (SubagentSnapshot, u64) {
+        let inner = self.lock_inner();
+        (self.snapshot_locked(&inner), inner.run_seq)
     }
 
     pub(crate) fn is_close_requested(&self) -> bool {
@@ -208,7 +229,11 @@ impl SubagentEntry {
         inner.result_text = Some(result.text);
         inner.error = None;
         settle_elapsed(&mut inner);
+        let notice = self.notice_locked(&inner, NoticeStatus::Completed);
         drop(inner);
+        if let Some(notice) = notice {
+            self.notifier.push(notice);
+        }
         self.notify();
         false
     }
@@ -241,7 +266,11 @@ impl SubagentEntry {
         inner.result_text = None;
         inner.error = Some(error);
         settle_elapsed(&mut inner);
+        let notice = self.notice_locked(&inner, NoticeStatus::Failed);
         drop(inner);
+        if let Some(notice) = notice {
+            self.notifier.push(notice);
+        }
         self.notify();
     }
 
@@ -322,6 +351,24 @@ impl SubagentEntry {
         }
     }
 
+    fn notice_locked(&self, inner: &SubagentInner, status: NoticeStatus) -> Option<SubagentNotice> {
+        let excerpt = match status {
+            NoticeStatus::Completed => inner.result_text.clone()?,
+            NoticeStatus::Failed => inner.error.clone()?,
+        };
+        Some(SubagentNotice {
+            subagent_id: self.id.clone(),
+            name: self.name.clone(),
+            run_seq: inner.run_seq,
+            status,
+            turns: inner.turns,
+            tokens_in: inner.usage.input_tokens,
+            tokens_out: inner.usage.output_tokens,
+            elapsed_ms: inner.elapsed_ms,
+            excerpt,
+        })
+    }
+
     /// Start a new driver run from a terminal state. Any queued messages left
     /// over from a previous run are stale and must not be replayed after the
     /// new run (BUG-177); terminal transitions already clear the queue, so
@@ -330,6 +377,7 @@ impl SubagentEntry {
     fn begin_run_locked(&self, inner: &mut SubagentInner) {
         self.cancel.reset();
         self.clear_pending_locked(inner, "run_started");
+        inner.run_seq = inner.run_seq.wrapping_add(1);
         inner.status = SubagentStatus::Running;
         inner.result_text = None;
         inner.error = None;

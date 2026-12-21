@@ -49,7 +49,7 @@ use crate::spawn_tool::SpawnTool;
 use crate::spawner::AgentSpawner;
 use crate::subagent::{
     CloseAgentTool, InterruptAgentTool, ListAgentsTool, ResumeAgentTool, SUBAGENT_TOOL_NAMES, SendMessageTool,
-    SubagentManager, WaitAgentTool,
+    SubagentManager, SubagentNotifier, WaitAgentTool,
 };
 use crate::tool_policy::ToolPolicy;
 
@@ -306,19 +306,27 @@ impl AgentBootstrap {
         let skills = self.load_skills(&environment.workspace, mcp.manager.as_deref()).await;
         let prompt_usage = self.configure_system_prompt(&environment, &skills);
 
-        let subagent_manager = self.register_agent_tools(&mut registry, &provider, &environment.workspace, skills);
+        let notifier = Arc::new(SubagentNotifier::from_settings(&self.config.subagent));
+        let subagent_manager = self.register_agent_tools(
+            &mut registry,
+            &provider,
+            &environment.workspace,
+            skills,
+            Arc::clone(&notifier),
+        );
         let plan_active_flag = self.register_plan_tools(&mut registry);
         self.register_tool_search(&mut registry);
 
         let has_mcp = mcp.has_mcp();
         let mcp_managers = mcp.managers;
-        let engine = self.into_engine(
+        let mut engine = self.into_engine(
             provider.clone(),
             registry,
             plan_active_flag,
             environment.workspace,
             prompt_usage,
         );
+        engine.set_subagent_notifier(notifier);
 
         Ok(BootstrapResult {
             engine,
@@ -567,6 +575,7 @@ impl AgentBootstrap {
         provider: &Arc<dyn LlmProvider>,
         workspace: &Path,
         skills: Vec<SkillMetadata>,
+        notifier: Arc<SubagentNotifier>,
     ) -> Arc<SubagentManager> {
         let skill_tool_requested = self.tool_policy.allows("Skill");
         // Direct-root hosts supply the complete skill selection; when it is
@@ -602,7 +611,11 @@ impl AgentBootstrap {
             self.runtime_env.clone(),
             self.tool_policy.clone(),
         ));
-        let manager = Arc::new(SubagentManager::new(Arc::clone(&spawner), Arc::clone(&self.output)));
+        let manager = Arc::new(SubagentManager::new_with_notifier(
+            Arc::clone(&spawner),
+            Arc::clone(&self.output),
+            notifier,
+        ));
         registry.register(Box::new(
             SpawnTool::new(Arc::clone(&spawner)).with_manager(Arc::clone(&manager)),
         ));

@@ -750,4 +750,40 @@ mod tests {
         assert_eq!(content.len(), 1);
         assert_eq!(content[0]["type"], "text");
     }
+    #[test]
+    fn test_synthetic_user_notification_after_tool_result_projects_as_user_message() {
+        let messages = vec![
+            Message::new(Role::User, vec![ContentBlock::Text { text: "task".into() }]),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "call_1".into(),
+                    name: "Spawn".into(),
+                    input: json!({"tasks": []}),
+                    extra: None,
+                }],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".into(),
+                    content: "Started subagent sa_1".into(),
+                    is_error: false,
+                }],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "[Background subagent notifications - automatic notices, not user requests]\n- worker (sa_1): completed".into(),
+                }],
+            ),
+        ];
+        let result = build_messages(&messages, "", &openai_compat());
+        let roles: Vec<_> = result.iter().map(|message| message["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "user"], "{result:?}");
+        assert_eq!(result[2]["tool_call_id"], "call_1");
+        let notification = result[3]["content"].as_str().expect("notification text");
+        assert!(notification.contains("worker (sa_1): completed"), "{notification}");
+        assert!(notification.contains("not user requests"), "{notification}");
+    }
 }

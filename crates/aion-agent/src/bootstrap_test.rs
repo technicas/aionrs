@@ -609,7 +609,15 @@ mod tests {
         let provider = dummy_provider();
         let mut registry = ToolRegistry::new();
 
-        bootstrap.register_agent_tools(&mut registry, &provider, Path::new("/tmp"), Vec::new());
+        bootstrap.register_agent_tools(
+            &mut registry,
+            &provider,
+            Path::new("/tmp"),
+            Vec::new(),
+            Arc::new(crate::subagent::SubagentNotifier::from_settings(
+                &bootstrap.config().subagent,
+            )),
+        );
 
         let names = registry.tool_names();
         assert!(
@@ -629,7 +637,15 @@ mod tests {
         let provider = dummy_provider();
         let mut registry = ToolRegistry::new();
 
-        bootstrap.register_agent_tools(&mut registry, &provider, Path::new("/tmp"), Vec::new());
+        bootstrap.register_agent_tools(
+            &mut registry,
+            &provider,
+            Path::new("/tmp"),
+            Vec::new(),
+            Arc::new(crate::subagent::SubagentNotifier::from_settings(
+                &bootstrap.config().subagent,
+            )),
+        );
 
         let names = registry.tool_names();
         assert!(

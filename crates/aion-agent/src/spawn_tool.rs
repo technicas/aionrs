@@ -135,7 +135,7 @@ fn build_description(limits: &SubagentLimits) -> String {
          (override per task with max_turns / max_output_tokens).\n\
          - Set run_in_background=true to start tasks asynchronously and return their ids immediately; \
          manage them with ListAgents, SendMessage, WaitAgent, InterruptAgent, ResumeAgent, and CloseAgent.\n\
-         - Background sub-agents do not notify the parent when they finish; use WaitAgent or ListAgents to check.\n\
+         - Background sub-agents notify the parent automatically when they complete or fail; use WaitAgent or ListAgents to read a result synchronously (which suppresses the duplicate notice).\n\
          - Use for independent, parallelizable tasks (e.g., searching different modules, \
          running separate analyses).\n\
          - Do NOT use for tasks that need shared state or sequential coordination.",

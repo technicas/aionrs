@@ -28,6 +28,7 @@ fn make_entry() -> (Arc<SubagentEntry>, mpsc::UnboundedReceiver<SubagentCommand>
         Arc::new(CancelFlag::new()),
         cmd_tx,
         Arc::new(updates_tx),
+        Arc::new(SubagentNotifier::new(true, 1000)),
     ));
     (entry, cmd_rx)
 }
@@ -205,4 +206,111 @@ fn messages_queued_while_resumed_run_is_running_still_drain() {
     );
     assert!(!entry.finish_success(result("queued turn", 1)));
     assert_eq!(entry.snapshot().result_text.as_deref(), Some("queued turn"));
+}
+
+// ---------------------------------------------------------------------------
+// Completion notices (REQ-049 phase 2a)
+// ---------------------------------------------------------------------------
+
+use super::super::notifier::SubagentNotifier;
+
+fn make_entry_with_notifier() -> (
+    Arc<SubagentEntry>,
+    mpsc::UnboundedReceiver<SubagentCommand>,
+    Arc<SubagentNotifier>,
+) {
+    let config = SubAgentConfig {
+        name: "worker".to_string(),
+        prompt: "task".to_string(),
+        max_turns: 5,
+        max_tokens: 1024,
+        system_prompt: None,
+    };
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (updates_tx, _) = watch::channel(0u64);
+    let notifier = Arc::new(SubagentNotifier::new(true, 1000));
+    let entry = Arc::new(SubagentEntry::new(
+        "sa_test0002".to_string(),
+        0,
+        &config,
+        None,
+        Arc::new(CancelFlag::new()),
+        cmd_tx,
+        Arc::new(updates_tx),
+        Arc::clone(&notifier),
+    ));
+    (entry, cmd_rx, notifier)
+}
+
+#[test]
+fn terminal_completion_pushes_notice_with_current_run_seq() {
+    let (entry, _rx, notifier) = make_entry_with_notifier();
+    assert_eq!(entry.run_seq(), 1);
+    assert!(!entry.finish_success(result("answered", 3)));
+
+    let notices = notifier.drain();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].subagent_id, "sa_test0002");
+    assert_eq!(notices[0].run_seq, 1);
+    assert_eq!(notices[0].excerpt, "answered");
+    assert_eq!(notices[0].turns, 3);
+    assert_eq!(notices[0].tokens_in, 10);
+    assert_eq!(notices[0].tokens_out, 5);
+}
+
+#[test]
+fn queued_continuation_does_not_push_intermediate_notice_or_bump_run_seq() {
+    let (entry, _rx, notifier) = make_entry_with_notifier();
+    assert!(matches!(
+        entry.decide_send("next turn".to_string()),
+        SendDecision::Queued
+    ));
+
+    assert!(
+        entry.finish_success(result("intermediate", 1)),
+        "queued message keeps running"
+    );
+    assert_eq!(entry.run_seq(), 1);
+    assert!(notifier.drain().is_empty(), "intermediate turn must not notify");
+
+    assert_eq!(entry.pop_pending_message().as_deref(), Some("next turn"));
+    assert!(!entry.finish_success(result("final", 1)));
+    let notices = notifier.drain();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].run_seq, 1);
+    assert_eq!(notices[0].excerpt, "final");
+}
+
+#[test]
+fn failed_terminal_pushes_failed_notice_and_interrupted_or_closed_push_none() {
+    let (entry, _rx, notifier) = make_entry_with_notifier();
+    entry.finish_failed("provider exploded".to_string());
+    let notices = notifier.drain();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].status, super::super::notifier::NoticeStatus::Failed);
+    assert_eq!(notices[0].excerpt, "provider exploded");
+
+    let (interrupted, _rx, notifier) = make_entry_with_notifier();
+    interrupted.finish_interrupted();
+    assert!(notifier.drain().is_empty(), "interrupted must not notify");
+
+    let (closed, _rx, notifier) = make_entry_with_notifier();
+    assert!(closed.finish_closed());
+    assert!(notifier.drain().is_empty(), "closed must not notify");
+}
+
+#[test]
+fn new_run_from_terminal_state_bumps_run_seq() {
+    let (entry, _rx, notifier) = make_entry_with_notifier();
+    assert!(!entry.finish_success(result("first", 1)));
+    assert_eq!(entry.run_seq(), 1);
+    let _ = notifier.drain();
+
+    assert!(matches!(entry.decide_send("again".to_string()), SendDecision::Start(_)));
+    assert_eq!(entry.run_seq(), 2);
+    assert!(!entry.finish_success(result("second", 1)));
+    let notices = notifier.drain();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].run_seq, 2);
+    assert_eq!(notices[0].excerpt, "second");
 }

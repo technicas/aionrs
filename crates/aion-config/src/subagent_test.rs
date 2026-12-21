@@ -29,6 +29,7 @@ mod tests {
             max_turns: 5000,
             max_output_tokens: 1,
             max_total: 999,
+            ..Default::default()
         }
         .clamped();
 
@@ -45,6 +46,7 @@ mod tests {
             max_turns: 50,
             max_output_tokens: 512,
             max_total: 10,
+            ..Default::default()
         };
         assert_eq!(config.clone().clamped(), config);
     }
@@ -66,5 +68,30 @@ max_total = 12
         assert_eq!(file.subagent.max_turns, 40);
         assert_eq!(file.subagent.max_output_tokens, 2048);
         assert_eq!(file.subagent.max_total, 12);
+    }
+
+    #[test]
+    fn notify_defaults_are_enabled_with_1000_char_excerpt() {
+        let config = SubagentConfig::default();
+        assert!(config.notify_parent, "notify_parent must default to true");
+        assert_eq!(config.notify_excerpt_chars, 1000);
+
+        let parsed: SubagentConfig = toml::from_str("max_parallel = 2\n").unwrap();
+        assert!(parsed.notify_parent);
+        assert_eq!(parsed.notify_excerpt_chars, 1000);
+    }
+
+    #[test]
+    fn notify_settings_parse_and_clamp() {
+        let parsed: SubagentConfig = toml::from_str("notify_parent = false\nnotify_excerpt_chars = 250\n").unwrap();
+        assert!(!parsed.notify_parent);
+        assert_eq!(parsed.notify_excerpt_chars, 250);
+
+        let clamped = SubagentConfig {
+            notify_excerpt_chars: 999_999,
+            ..Default::default()
+        }
+        .clamped();
+        assert_eq!(clamped.notify_excerpt_chars, SubagentConfig::MAX_NOTIFY_EXCERPT_CHARS);
     }
 }

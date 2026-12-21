@@ -3,6 +3,7 @@
 // ResumeAgent / CloseAgent).
 
 mod manager;
+pub(crate) mod notifier;
 mod runtime;
 mod state;
 mod tools;
@@ -11,6 +12,7 @@ pub use manager::{
     CloseOutcome, DEFAULT_RESUME_PROMPT, InterruptOutcome, MAX_MESSAGE_BYTES, ResumeOutcome, SendOutcome,
     SubagentManager,
 };
+pub(crate) use notifier::SubagentNotifier;
 pub use state::SubagentSnapshot;
 pub use tools::{
     CLOSE_AGENT_TOOL_NAME, CloseAgentTool, INTERRUPT_AGENT_TOOL_NAME, InterruptAgentTool, LIST_AGENTS_TOOL_NAME,

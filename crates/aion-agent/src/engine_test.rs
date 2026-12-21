@@ -72,6 +72,7 @@ mod tests_set_config {
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
+            subagent_notifier: None,
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: super::CompactState::new(),
             context_state: Default::default(),
@@ -455,6 +456,7 @@ mod tests_phase6 {
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
+            subagent_notifier: None,
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: super::CompactState::new(),
             context_state: Default::default(),
@@ -748,6 +750,7 @@ mod tests_compact {
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
+            subagent_notifier: None,
             compact_config,
             compact_state,
             context_state: Default::default(),
@@ -1630,6 +1633,7 @@ mod tests_plan_mode {
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
+            subagent_notifier: None,
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: CompactState::new(),
             context_state: Default::default(),
@@ -1857,6 +1861,7 @@ mod tests_handle_command {
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
+            subagent_notifier: None,
             compact_config: CompactConfig::default(),
             compact_state: CompactState::new(),
             context_state: Default::default(),
@@ -2906,6 +2911,7 @@ mod tests_tool_policy_enforcement {
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
+            subagent_notifier: None,
             compact_config: Default::default(),
             compact_state: CompactState::new(),
             context_state: Default::default(),
@@ -3976,5 +3982,461 @@ mod subagent_cancel_tests {
         let result = engine.run("continue", "m2").await.unwrap();
         assert_eq!(result.text, "continued");
         assert_eq!(result.usage.input_tokens, 7);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background sub-agent completion notifications (REQ-049 phase 2a)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod subagent_notification_tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+
+    use aion_config::config::{CliArgs, Config};
+    use aion_providers::error::ProviderError;
+    use aion_providers::provider::LlmProvider;
+    use aion_tools::Tool;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::llm::{LlmEvent, LlmRequest};
+    use aion_types::message::{ContentBlock, Role, StopReason, TokenUsage};
+    use aion_types::tool::{JsonSchema, ToolResult};
+    use tokio::sync::mpsc;
+
+    use super::super::AgentEngine;
+    use crate::output::OutputSink;
+    use crate::session::SessionManager;
+    use crate::subagent::notifier::{NoticeStatus, SubagentNotice, SubagentNotifier};
+
+    struct NullOutput;
+    impl OutputSink for NullOutput {
+        fn emit_text_delta(&self, _: &str, _: &str) {}
+        fn emit_thinking(&self, _: &str, _: &str) {}
+        fn emit_tool_call(&self, _: &str, _: &str, _: &str) {}
+        fn emit_tool_result(&self, _: &str, _: &str, _: bool, _: &str) {}
+        fn emit_stream_start(&self, _: &str) {}
+        fn emit_stream_end(&self, _: &str, _: usize, _: u64, _: u64, _: u64, _: u64) {}
+        fn emit_error(&self, _: &str) {}
+        fn emit_info(&self, _: &str) {}
+    }
+
+    enum Step {
+        ToolUse { id: &'static str, name: &'static str },
+        Text(&'static str),
+    }
+
+    struct SequenceProvider {
+        steps: Vec<Step>,
+        turn: AtomicUsize,
+        requests: Mutex<Vec<LlmRequest>>,
+    }
+
+    impl SequenceProvider {
+        fn new(steps: Vec<Step>) -> Arc<Self> {
+            Arc::new(Self {
+                steps,
+                turn: AtomicUsize::new(0),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<LlmRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for SequenceProvider {
+        async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let index = self
+                .turn
+                .fetch_add(1, Ordering::SeqCst)
+                .min(self.steps.len().saturating_sub(1));
+            let (tx, rx) = mpsc::channel(8);
+            match &self.steps[index] {
+                Step::ToolUse { id, name } => {
+                    tx.try_send(LlmEvent::ToolUse {
+                        id: (*id).to_string(),
+                        name: (*name).to_string(),
+                        input: json!({}),
+                        extra: None,
+                    })
+                    .unwrap();
+                    tx.try_send(LlmEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: TokenUsage::default(),
+                    })
+                    .unwrap();
+                }
+                Step::Text(text) => {
+                    tx.try_send(LlmEvent::TextDelta((*text).to_string())).unwrap();
+                    tx.try_send(LlmEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: TokenUsage::default(),
+                    })
+                    .unwrap();
+                }
+            }
+            Ok(rx)
+        }
+    }
+
+    struct NoticeProbeTool {
+        notifier: Arc<SubagentNotifier>,
+        notice: Mutex<Option<SubagentNotice>>,
+    }
+
+    #[async_trait]
+    impl Tool for NoticeProbeTool {
+        fn name(&self) -> &str {
+            "NoticeProbe"
+        }
+
+        fn description(&self) -> &str {
+            "Probe tool that queues a subagent completion notice"
+        }
+
+        fn input_schema(&self) -> JsonSchema {
+            json!({"type": "object"})
+        }
+
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            false
+        }
+
+        fn category(&self) -> aion_protocol::events::ToolCategory {
+            aion_protocol::events::ToolCategory::Exec
+        }
+
+        async fn execute(&self, _input: Value) -> ToolResult {
+            if let Some(notice) = self.notice.lock().unwrap().take() {
+                self.notifier.push(notice);
+            }
+            ToolResult {
+                content: "probe ok".to_string(),
+                is_error: false,
+            }
+        }
+    }
+
+    fn test_config(session_directory: Option<&std::path::Path>) -> Config {
+        let mut config = Config::resolve(&CliArgs {
+            provider: Some("anthropic".to_string()),
+            api_key: Some("sk-test".to_string()),
+            base_url: None,
+            model: Some("test-model".to_string()),
+            max_tokens: Some(4096),
+            thinking: None,
+            thinking_budget: None,
+            max_turns: Some(4),
+            max_tool_call_malformed_turns: Some(2),
+            max_tool_call_failure_turns: Some(2),
+            system_prompt: None,
+            profile: None,
+            auto_approve: true,
+            project_dir: None,
+        })
+        .unwrap();
+        config.session.enabled = session_directory.is_some();
+        if let Some(dir) = session_directory {
+            config.session.directory = dir.display().to_string();
+        }
+        config
+    }
+
+    fn notice(id: &str, name: &str, run_seq: u64, excerpt: &str) -> SubagentNotice {
+        SubagentNotice {
+            subagent_id: id.to_string(),
+            name: name.to_string(),
+            run_seq,
+            status: NoticeStatus::Completed,
+            turns: 2,
+            tokens_in: 10,
+            tokens_out: 5,
+            elapsed_ms: 1_234,
+            excerpt: excerpt.to_string(),
+        }
+    }
+
+    fn message_text(message: &aion_types::message::Message) -> String {
+        message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn run_start_injects_pending_notice_before_real_prompt() {
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            test_config(None),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        let notifier = Arc::new(SubagentNotifier::new(true, 1000));
+        notifier.push(notice("sa_1", "worker", 1, "fresh result"));
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        engine.run("real user prompt", "msg-1").await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        let first = &requests[0].messages[0];
+        assert_eq!(first.role, Role::User);
+        assert_eq!(first.content.len(), 2, "notice block then real prompt");
+        let ContentBlock::Text { text: notice_text } = &first.content[0] else {
+            panic!("expected text notice block");
+        };
+        assert!(
+            notice_text.contains("automatic notices, not user requests"),
+            "{notice_text}"
+        );
+        assert!(notice_text.contains("worker"), "{notice_text}");
+        assert!(notice_text.contains("fresh result"), "{notice_text}");
+        let ContentBlock::Text { text: user_text } = &first.content[1] else {
+            panic!("expected text user block");
+        };
+        assert_eq!(user_text, "real user prompt");
+        assert_eq!(notifier.pending_len(), 0, "notice must be consumed");
+    }
+
+    #[tokio::test]
+    async fn run_start_without_pending_notices_leaves_prompt_unchanged() {
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            test_config(None),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        engine.set_subagent_notifier(Arc::new(SubagentNotifier::new(true, 1000)));
+
+        engine.run("plain prompt", "msg-1").await.unwrap();
+
+        let requests = provider.requests();
+        let first = &requests[0].messages[0];
+        assert_eq!(first.content.len(), 1);
+        assert_eq!(message_text(first), "plain prompt");
+    }
+
+    #[tokio::test]
+    async fn notice_queued_after_previous_run_is_injected_at_next_run_start() {
+        let provider = SequenceProvider::new(vec![Step::Text("first answer"), Step::Text("second answer")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            test_config(None),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        let notifier = Arc::new(SubagentNotifier::new(true, 1000));
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        engine.run("first prompt", "msg-1").await.unwrap();
+        notifier.push(notice("sa_2", "late-worker", 1, "late result"));
+        engine.run("second prompt", "msg-2").await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let second_run_first_user = requests[1]
+            .messages
+            .iter()
+            .find(|message| message.role == Role::User && message_text(message).contains("second prompt"))
+            .expect("second run user message");
+        let text = message_text(second_run_first_user);
+        assert!(text.contains("late-worker"), "{text}");
+        assert!(text.contains("late result"), "{text}");
+        let notice_pos = text.find("late-worker").unwrap();
+        let prompt_pos = text.find("second prompt").unwrap();
+        assert!(notice_pos < prompt_pos, "notice must precede the real prompt: {text}");
+        assert_eq!(notifier.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn multiple_pending_notices_merge_into_one_message() {
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            test_config(None),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        let notifier = Arc::new(SubagentNotifier::new(true, 1000));
+        notifier.push(notice("sa_a", "alpha", 1, "first"));
+        notifier.push(notice("sa_b", "beta", 1, "second"));
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        engine.run("go", "msg-1").await.unwrap();
+
+        let requests = provider.requests();
+        let first = &requests[0].messages[0];
+        let notice_text = first
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text { text } if text.contains("Background subagent notifications") => Some(text.clone()),
+                _ => None,
+            })
+            .expect("notification block");
+        assert_eq!(
+            notice_text.matches("[Background subagent notifications").count(),
+            1,
+            "notices must merge into one message"
+        );
+        assert!(
+            notice_text.contains("alpha") && notice_text.contains("beta"),
+            "{notice_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_run_turn_boundary_injects_notice_without_breaking_tool_round() {
+        let provider = SequenceProvider::new(vec![
+            Step::ToolUse {
+                id: "call_probe",
+                name: "NoticeProbe",
+            },
+            Step::Text("final answer"),
+        ]);
+        let notifier = Arc::new(SubagentNotifier::new(true, 1000));
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(NoticeProbeTool {
+            notifier: Arc::clone(&notifier),
+            notice: Mutex::new(Some(notice("sa_3", "mid-worker", 1, "mid-run result"))),
+        }));
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            test_config(None),
+            registry,
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        let result = engine.run("run the probe", "msg-1").await.unwrap();
+        assert_eq!(result.text, "final answer");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "tool round then final turn");
+        let first_request_text: String = requests[0].messages.iter().map(message_text).collect();
+        assert!(
+            !first_request_text.contains("mid-worker"),
+            "notice must not appear before it is pushed: {first_request_text}"
+        );
+
+        let second_messages = &requests[1].messages;
+        let last = second_messages.last().expect("notice message");
+        assert_eq!(last.role, Role::User);
+        let last_text = message_text(last);
+        assert!(
+            last_text.contains("automatic notices, not user requests"),
+            "{last_text}"
+        );
+        assert!(last_text.contains("mid-worker"), "{last_text}");
+        assert!(last_text.contains("mid-run result"), "{last_text}");
+        assert_eq!(notifier.pending_len(), 0, "notice must be consumed at the boundary");
+
+        // The tool result user message must still precede the synthetic notice
+        // and the history must keep both messages as separate entries.
+        let tool_result_pos = second_messages
+            .iter()
+            .position(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            })
+            .expect("tool result message");
+        assert!(tool_result_pos + 1 < second_messages.len());
+        assert!(message_text(&second_messages[tool_result_pos + 1]).contains("mid-worker"));
+    }
+
+    #[tokio::test]
+    async fn history_persists_synthetic_notice_and_resume_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = SequenceProvider::new(vec![Step::Text("answer one")]);
+        let config = test_config(Some(dir.path()));
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            config.clone(),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            dir.path().to_path_buf(),
+            Vec::new(),
+        );
+        engine
+            .init_session("anthropic", &dir.path().display().to_string(), Some("notify-session"))
+            .unwrap();
+        let notifier = Arc::new(SubagentNotifier::new(true, 1000));
+        notifier.push(notice("sa_4", "persisted-worker", 1, "persisted result"));
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        engine.run("hello", "msg-1").await.unwrap();
+
+        let manager = SessionManager::new(dir.path().to_path_buf(), 10);
+        let loaded = manager.load("notify-session").unwrap();
+        assert_eq!(loaded.messages.len(), 2);
+        let first_text = message_text(&loaded.messages[0]);
+        assert!(first_text.contains("persisted-worker"), "{first_text}");
+        assert!(first_text.contains("persisted result"), "{first_text}");
+        assert!(first_text.contains("hello"), "{first_text}");
+
+        let resumed_provider = SequenceProvider::new(vec![Step::Text("answer two")]);
+        let mut resumed = AgentEngine::resume_with_provider(
+            resumed_provider.clone(),
+            config,
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            loaded,
+            dir.path().to_path_buf(),
+        );
+        resumed.run("follow up", "msg-2").await.unwrap();
+        let requests = resumed_provider.requests();
+        let all_text: String = requests[0].messages.iter().map(message_text).collect();
+        assert!(all_text.contains("persisted-worker"), "{all_text}");
+        assert!(all_text.contains("follow up"), "{all_text}");
+    }
+
+    #[tokio::test]
+    async fn disabled_notifier_leaves_prompt_unchanged() {
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            test_config(None),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        let notifier = Arc::new(SubagentNotifier::new(false, 1000));
+        notifier.push(notice("sa_5", "disabled-worker", 1, "never shown"));
+        engine.set_subagent_notifier(notifier);
+
+        engine.run("plain prompt", "msg-1").await.unwrap();
+
+        let requests = provider.requests();
+        let first_text = message_text(&requests[0].messages[0]);
+        assert_eq!(first_text, "plain prompt");
+        assert!(!first_text.contains("disabled-worker"));
     }
 }
