@@ -9,7 +9,8 @@ use aion_protocol::commands::ProtocolCommand;
 use aion_protocol::events::ProtocolEvent;
 use aion_protocol::writer::ProtocolEmitter;
 use aion_protocol::{
-    MAX_PLAN_FEEDBACK_CHARS, PlanApprovalManager, PlanDecision, QuestionAnswer, QuestionManager, ToolApprovalResult,
+    ElicitationManager, ElicitationOutcome, MAX_PLAN_FEEDBACK_CHARS, PlanApprovalManager, PlanDecision, QuestionAnswer,
+    QuestionManager, ToolApprovalResult,
 };
 
 use super::context::StreamContext;
@@ -85,6 +86,26 @@ fn emit_plan_decision_info(ctx: &StreamContext, call_id: &str, result: Result<bo
     });
 }
 
+/// Deliver a host answer/decline to a pending MCP elicitation request.
+///
+/// Accept defaults to an empty object when the host omitted content. Returns
+/// whether a pending request existed for `request_id`.
+pub(super) fn deliver_elicitation(manager: &ElicitationManager, request_id: &str, outcome: ElicitationOutcome) -> bool {
+    manager.answer(request_id, outcome)
+}
+
+pub(super) fn emit_elicitation_info(ctx: &StreamContext, request_id: &str, delivered: bool) {
+    let message = if delivered {
+        format!("elicitation answered: {request_id}")
+    } else {
+        format!("no pending elicitation for request_id: {request_id}")
+    };
+    let _ = ctx.writer.emit(&ProtocolEvent::Info {
+        msg_id: String::new(),
+        message,
+    });
+}
+
 /// Outcome of handling one top-level command.
 pub(super) enum DispatchOutcome {
     /// Keep looping.
@@ -113,6 +134,18 @@ pub(super) fn handle(cmd: ProtocolCommand, engine: &mut AgentEngine, ctx: &Strea
         } => {
             let delivered = deliver_answer(&ctx.ask_manager, &call_id, answers, decline);
             emit_answer_info(ctx, &call_id, delivered);
+        }
+        ProtocolCommand::AnswerElicitation {
+            request_id,
+            action,
+            content,
+        } => {
+            let delivered = deliver_elicitation(
+                &ctx.elicitation_manager,
+                &request_id,
+                ElicitationOutcome::from_action(action, content),
+            );
+            emit_elicitation_info(ctx, &request_id, delivered);
         }
         ProtocolCommand::DecidePlan {
             call_id,

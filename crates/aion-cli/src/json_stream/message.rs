@@ -90,6 +90,18 @@ pub(super) async fn handle(
                                 message,
                             });
                         }
+                        ProtocolCommand::AnswerElicitation {
+                            request_id,
+                            action,
+                            content,
+                        } => {
+                            let delivered = super::dispatch::deliver_elicitation(
+                                &ctx.elicitation_manager,
+                                &request_id,
+                                aion_protocol::ElicitationOutcome::from_action(action, content),
+                            );
+                            super::dispatch::emit_elicitation_info(ctx, &request_id, delivered);
+                        }
                         ProtocolCommand::DecidePlan {
                             call_id,
                             approved,
@@ -110,6 +122,7 @@ pub(super) async fn handle(
                         ProtocolCommand::Stop => {
                             ctx.ask_manager.cancel_all();
                             ctx.plan_approval_manager.cancel_all();
+                            ctx.elicitation_manager.cancel_all();
                             stopped = true;
                             break;
                         }

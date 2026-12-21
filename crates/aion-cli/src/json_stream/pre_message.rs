@@ -12,6 +12,7 @@ use std::sync::Arc;
 use aion_agent::engine::AgentEngine;
 use aion_agent::output::OutputSink;
 use aion_config::config::{McpServerConfig, TransportType};
+use aion_mcp::elicitation::ElicitationHandler;
 use aion_mcp::manager::McpManager;
 use aion_mcp::tool_proxy::register_single_server_tools;
 use aion_protocol::commands::ProtocolCommand;
@@ -66,6 +67,7 @@ pub(super) async fn run(
     engine: &mut AgentEngine,
     output: &Arc<dyn OutputSink>,
     writer: &Arc<ProtocolWriter>,
+    elicitation_handler: Option<Arc<dyn ElicitationHandler>>,
 ) -> PreMessageOutcome {
     let mut dynamic_managers: Vec<Arc<McpManager>> = Vec::new();
 
@@ -92,7 +94,7 @@ pub(super) async fn run(
                 let mut single_configs = HashMap::new();
                 single_configs.insert(name.clone(), config.clone());
                 tracing::info!(target: "aion_mcp", %name, "connecting to mcp server");
-                match McpManager::connect_all(&single_configs).await {
+                match McpManager::connect_all_with_elicitation(&single_configs, elicitation_handler.clone()).await {
                     Ok(mgr) => {
                         let tool_names: Vec<String> = mgr.all_tools().iter().map(|(_, t)| t.name.clone()).collect();
                         tracing::info!(target: "aion_mcp", %name, tools = tool_names.len(), "mcp server connected");

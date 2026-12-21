@@ -9,6 +9,7 @@ pub mod compact;
 pub mod confirm;
 pub mod context;
 pub mod context_usage;
+pub mod elicitation;
 pub mod engine;
 pub mod error;
 pub mod memory_tool;

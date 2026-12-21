@@ -137,7 +137,7 @@ Agent wants to invoke a tool and needs client approval. Agent PAUSES execution u
 | `SendMessage` / `WaitAgent` / `InterruptAgent` / `ResumeAgent` / `CloseAgent` | `exec` | Sub-agent lifecycle management |
 | MCP tools | `mcp` | External MCP server tools |
 
-> **Note**: When `auto_approve = true` (yolo mode) or when a tool is in the `allow_list`, the agent executes immediately and emits `tool_running` directly, skipping `tool_request`.
+> **Note**: When `auto_approve = true` (yolo mode) or when a tool is in the `allow_list`, the agent executes immediately and emits `tool_running` directly, skipping `tool_request`. Exception (REQ-052): CUA MCP tools (`cua_get_api_reference`, `cua_run_code`, `cua_reset`, or any tool from the `aionui-cua` server) always require explicit approval and still emit `tool_request`.
 
 ### 1.6 `tool_running`
 
@@ -395,6 +395,37 @@ This event is informational only; lifecycle control is model-driven through the
 `ListAgents` / `SendMessage` / `WaitAgent` / `InterruptAgent` / `ResumeAgent` /
 `CloseAgent` tools. It carries no new client→agent command.
 
+### 1.18 `elicitation_request`
+
+An MCP server sent an `elicitation/create` request (for example the CUA server
+asking the user to grant access to an application). The agent PAUSES that MCP
+tool call until the host answers with `answer_elicitation` for this
+`request_id`, cancels the request, or sends `stop`.
+
+```json
+{
+  "type": "elicitation_request",
+  "request_id": "elicit-1",
+  "server": "aionui-cua",
+  "message": "Allow CUA to control Notepad?",
+  "requested_schema": {
+    "type": "object",
+    "properties": { "allow": { "type": "boolean" } }
+  }
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `request_id` | string | Unique id (`elicit-N`); answer with the same id |
+| `server` | string | MCP server that issued the request |
+| `message` | string | Human-readable prompt from the server |
+| `requested_schema` | object | JSON Schema of the form the server expects (MCP `requestedSchema`) |
+
+The client declares MCP `elicitation` capability to a stdio/SSE server only when
+the host installed an elicitation handler, so this event is never emitted for
+hosts that do not answer it.
+
 ## 2. Client → Agent Commands (stdin)
 
 Every line is a JSON object with a `type` field.
@@ -632,6 +663,30 @@ Reject with optional feedback (trimmed, ≤2000 characters; longer feedback is r
 ```
 
 The agent emits an `info` event reporting delivery. A `stop` command cancels all pending plan approvals.
+
+### 2.12 `answer_elicitation`
+
+Deliver the host's answer for a pending `elicitation_request` event.
+
+```json
+{
+  "type": "answer_elicitation",
+  "request_id": "elicit-1",
+  "action": "accept",
+  "content": { "allow": true }
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `request_id` | string | Must match a pending `elicitation_request` |
+| `action` | string | `accept` \| `decline` \| `cancel` |
+| `content` | object? | Submitted form values for `accept`; defaults to `{}` when omitted. Ignored for `decline`/`cancel` |
+
+The response is forwarded to the MCP server as the JSON-RPC result of its
+`elicitation/create` request (`{"action": "...", "content": {...}}`). The agent
+emits an `info` event reporting whether a pending request existed. A `stop`
+command cancels all pending elicitations.
 
 After the first `message`, any further `add_mcp_server` commands are rejected:
 

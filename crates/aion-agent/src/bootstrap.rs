@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use aion_config::config::{Config, McpServerConfig};
 use aion_config::shell::{ResolvedShell, resolve_shell_config};
+use aion_mcp::elicitation::ElicitationHandler;
 use aion_mcp::manager::McpManager;
 use aion_mcp::resources_tools::{
     LIST_MCP_RESOURCES_TOOL_NAME, ListMcpResourcesTool, READ_MCP_RESOURCE_TOOL_NAME, ReadMcpResourceTool,
@@ -84,6 +85,7 @@ pub struct AgentBootstrap {
     memory_dir: Option<PathBuf>,
     ask_manager: Option<Arc<QuestionManager>>,
     plan_approval_manager: Option<Arc<PlanApprovalManager>>,
+    elicitation_handler: Option<Arc<dyn ElicitationHandler>>,
 
     // Output integration.
     output: Arc<dyn OutputSink>,
@@ -129,6 +131,7 @@ impl AgentBootstrap {
             memory_dir: None,
             ask_manager: None,
             plan_approval_manager: None,
+            elicitation_handler: None,
             output,
             provider: None,
             resume_session: None,
@@ -215,6 +218,15 @@ impl AgentBootstrap {
     /// approve/reject decision instead of exiting immediately.
     pub fn plan_approval_manager(mut self, plan_approval_manager: Arc<PlanApprovalManager>) -> Self {
         self.plan_approval_manager = Some(plan_approval_manager);
+        self
+    }
+
+    /// Attach the host handler for MCP `elicitation/create` requests.
+    ///
+    /// When set, MCP servers reached over stdio/SSE are told the client
+    /// supports elicitation and their requests are bridged to the host.
+    pub fn elicitation_handler(mut self, elicitation_handler: Arc<dyn ElicitationHandler>) -> Self {
+        self.elicitation_handler = Some(elicitation_handler);
         self
     }
 
@@ -370,13 +382,14 @@ impl AgentBootstrap {
             return McpBootstrap::default();
         }
 
-        let manager = match McpManager::connect_all(&server_configs).await {
-            Ok(manager) => Arc::new(manager),
-            Err(err) => {
-                self.output.emit_error(&format!("MCP initialization error: {err}"));
-                return McpBootstrap::default();
-            }
-        };
+        let manager =
+            match McpManager::connect_all_with_elicitation(&server_configs, self.elicitation_handler.clone()).await {
+                Ok(manager) => Arc::new(manager),
+                Err(err) => {
+                    self.output.emit_error(&format!("MCP initialization error: {err}"));
+                    return McpBootstrap::default();
+                }
+            };
 
         register_mcp_resource_tools(registry, &manager);
         let mut reserved_names = builtin_names.to_vec();

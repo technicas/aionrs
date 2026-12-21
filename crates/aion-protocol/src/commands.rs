@@ -4,6 +4,7 @@ use aion_types::message::ImageInputCapability;
 use serde::Deserialize;
 
 use crate::ask::QuestionAnswer;
+use crate::elicitation::ElicitationAction;
 
 /// Commands sent from the client to the agent (Client -> Agent)
 #[derive(Debug, Deserialize, PartialEq)]
@@ -33,6 +34,13 @@ pub enum ProtocolCommand {
         answers: Option<Vec<QuestionAnswer>>,
         #[serde(default)]
         decline: bool,
+    },
+    /// Host answer for an MCP `elicitation/create` request.
+    AnswerElicitation {
+        request_id: String,
+        action: ElicitationAction,
+        #[serde(default)]
+        content: Option<serde_json::Value>,
     },
     DecidePlan {
         call_id: String,

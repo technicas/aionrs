@@ -7,6 +7,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use tokio::sync::{Mutex, oneshot};
 
 use super::{McpError, McpTransport};
+use crate::elicitation::{ElicitationHandler, handle_server_request};
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
 
 /// SSE transport: connects to an SSE endpoint for server→client events,
@@ -26,6 +27,17 @@ pub struct SseTransport {
 impl SseTransport {
     /// Connect to an SSE MCP server
     pub async fn connect(url: &str, headers: &HashMap<String, String>) -> Result<Self, McpError> {
+        Self::connect_with_elicitation(url, headers, "", None).await
+    }
+
+    /// Connect to an SSE MCP server, optionally answering server
+    /// `elicitation/create` requests through `elicitation`.
+    pub async fn connect_with_elicitation(
+        url: &str,
+        headers: &HashMap<String, String>,
+        server_name: &str,
+        elicitation: Option<Arc<dyn ElicitationHandler>>,
+    ) -> Result<Self, McpError> {
         let mut header_map = HeaderMap::new();
         for (k, v) in headers {
             let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
@@ -97,8 +109,13 @@ impl SseTransport {
 
         let post_url = post_url.ok_or_else(|| McpError::Transport("No endpoint event received from SSE".into()))?;
 
-        // Spawn background task to listen for SSE responses
+        // Spawn background task to listen for SSE responses and server requests
         let pending_clone = pending.clone();
+        let listener_client = client.clone();
+        let listener_post_url = post_url.clone();
+        let listener_headers = header_map.clone();
+        let listener_server = server_name.to_string();
+        let listener_elicitation = elicitation;
         let listener = tokio::spawn(async move {
             let mut buf = buffer; // carry over remaining buffer
             while let Some(chunk) = bytes_stream.next().await {
@@ -110,9 +127,55 @@ impl SseTransport {
                     buf = buf[event_end + 2..].to_string();
 
                     let (event_type, event_data) = parse_sse_event(&event_block);
+                    if event_type != "message" && !event_type.is_empty() {
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&event_data) else {
+                        continue;
+                    };
 
-                    if (event_type == "message" || event_type.is_empty())
-                        && let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&event_data)
+                    if let Some(method) = value.get("method").and_then(serde_json::Value::as_str) {
+                        // Server→client request (has id) or notification (no id).
+                        let Some(id) = value.get("id").and_then(serde_json::Value::as_u64) else {
+                            continue;
+                        };
+                        let method = method.to_string();
+                        let params = value.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                        let server = listener_server.clone();
+                        let handler = listener_elicitation.clone();
+                        let client = listener_client.clone();
+                        let post_url = listener_post_url.clone();
+                        let headers = listener_headers.clone();
+                        tokio::spawn(async move {
+                            let response = handle_server_request(id, &server, &method, params, handler).await;
+                            let body = match serde_json::to_string(&response) {
+                                Ok(body) => body,
+                                Err(e) => {
+                                    tracing::warn!(target: "aion_mcp", server = %server, error = %e, "failed to serialize server-request response");
+                                    return;
+                                }
+                            };
+                            match client
+                                .post(&post_url)
+                                .headers(headers)
+                                .header("Content-Type", "application/json")
+                                .body(body)
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {}
+                                Ok(resp) => {
+                                    tracing::warn!(target: "aion_mcp", server = %server, status = %resp.status(), "server-request response rejected");
+                                }
+                                Err(e) => {
+                                    tracing::warn!(target: "aion_mcp", server = %server, error = %e, "failed to post server-request response");
+                                }
+                            }
+                        });
+                        continue;
+                    }
+
+                    if let Ok(response) = serde_json::from_value::<JsonRpcResponse>(value)
                         && let Some(id) = response.id
                     {
                         let mut map: tokio::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<JsonRpcResponse>>> =

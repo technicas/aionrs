@@ -230,6 +230,35 @@ mod tests {
     }
 
     #[test]
+    fn answer_elicitation_deserialize_accept_with_content() {
+        let json =
+            r#"{"type":"answer_elicitation","request_id":"elicit-1","action":"accept","content":{"allow":true}}"#;
+        let cmd: ProtocolCommand = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cmd,
+            ProtocolCommand::AnswerElicitation {
+                request_id: "elicit-1".to_string(),
+                action: crate::elicitation::ElicitationAction::Accept,
+                content: Some(serde_json::json!({"allow": true})),
+            }
+        );
+    }
+
+    #[test]
+    fn answer_elicitation_deserialize_decline_without_content() {
+        let json = r#"{"type":"answer_elicitation","request_id":"elicit-2","action":"decline"}"#;
+        let cmd: ProtocolCommand = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cmd,
+            ProtocolCommand::AnswerElicitation {
+                request_id: "elicit-2".to_string(),
+                action: crate::elicitation::ElicitationAction::Decline,
+                content: None,
+            }
+        );
+    }
+
+    #[test]
     fn decide_plan_deserialize_reject_with_feedback() {
         let json = r#"{"type":"decide_plan","call_id":"call_plan_2","approved":false,"feedback":"add tests"}"#;
         let cmd: ProtocolCommand = serde_json::from_str(json).unwrap();

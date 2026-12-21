@@ -18,6 +18,7 @@ use aion_agent::session::{Session, SessionManager};
 use aion_compact::CompactLevel;
 use aion_config::config::{CliArgs, Config};
 use aion_config::logging::{LoggingGuard, create_file_layer};
+use aion_mcp::elicitation::ElicitationHandler;
 use aion_protocol::{PlanApprovalManager, QuestionManager};
 
 use crate::cli::Cli;
@@ -95,6 +96,7 @@ pub(crate) fn init_logging(config: &Config, log_dir: Option<&str>, log_level: Op
 pub(crate) struct HostInputManagers {
     pub(crate) ask_manager: Option<Arc<QuestionManager>>,
     pub(crate) plan_approval_manager: Option<Arc<PlanApprovalManager>>,
+    pub(crate) elicitation_handler: Option<Arc<dyn ElicitationHandler>>,
 }
 
 pub(crate) async fn build_engine(
@@ -112,6 +114,9 @@ pub(crate) async fn build_engine(
     }
     if let Some(plan_approval_manager) = host_inputs.plan_approval_manager {
         agent_bootstrap = agent_bootstrap.plan_approval_manager(plan_approval_manager);
+    }
+    if let Some(elicitation_handler) = host_inputs.elicitation_handler {
+        agent_bootstrap = agent_bootstrap.elicitation_handler(elicitation_handler);
     }
 
     if let Some(resume_id) = resume_id {

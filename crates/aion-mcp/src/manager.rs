@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::json;
 
 use super::config::{McpServerConfig, TransportType};
+use super::elicitation::ElicitationHandler;
 use super::protocol::{
     ClientCapabilities, ClientInfo, InitializeParams, InitializeResult, JsonRpcRequest, McpResource, McpToolDef,
     McpToolResult, ResourcesListResult, ResourcesReadResult, ToolsListResult,
@@ -56,15 +58,31 @@ pub struct McpManager {
     servers: HashMap<String, McpServer>,
     /// Monotonically increasing request ID counter for all JSON-RPC calls
     next_id: AtomicU64,
+    /// Optional host handler for MCP server `elicitation/create` requests.
+    /// When present, stdio/SSE servers declare the `elicitation` capability.
+    elicitation: Option<Arc<dyn ElicitationHandler>>,
 }
 
 impl McpManager {
     /// Connect to all configured MCP servers
     pub async fn connect_all(configs: &HashMap<String, McpServerConfig>) -> Result<Self, McpError> {
-        Self::connect_all_with_connector(configs, |name, config| async move {
-            Self::connect_server(&name, &config).await
+        Self::connect_all_with_elicitation(configs, None).await
+    }
+
+    /// Connect to all configured MCP servers, answering server
+    /// `elicitation/create` requests through `elicitation` when provided.
+    pub async fn connect_all_with_elicitation(
+        configs: &HashMap<String, McpServerConfig>,
+        elicitation: Option<Arc<dyn ElicitationHandler>>,
+    ) -> Result<Self, McpError> {
+        let handler = elicitation.clone();
+        let mut manager = Self::connect_all_with_connector(configs, move |name, config| {
+            let handler = handler.clone();
+            async move { Self::connect_server(&name, &config, handler).await }
         })
-        .await
+        .await?;
+        manager.elicitation = elicitation;
+        Ok(manager)
     }
 
     async fn connect_all_with_connector<F, Fut>(
@@ -104,6 +122,7 @@ impl McpManager {
         Ok(Self {
             servers,
             next_id: AtomicU64::new(10),
+            elicitation: None,
         })
     }
 
@@ -132,18 +151,38 @@ impl McpManager {
     /// Connect a single additional MCP server after initial setup.
     /// Returns the list of tool names exposed by the server.
     pub async fn connect_one(&mut self, name: String, config: &McpServerConfig) -> Result<Vec<String>, McpError> {
-        let server = Self::with_startup_timeout(&name, config, Self::connect_server(&name, config)).await?;
+        let server = Self::with_startup_timeout(
+            &name,
+            config,
+            Self::connect_server(&name, config, self.elicitation.clone()),
+        )
+        .await?;
         let tool_names: Vec<String> = server.tools.iter().map(|t| t.name.clone()).collect();
         tracing::info!(target: "aion_mcp", server = %name, tools = server.tools.len(), resources = server.supports_resources, "mcp server connected");
         self.servers.insert(name, server);
         Ok(tool_names)
     }
 
+    /// Client capabilities sent in `initialize`. Elicitation is declared only
+    /// when the transport can answer server requests and a handler is installed.
+    fn client_capabilities(supports_elicitation: bool) -> ClientCapabilities {
+        ClientCapabilities {
+            tools: Some(json!({})),
+            elicitation: supports_elicitation.then(|| json!({})),
+        }
+    }
+
     /// Connect to a single MCP server: create transport, initialize, discover tools
-    async fn connect_server(name: &str, config: &McpServerConfig) -> Result<McpServer, McpError> {
+    async fn connect_server(
+        name: &str,
+        config: &McpServerConfig,
+        elicitation: Option<Arc<dyn ElicitationHandler>>,
+    ) -> Result<McpServer, McpError> {
         let empty_map = HashMap::new();
 
-        // 1. Create transport
+        // 1. Create transport. Streamable HTTP cannot answer server→client
+        // requests, so elicitation is never advertised for it.
+        let mut supports_elicitation = false;
         let transport: Box<dyn McpTransport> = match config.transport {
             TransportType::Stdio => {
                 let command = config
@@ -152,7 +191,8 @@ impl McpManager {
                     .ok_or_else(|| McpError::InitFailed("stdio transport requires 'command'".into()))?;
                 let args = config.args.as_deref().unwrap_or(&[]);
                 let env = config.env.as_ref().unwrap_or(&empty_map);
-                Box::new(StdioTransport::spawn(command, args, env).await?)
+                supports_elicitation = elicitation.is_some();
+                Box::new(StdioTransport::spawn_with_elicitation(command, args, env, name, elicitation).await?)
             }
             TransportType::Sse => {
                 let url = config
@@ -160,7 +200,8 @@ impl McpManager {
                     .as_deref()
                     .ok_or_else(|| McpError::InitFailed("SSE transport requires 'url'".into()))?;
                 let headers = config.headers.as_ref().unwrap_or(&empty_map);
-                Box::new(SseTransport::connect(url, headers).await?)
+                supports_elicitation = elicitation.is_some();
+                Box::new(SseTransport::connect_with_elicitation(url, headers, name, elicitation).await?)
             }
             TransportType::StreamableHttp => {
                 let url = config
@@ -175,7 +216,7 @@ impl McpManager {
         // 2. Initialize handshake
         let init_params = InitializeParams {
             protocol_version: "2025-03-26".to_string(),
-            capabilities: ClientCapabilities { tools: Some(json!({})) },
+            capabilities: Self::client_capabilities(supports_elicitation),
             client_info: ClientInfo {
                 name: "aionrs".to_string(),
                 version: "0.3.0".to_string(),
@@ -264,8 +305,9 @@ impl McpManager {
             .get(server_name)
             .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?;
 
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = JsonRpcRequest::new(
-            0, // id doesn't matter for stdio, will be used for SSE/HTTP
+            id,
             "tools/call",
             Some(json!({
                 "name": tool_name,
@@ -405,6 +447,7 @@ impl McpManager {
         Self {
             servers,
             next_id: AtomicU64::new(10),
+            elicitation: None,
         }
     }
 }

@@ -54,6 +54,14 @@ pub enum ProtocolEvent {
         call_id: String,
         questions: Value,
     },
+    /// MCP server `elicitation/create` request awaiting a host answer
+    /// (`ProtocolCommand::AnswerElicitation`).
+    ElicitationRequest {
+        request_id: String,
+        server: String,
+        message: String,
+        requested_schema: Value,
+    },
     PlanSubmitted {
         msg_id: String,
         call_id: String,

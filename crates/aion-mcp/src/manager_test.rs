@@ -111,6 +111,16 @@ mod tests {
         Ok(successful_test_server(&name))
     }
 
+    #[test]
+    fn client_capabilities_declare_elicitation_only_when_supported() {
+        let without = serde_json::to_value(McpManager::client_capabilities(false)).unwrap();
+        assert_eq!(without, json!({"tools": {}}));
+        assert!(without.get("elicitation").is_none());
+
+        let with = serde_json::to_value(McpManager::client_capabilities(true)).unwrap();
+        assert_eq!(with, json!({"tools": {}, "elicitation": {}}));
+    }
+
     #[tokio::test]
     async fn connect_all_attempts_servers_concurrently() {
         let configs = HashMap::from([

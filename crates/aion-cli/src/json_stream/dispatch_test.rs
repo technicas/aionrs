@@ -1,6 +1,9 @@
-use aion_protocol::{AskOutcome, PlanApprovalManager, PlanDecision, QuestionAnswer, QuestionManager};
+use aion_protocol::{
+    AskOutcome, ElicitationAction, ElicitationManager, ElicitationOutcome, PlanApprovalManager, PlanDecision,
+    QuestionAnswer, QuestionManager,
+};
 
-use super::{deliver_answer, deliver_plan_decision};
+use super::{deliver_answer, deliver_elicitation, deliver_plan_decision};
 
 #[tokio::test]
 async fn delivers_answers_to_pending_question() {
@@ -107,4 +110,26 @@ fn unknown_plan_call_id_returns_false() {
     let mgr = PlanApprovalManager::new();
     assert!(!deliver_plan_decision(&mgr, "missing", true, None).unwrap());
     assert!(!deliver_plan_decision(&mgr, "missing", false, None).unwrap());
+}
+
+#[tokio::test]
+async fn delivers_elicitation_answer_to_pending_request() {
+    let mgr = ElicitationManager::new();
+    let (request_id, rx) = mgr.request_outcome();
+    let outcome = ElicitationOutcome::from_action(ElicitationAction::Accept, None);
+
+    assert!(deliver_elicitation(&mgr, &request_id, outcome));
+    let received = rx.await.unwrap();
+    assert_eq!(received.action, ElicitationAction::Accept);
+    assert_eq!(received.content.unwrap().to_string(), "{}");
+}
+
+#[test]
+fn unknown_elicitation_request_id_returns_false() {
+    let mgr = ElicitationManager::new();
+    assert!(!deliver_elicitation(
+        &mgr,
+        "elicit-missing",
+        ElicitationOutcome::decline()
+    ));
 }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use aion_agent::output::OutputSink;
 use aion_agent::output::protocol_sink::ProtocolSink;
 use aion_protocol::writer::ProtocolWriter;
-use aion_protocol::{PlanApprovalManager, QuestionManager, ToolApprovalManager};
+use aion_protocol::{ElicitationManager, PlanApprovalManager, QuestionManager, ToolApprovalManager};
 
 /// Protocol I/O handles shared across top-level command dispatch and
 /// in-flight message handling.
@@ -23,6 +23,7 @@ pub(super) struct StreamContext {
     pub(super) approval_manager: Arc<ToolApprovalManager>,
     pub(super) ask_manager: Arc<QuestionManager>,
     pub(super) plan_approval_manager: Arc<PlanApprovalManager>,
+    pub(super) elicitation_manager: Arc<ElicitationManager>,
     pub(super) protocol_sink: Arc<ProtocolSink>,
     pub(super) has_mcp: bool,
 }

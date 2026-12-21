@@ -9,9 +9,12 @@
 
 use std::sync::Arc;
 
+use aion_agent::elicitation::EmitterElicitationHandler;
 use aion_agent::output::OutputSink;
 use aion_agent::output::protocol_sink::ProtocolSink;
 use aion_config::config::Config;
+use aion_mcp::elicitation::ElicitationHandler;
+use aion_protocol::ElicitationManager;
 use aion_protocol::QuestionManager;
 use aion_protocol::ToolApprovalManager;
 use aion_protocol::reader::spawn_stdin_reader;
@@ -38,6 +41,11 @@ pub(crate) async fn run(
     let approval_manager = Arc::new(ToolApprovalManager::new());
     let ask_manager = Arc::new(QuestionManager::new());
     let plan_approval_manager = Arc::new(PlanApprovalManager::new());
+    let elicitation_manager = Arc::new(ElicitationManager::new());
+    let elicitation_handler: Arc<dyn ElicitationHandler> = Arc::new(EmitterElicitationHandler::new(
+        elicitation_manager.clone(),
+        writer.clone(),
+    ));
     let output: Arc<dyn OutputSink> = protocol_sink.clone();
 
     let provider_name = config.provider_label.clone();
@@ -54,6 +62,7 @@ pub(crate) async fn run(
         crate::bootstrap::HostInputManagers {
             ask_manager: Some(ask_manager.clone()),
             plan_approval_manager: Some(plan_approval_manager.clone()),
+            elicitation_handler: Some(elicitation_handler.clone()),
         },
         |_session| {},
     )
@@ -75,16 +84,17 @@ pub(crate) async fn run(
 
     let mut cmd_rx = spawn_stdin_reader();
 
-    let (dynamic_managers, mut pending_cmd) = match pre_message::run(&mut cmd_rx, &mut engine, &output, &writer).await {
-        PreMessageOutcome::Stop => {
-            result.subagent_manager.close_all_and_wait().await;
-            return Ok(());
-        }
-        PreMessageOutcome::Continue {
-            dynamic_managers,
-            next_command,
-        } => (dynamic_managers, next_command.map(|c| *c)),
-    };
+    let (dynamic_managers, mut pending_cmd) =
+        match pre_message::run(&mut cmd_rx, &mut engine, &output, &writer, Some(elicitation_handler)).await {
+            PreMessageOutcome::Stop => {
+                result.subagent_manager.close_all_and_wait().await;
+                return Ok(());
+            }
+            PreMessageOutcome::Continue {
+                dynamic_managers,
+                next_command,
+            } => (dynamic_managers, next_command.map(|c| *c)),
+        };
 
     let has_mcp = initial_has_mcp || !dynamic_managers.is_empty();
 
@@ -94,6 +104,7 @@ pub(crate) async fn run(
         approval_manager: approval_manager.clone(),
         ask_manager: ask_manager.clone(),
         plan_approval_manager: plan_approval_manager.clone(),
+        elicitation_manager: elicitation_manager.clone(),
         protocol_sink: protocol_sink.clone(),
         has_mcp,
     };
@@ -123,6 +134,9 @@ pub(crate) async fn run(
         }
     }
 
+    elicitation_manager.cancel_all();
+    ask_manager.cancel_all();
+    plan_approval_manager.cancel_all();
     engine.run_stop_hooks().await;
     result.subagent_manager.close_all_and_wait().await;
     for mgr in &result.mcp_managers {

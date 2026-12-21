@@ -97,6 +97,18 @@ pub struct InitializeParams {
 #[derive(Debug, Serialize)]
 pub struct ClientCapabilities {
     pub tools: Option<Value>,
+    /// Declared only when the client can answer `elicitation/create`
+    /// (an `ElicitationHandler` is installed on a stdio/SSE transport).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<Value>,
+}
+
+/// Params of a server `elicitation/create` request.
+#[derive(Debug, Deserialize)]
+pub struct ElicitationRequestParams {
+    pub message: String,
+    #[serde(rename = "requestedSchema", default)]
+    pub requested_schema: Value,
 }
 
 #[derive(Debug, Serialize)]
