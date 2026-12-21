@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aion_config::shell::{ResolvedShell, shell_command_builder};
 use aion_process::ContainedChild;
+pub use aion_protocol::events::BackgroundTaskStatus;
 
 /// Maximum number of tasks (running + finished) retained per session.
 pub const MAX_BACKGROUND_TASKS: usize = 64;
@@ -27,27 +28,10 @@ pub const MAX_WAIT_MS: u64 = 30_000;
 pub const MAX_READ_BYTES: usize = 50_000;
 const KILL_WAIT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How often the background watcher polls a live task for exit.
+const WATCH_INTERVAL: Duration = Duration::from_millis(50);
 
 static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackgroundTaskStatus {
-    Running,
-    Completed,
-    Failed,
-    Killed,
-}
-
-impl BackgroundTaskStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Killed => "killed",
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct BackgroundTaskSnapshot {
@@ -67,6 +51,25 @@ impl BackgroundTaskSnapshot {
             (_, None) => self.status.as_str().to_string(),
         }
     }
+}
+
+/// Terminal-state update emitted once when a background task stops running
+/// (natural exit or kill). The output body is intentionally absent; read it
+/// with `BashOutput` / the task log file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundTaskUpdate {
+    pub task_id: String,
+    pub status: BackgroundTaskStatus,
+    pub exit_code: Option<i32>,
+    pub output_path: PathBuf,
+    pub elapsed_ms: u64,
+}
+
+/// Host-installed listener for terminal background task updates. Called from
+/// the watcher task or from `read`/`list`/`kill` refresh paths, never while a
+/// task lock is held.
+pub trait BackgroundTaskObserver: Send + Sync {
+    fn on_background_task_update(&self, update: &BackgroundTaskUpdate);
 }
 
 #[derive(Debug)]
@@ -102,29 +105,38 @@ impl TaskState {
         }
     }
 
-    fn refresh(&mut self) {
+    /// Refresh the OS process status. Returns a terminal [`BackgroundTaskUpdate`]
+    /// exactly once — on the transition out of `Running` — so every refresh
+    /// path (watcher, `read`, `list`, `kill`) shares one emit-once guarantee.
+    fn refresh(&mut self, id: &str) -> Option<BackgroundTaskUpdate> {
         if self.status != BackgroundTaskStatus::Running {
-            return;
+            return None;
         }
         let exited = match self.child.as_mut() {
             Some(child) => child.try_wait().unwrap_or_default(),
             None => None,
         };
-        if let Some(status) = exited {
-            if self.killed {
-                // A forced termination's exit code is synthetic; omit it.
-                self.exit_code = None;
-                self.status = BackgroundTaskStatus::Killed;
+        let status = exited?;
+        if self.killed {
+            // A forced termination's exit code is synthetic; omit it.
+            self.exit_code = None;
+            self.status = BackgroundTaskStatus::Killed;
+        } else {
+            self.exit_code = status.code();
+            self.status = if self.exit_code == Some(0) {
+                BackgroundTaskStatus::Completed
             } else {
-                self.exit_code = status.code();
-                self.status = if self.exit_code == Some(0) {
-                    BackgroundTaskStatus::Completed
-                } else {
-                    BackgroundTaskStatus::Failed
-                };
-            }
-            self.child = None;
+                BackgroundTaskStatus::Failed
+            };
         }
+        self.child = None;
+        Some(BackgroundTaskUpdate {
+            task_id: id.to_owned(),
+            status: self.status,
+            exit_code: self.exit_code,
+            output_path: self.output_path.clone(),
+            elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+        })
     }
 }
 
@@ -144,6 +156,7 @@ pub struct BackgroundTaskManager {
     owned_dir: Option<PathBuf>,
     next_id: AtomicU64,
     tasks: Mutex<HashMap<String, Arc<TaskEntry>>>,
+    observer: Option<Arc<dyn BackgroundTaskObserver>>,
 }
 
 impl BackgroundTaskManager {
@@ -154,6 +167,7 @@ impl BackgroundTaskManager {
             owned_dir: None,
             next_id: AtomicU64::new(1),
             tasks: Mutex::new(HashMap::new()),
+            observer: None,
         }
     }
 
@@ -170,6 +184,20 @@ impl BackgroundTaskManager {
             owned_dir: Some(dir),
             next_id: AtomicU64::new(1),
             tasks: Mutex::new(HashMap::new()),
+            observer: None,
+        }
+    }
+
+    /// Install an observer that receives one terminal update per task.
+    /// Without an observer no events are emitted (lazy refresh still works).
+    pub fn with_observer(mut self, observer: Arc<dyn BackgroundTaskObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    fn notify(&self, update: Option<BackgroundTaskUpdate>) {
+        if let (Some(observer), Some(update)) = (&self.observer, update) {
+            observer.on_background_task_update(&update);
         }
     }
 
@@ -256,7 +284,8 @@ impl BackgroundTaskManager {
             id: id.clone(),
             state: Mutex::new(state),
         });
-        self.tasks().insert(id, entry);
+        self.tasks().insert(id, Arc::clone(&entry));
+        self.spawn_watcher(Arc::downgrade(&entry));
         tracing::info!(
             target: "aion_tools",
             task_id = %snapshot.id,
@@ -267,17 +296,56 @@ impl BackgroundTaskManager {
         Ok(snapshot)
     }
 
+    /// Start a lightweight watcher that emits the terminal update when the
+    /// task exits naturally, without waiting for a tool call to refresh it.
+    ///
+    /// Holds only a `Weak<TaskEntry>` and releases it while sleeping, so the
+    /// watcher exits as soon as the manager (and its task table) is dropped.
+    /// The entry lock is never held across `.await` or the observer call.
+    fn spawn_watcher(&self, weak_entry: std::sync::Weak<TaskEntry>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // No async runtime (e.g. synchronous test/CLI context): status is
+            // still refreshed lazily by read/list/kill.
+            return;
+        };
+        let observer = self.observer.clone();
+        handle.spawn(async move {
+            loop {
+                let Some(entry) = weak_entry.upgrade() else {
+                    return;
+                };
+                let (update, running) = {
+                    let mut state = entry.lock();
+                    let update = state.refresh(&entry.id);
+                    (update, state.status == BackgroundTaskStatus::Running)
+                };
+                if let (Some(observer), Some(update)) = (&observer, update) {
+                    observer.on_background_task_update(&update);
+                }
+                if !running {
+                    return;
+                }
+                drop(entry);
+                tokio::time::sleep(WATCH_INTERVAL).await;
+            }
+        });
+    }
+
     /// Read new output for `id`, optionally waiting for new output or exit.
     pub async fn read(&self, id: &str, filter: Option<&str>, wait_ms: u64) -> Result<ReadOutput, String> {
         let entry = self.lookup(id)?;
         let wait = Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
         let deadline = Instant::now() + wait;
+        let mut pending_update: Option<BackgroundTaskUpdate> = None;
         loop {
-            let (status, offset) = {
+            let (status, offset, update) = {
                 let mut state = entry.lock();
-                state.refresh();
-                (state.status, state.read_offset)
+                let update = state.refresh(&entry.id);
+                (state.status, state.read_offset, update)
             };
+            if pending_update.is_none() {
+                pending_update = update;
+            }
             let log_len = std::fs::metadata(self.log_path(&entry)?)
                 .map(|metadata| metadata.len())
                 .unwrap_or(0);
@@ -289,12 +357,13 @@ impl BackgroundTaskManager {
         }
 
         let mut state = entry.lock();
-        state.refresh();
+        let late_update = state.refresh(&entry.id);
         let snapshot = state.snapshot(&entry.id);
         let start = state.read_offset;
         let (text, consumed, has_more) = read_log_chunk(&state.output_path, start, MAX_READ_BYTES)?;
         state.read_offset = start + consumed as u64;
         drop(state);
+        self.notify(pending_update.or(late_update));
 
         let output = match filter {
             Some(filter) if !filter.is_empty() => text
@@ -318,34 +387,41 @@ impl BackgroundTaskManager {
     /// Terminate the task's process tree and wait briefly for it to exit.
     pub async fn kill(&self, id: &str) -> Result<BackgroundTaskSnapshot, String> {
         let entry = self.lookup(id)?;
+        let mut already_done: Option<(BackgroundTaskSnapshot, Option<BackgroundTaskUpdate>)> = None;
         {
             let mut state = entry.lock();
-            state.refresh();
+            let update = state.refresh(&entry.id);
             if state.status != BackgroundTaskStatus::Running {
-                return Ok(state.snapshot(&entry.id));
+                already_done = Some((state.snapshot(&entry.id), update));
+            } else {
+                state.killed = true;
+                if let Some(child) = state.child.as_mut() {
+                    child
+                        .terminate()
+                        .map_err(|error| format!("Failed to terminate background task {id}: {error}"))?;
+                }
             }
-            state.killed = true;
-            if let Some(child) = state.child.as_mut() {
-                child
-                    .terminate()
-                    .map_err(|error| format!("Failed to terminate background task {id}: {error}"))?;
-            }
+        }
+        if let Some((snapshot, update)) = already_done {
+            self.notify(update);
+            return Ok(snapshot);
         }
         let deadline = Instant::now() + KILL_WAIT;
         loop {
-            {
+            let (snapshot, update) = {
                 let mut state = entry.lock();
-                state.refresh();
-                if state.status != BackgroundTaskStatus::Running {
-                    let snapshot = state.snapshot(&entry.id);
-                    tracing::info!(
-                        target: "aion_tools",
-                        task_id = %snapshot.id,
-                        status = snapshot.status.as_str(),
-                        "background command terminated"
-                    );
-                    return Ok(snapshot);
-                }
+                let update = state.refresh(&entry.id);
+                (state.snapshot(&entry.id), update)
+            };
+            self.notify(update);
+            if snapshot.status != BackgroundTaskStatus::Running {
+                tracing::info!(
+                    target: "aion_tools",
+                    task_id = %snapshot.id,
+                    status = snapshot.status.as_str(),
+                    "background command terminated"
+                );
+                return Ok(snapshot);
             }
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -359,14 +435,18 @@ impl BackgroundTaskManager {
     /// Snapshot every tracked task (statuses refreshed).
     pub fn list(&self) -> Vec<BackgroundTaskSnapshot> {
         let entries: Vec<Arc<TaskEntry>> = self.tasks().values().cloned().collect();
-        let mut snapshots: Vec<BackgroundTaskSnapshot> = entries
-            .iter()
-            .map(|entry| {
-                let mut state = entry.lock();
-                state.refresh();
-                state.snapshot(&entry.id)
-            })
-            .collect();
+        let mut snapshots: Vec<BackgroundTaskSnapshot> = Vec::with_capacity(entries.len());
+        let mut updates: Vec<BackgroundTaskUpdate> = Vec::new();
+        for entry in &entries {
+            let mut state = entry.lock();
+            if let Some(update) = state.refresh(&entry.id) {
+                updates.push(update);
+            }
+            snapshots.push(state.snapshot(&entry.id));
+        }
+        for update in updates {
+            self.notify(Some(update));
+        }
         snapshots.sort_by(|left, right| left.id.cmp(&right.id));
         snapshots
     }
@@ -388,7 +468,9 @@ impl Drop for BackgroundTaskManager {
                 if let Some(child) = state.child.as_mut() {
                     let _terminate_result = child.terminate();
                 }
-                state.refresh();
+                // Manager is being dropped: refresh for bookkeeping only,
+                // no observer notification.
+                let _ = state.refresh(&entry.id);
             }
             // Persist the "killed" classification for snapshots taken between
             // terminate() and the OS reaping the exit status.

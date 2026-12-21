@@ -62,6 +62,16 @@ pub enum ProtocolEvent {
         message: String,
         requested_schema: Value,
     },
+    /// Background task reached a terminal state (natural exit or kill).
+    /// The task's output body is not included; read it with `BashOutput`.
+    BackgroundTaskUpdate {
+        task_id: String,
+        status: BackgroundTaskStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        output_path: String,
+        elapsed_ms: u64,
+    },
     PlanSubmitted {
         msg_id: String,
         call_id: String,
@@ -158,6 +168,34 @@ pub enum ToolStatus {
 }
 
 /// Lifecycle status of a session-scoped sub-agent.
+/// Terminal/live status of a background shell task (`ExecCommand` with
+/// `run_in_background`, `BashOutput`, `KillShell`, `ListBackgroundTasks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Killed,
+}
+
+impl BackgroundTaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+impl std::fmt::Display for BackgroundTaskStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentStatus {

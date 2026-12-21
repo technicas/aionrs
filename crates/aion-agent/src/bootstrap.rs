@@ -39,7 +39,7 @@ use crate::context::{SystemPromptCache, build_system_prompt_with_shell_and_tool_
 use crate::context_usage::PromptUsage;
 use crate::engine::AgentEngine;
 use crate::memory_tool::MemoryTool;
-use crate::output::OutputSink;
+use crate::output::{OutputSink, OutputSinkBackgroundObserver};
 use crate::plan::tools::{EnterPlanModeTool, ExitPlanModeTool};
 use crate::session::Session;
 use crate::skill_tool::SkillTool;
@@ -346,7 +346,10 @@ impl AgentBootstrap {
             workspace_path.to_path_buf(),
             self.config.tools.write_allow_paths.clone(),
         )));
-        let background_tasks = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let background_tasks = Arc::new(
+            BackgroundTaskManager::with_temp_dir()
+                .with_observer(Arc::new(OutputSinkBackgroundObserver::new(self.output.clone()))),
+        );
         registry.register(Box::new(ExecCommandTool::new_with_background_tasks(
             workspace_path.to_path_buf(),
             self.runtime_env.clone(),

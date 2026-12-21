@@ -1,4 +1,4 @@
-use aion_protocol::events::SubagentStatus;
+use aion_protocol::events::{BackgroundTaskStatus, SubagentStatus};
 
 /// Lifecycle update for a session-scoped sub-agent (background `Spawn`,
 /// `ListAgents`, `WaitAgent`, `InterruptAgent`, `ResumeAgent`,
@@ -14,6 +14,19 @@ pub struct SubagentUpdateEvent {
     pub tokens_in: Option<u64>,
     pub tokens_out: Option<u64>,
     pub elapsed_ms: Option<u64>,
+}
+
+/// Terminal update for a background shell task (`ExecCommand` with
+/// `run_in_background`). Emitted once per task when it stops running — by
+/// natural exit (completed/failed) or by `KillShell` (killed). The task's
+/// output body is not carried; read it with `BashOutput` / the output file.
+#[derive(Debug, Clone)]
+pub struct BackgroundTaskUpdateEvent {
+    pub task_id: String,
+    pub status: BackgroundTaskStatus,
+    pub exit_code: Option<i32>,
+    pub output_path: String,
+    pub elapsed_ms: u64,
 }
 
 /// Abstraction over output channels (terminal vs JSON stream protocol)
@@ -55,4 +68,10 @@ pub trait OutputSink: Send + Sync {
     /// Default implementation is a no-op so existing sinks (terminal, null,
     /// host adapters) keep working; protocol/host sinks override it.
     fn emit_subagent_update(&self, _event: &SubagentUpdateEvent) {}
+
+    /// Report a background task terminal state change.
+    ///
+    /// Default implementation is a no-op so existing sinks (terminal, null,
+    /// host adapters) keep working; protocol/host sinks override it.
+    fn emit_background_task_update(&self, _event: &BackgroundTaskUpdateEvent) {}
 }

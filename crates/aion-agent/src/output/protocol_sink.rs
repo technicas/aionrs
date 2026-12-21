@@ -4,7 +4,7 @@ use aion_config::compat::ProviderCompat;
 use aion_protocol::events::{Capabilities, ErrorInfo, ProtocolEvent, Usage};
 use aion_protocol::writer::{ProtocolEmitter, ProtocolWriter};
 
-use super::{OutputSink, SubagentUpdateEvent};
+use super::{BackgroundTaskUpdateEvent, OutputSink, SubagentUpdateEvent};
 
 /// JSON stream protocol output sink
 pub struct ProtocolSink {
@@ -159,6 +159,22 @@ impl OutputSink for ProtocolSink {
             .is_err()
         {
             tracing::debug!(target: "aion_agent", "failed to emit subagent_update event");
+        }
+    }
+
+    fn emit_background_task_update(&self, event: &BackgroundTaskUpdateEvent) {
+        if self
+            .writer
+            .emit(&ProtocolEvent::BackgroundTaskUpdate {
+                task_id: event.task_id.clone(),
+                status: event.status,
+                exit_code: event.exit_code,
+                output_path: event.output_path.clone(),
+                elapsed_ms: event.elapsed_ms,
+            })
+            .is_err()
+        {
+            tracing::debug!(target: "aion_agent", "failed to emit background_task_update event");
         }
     }
 }

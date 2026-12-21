@@ -426,6 +426,38 @@ The client declares MCP `elicitation` capability to a stdio/SSE server only when
 the host installed an elicitation handler, so this event is never emitted for
 hosts that do not answer it.
 
+### 1.19 `background_task_update`
+
+A background shell task (`ExecCommand` with `run_in_background: true`) reached
+a terminal state. Emitted exactly once per task, either when the process exits
+on its own (`completed` / `failed`) or when it is stopped by `KillShell` /
+`CloseAgent`-style teardown (`killed`). Driven by the background watcher, so
+no `BashOutput` / `ListBackgroundTasks` call is needed to discover the exit.
+
+```json
+{
+  "type": "background_task_update",
+  "task_id": "b0000001",
+  "status": "completed",
+  "exit_code": 0,
+  "output_path": "C:/Users/.../aionrs-background-.../b0000001.log",
+  "elapsed_ms": 4321
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `task_id` | string | Background task id (same as `BashOutput` `bash_id`) |
+| `status` | string | `completed` \| `failed` \| `killed` |
+| `exit_code` | integer? | Process exit code; omitted for `killed` (synthetic termination) and when unavailable |
+| `output_path` | string | Task log file path; read new output with `BashOutput` |
+| `elapsed_ms` | integer | Wall time from spawn to terminal transition |
+
+The event never carries the task's output body (that remains on `BashOutput` /
+the log file). No `running` event is emitted; tasks are running from the
+`ExecCommand` tool result onward. There is no client answer command for this
+event.
+
 ## 2. Client → Agent Commands (stdin)
 
 Every line is a JSON object with a `type` field.

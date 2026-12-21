@@ -502,3 +502,175 @@ mod tests {
         assert!(exec.description().contains("KillShell"));
     }
 }
+
+#[cfg(test)]
+mod observer_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use aion_config::shell::resolve_shell;
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        updates: Mutex<Vec<BackgroundTaskUpdate>>,
+    }
+
+    impl RecordingObserver {
+        fn updates(&self) -> Vec<BackgroundTaskUpdate> {
+            self.updates.lock().unwrap().clone()
+        }
+    }
+
+    impl BackgroundTaskObserver for RecordingObserver {
+        fn on_background_task_update(&self, update: &BackgroundTaskUpdate) {
+            self.updates.lock().unwrap().push(update.clone());
+        }
+    }
+
+    fn test_shell() -> &'static str {
+        if cfg!(windows) { "powershell" } else { "sh" }
+    }
+
+    fn ok_cmd() -> String {
+        if cfg!(windows) {
+            "Write-Output done".to_string()
+        } else {
+            "printf 'done\\n'".to_string()
+        }
+    }
+
+    fn failed_cmd() -> String {
+        if cfg!(windows) {
+            "Write-Output boom; exit 3".to_string()
+        } else {
+            "printf 'boom\\n'; exit 3".to_string()
+        }
+    }
+
+    fn long_cmd() -> String {
+        if cfg!(windows) {
+            "Start-Sleep -Seconds 30".to_string()
+        } else {
+            "sleep 30".to_string()
+        }
+    }
+
+    async fn wait_for_updates(observer: &RecordingObserver, count: usize) -> Vec<BackgroundTaskUpdate> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let updates = observer.updates();
+            if updates.len() >= count {
+                return updates;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("expected {count} background task updates, got {:?}", observer.updates());
+    }
+
+    fn manager_with(observer: Arc<RecordingObserver>) -> BackgroundTaskManager {
+        BackgroundTaskManager::with_temp_dir().with_observer(observer)
+    }
+
+    #[tokio::test]
+    async fn natural_exit_emits_one_terminal_update_without_tool_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::default());
+        let manager = Arc::new(manager_with(observer.clone()));
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let snapshot = manager.spawn(&ok_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+
+        let updates = wait_for_updates(&observer, 1).await;
+        let update = &updates[0];
+        assert_eq!(update.task_id, snapshot.id);
+        assert_eq!(update.status, BackgroundTaskStatus::Completed);
+        assert_eq!(update.exit_code, Some(0));
+        assert_eq!(update.output_path, snapshot.output_path);
+        assert!(update.output_path.exists());
+
+        // Later lazy refresh paths must not emit the same terminal update again.
+        let _ = manager.list();
+        let _ = manager.read(&snapshot.id, None, 0).await.unwrap();
+        let _ = manager.kill(&snapshot.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            observer.updates().len(),
+            1,
+            "terminal update must be emitted exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn nonzero_exit_emits_failed_update_with_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::default());
+        let manager = Arc::new(manager_with(observer.clone()));
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let snapshot = manager
+            .spawn(&failed_cmd(), &shell, dir.path(), &HashMap::new())
+            .unwrap();
+
+        let updates = wait_for_updates(&observer, 1).await;
+        assert_eq!(updates[0].task_id, snapshot.id);
+        assert_eq!(updates[0].status, BackgroundTaskStatus::Failed);
+        assert_eq!(updates[0].exit_code, Some(3));
+    }
+
+    #[tokio::test]
+    async fn kill_emits_single_killed_update_and_watcher_does_not_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::default());
+        let manager = Arc::new(manager_with(observer.clone()));
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let snapshot = manager.spawn(&long_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+
+        let killed = manager.kill(&snapshot.id).await.unwrap();
+        assert_eq!(killed.status, BackgroundTaskStatus::Killed);
+        let updates = wait_for_updates(&observer, 1).await;
+        assert_eq!(updates[0].task_id, snapshot.id);
+        assert_eq!(updates[0].status, BackgroundTaskStatus::Killed);
+        assert_eq!(updates[0].exit_code, None);
+
+        // Let several watcher ticks run: no duplicate update.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            observer.updates().len(),
+            1,
+            "kill must not double-emit with the watcher"
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_without_observer_still_refreshes_lazily() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let snapshot = manager.spawn(&ok_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let listed = manager.list();
+            if listed[0].status == BackgroundTaskStatus::Completed {
+                assert_eq!(listed[0].id, snapshot.id);
+                break;
+            }
+            assert!(Instant::now() < deadline, "task did not complete");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn manager_drop_emits_no_terminal_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::default());
+        {
+            let manager = manager_with(observer.clone());
+            let shell = resolve_shell(Some(test_shell())).unwrap();
+            manager.spawn(&long_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            observer.updates().is_empty(),
+            "dropping the manager must not emit terminal updates"
+        );
+    }
+}
