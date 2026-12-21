@@ -415,6 +415,8 @@ mod lifecycle_tests {
             HookEvent::SubagentStart => config.subagent_start = hooks,
             HookEvent::SubagentStop => config.subagent_stop = hooks,
             HookEvent::PermissionRequest => config.permission_request = hooks,
+            HookEvent::TurnEnd => config.turn_end = hooks,
+            HookEvent::SessionEnd => config.session_end = hooks,
         }
         config
     }
@@ -433,13 +435,15 @@ mod lifecycle_tests {
             HookEvent::SubagentStop => {
                 HookContext::subagent_stop(Some("sa_1"), "worker", "background", "completed", Some(3))
             }
+            HookEvent::TurnEnd => HookContext::turn_end("completed", Some(2), Some("sess-1")),
+            HookEvent::SessionEnd => HookContext::session_end("exit", Some("sess-1")),
         }
     }
 
     // --- TOML parsing ---
 
     #[test]
-    fn parse_all_ten_events_from_toml() {
+    fn parse_all_hook_events_from_toml() {
         let toml_text = r#"
 [[pre_tool_use]]
 name = "pre"
@@ -484,6 +488,16 @@ command = "echo sub-stop"
 name = "permission"
 tool_match = ["ExecCommand"]
 command = "echo permission"
+
+[[turn_end]]
+name = "turn-end"
+matcher = "completed|failed"
+command = "echo turn-end"
+
+[[session_end]]
+name = "session-end"
+matcher = "exit"
+command = "echo session-end"
 "#;
         let config: HooksConfig = toml::from_str(toml_text).expect("all ten events must parse");
         assert_eq!(config.pre_tool_use[0].name, "pre");
@@ -496,6 +510,9 @@ command = "echo permission"
         assert_eq!(config.subagent_start[0].name, "sub-start");
         assert_eq!(config.subagent_stop[0].name, "sub-stop");
         assert_eq!(config.permission_request[0].tool_match, vec!["ExecCommand"]);
+        assert_eq!(config.turn_end[0].matcher.as_deref(), Some("completed|failed"));
+        assert_eq!(config.session_end[0].matcher.as_deref(), Some("exit"));
+        assert_eq!(HookEvent::ALL.len(), 12);
         for event in HookEvent::ALL {
             assert_eq!(event.hooks(&config).len(), 1, "event {} missing", event.as_str());
         }
@@ -961,5 +978,215 @@ command = "echo pre"
         assert!(truncated.is_char_boundary(truncated.len()));
         // Short values are untouched.
         assert_eq!(truncate_hook_text("short", 64), "short");
+    }
+}
+
+#[cfg(test)]
+mod later_event_tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::shell::{ShellKind, default_shell};
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        notices: Mutex<Vec<HookEventNotice>>,
+    }
+
+    impl RecordingObserver {
+        fn notices(&self) -> Vec<HookEventNotice> {
+            self.notices.lock().unwrap().clone()
+        }
+    }
+
+    impl HookObserver for RecordingObserver {
+        fn on_hook_event(&self, notice: &HookEventNotice) {
+            self.notices.lock().unwrap().push(notice.clone());
+        }
+    }
+
+    fn hook_with(name: &str, matcher: Option<&str>, command: &str, timeout_ms: u64) -> HookDef {
+        HookDef {
+            name: name.to_string(),
+            tool_match: Vec::new(),
+            file_match: Vec::new(),
+            matcher: matcher.map(ToString::to_string),
+            command: command.to_string(),
+            timeout_ms,
+        }
+    }
+
+    fn env_equals_command(name: &str, expected: &str) -> String {
+        match default_shell().kind {
+            ShellKind::PowerShell => {
+                format!("if ($env:{name} -eq '{expected}') {{ exit 0 }} else {{ exit 1 }}")
+            }
+            ShellKind::Cmd => format!(r#"if "%{name}%"=="{expected}" (exit /b 0) else (exit /b 1)"#),
+            ShellKind::Bash | ShellKind::Zsh | ShellKind::Sh => format!(r#"[ "${name}" = "{expected}" ]"#),
+        }
+    }
+
+    fn slow_command() -> String {
+        match default_shell().kind {
+            ShellKind::PowerShell => "Start-Sleep -Seconds 5".to_string(),
+            ShellKind::Cmd => "ping -n 6 127.0.0.1 > nul".to_string(),
+            ShellKind::Bash | ShellKind::Zsh | ShellKind::Sh => "sleep 5".to_string(),
+        }
+    }
+
+    fn echo_command(text: &str) -> String {
+        match default_shell().kind {
+            ShellKind::PowerShell => format!("Write-Output '{text}'"),
+            ShellKind::Cmd => format!("echo {text}"),
+            _ => format!("printf '{text}\\n'"),
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_end_matches_status_and_exposes_env() {
+        let config = HooksConfig {
+            turn_end: vec![
+                hook_with(
+                    "on-failed",
+                    Some("failed"),
+                    &env_equals_command("TURN_STATUS", "failed"),
+                    5_000,
+                ),
+                hook_with(
+                    "on-completed",
+                    Some("completed"),
+                    &env_equals_command("TURN_TURNS", "3"),
+                    5_000,
+                ),
+            ],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+
+        let failed = engine
+            .run_event(
+                HookEvent::TurnEnd,
+                &HookContext::turn_end("failed", None, Some("sess-1")),
+            )
+            .await;
+        assert!(matches!(failed, HookOutcome::Completed { .. }));
+
+        let completed = engine
+            .run_event(
+                HookEvent::TurnEnd,
+                &HookContext::turn_end("completed", Some(3), Some("sess-1")),
+            )
+            .await;
+        assert!(matches!(completed, HookOutcome::Completed { .. }));
+    }
+
+    #[tokio::test]
+    async fn session_end_matches_reason_and_exposes_env() {
+        let config = HooksConfig {
+            session_end: vec![hook_with(
+                "on-exit",
+                Some("exit"),
+                &env_equals_command("SESSION_END_REASON", "exit"),
+                5_000,
+            )],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir());
+
+        let exit = engine
+            .run_event(HookEvent::SessionEnd, &HookContext::session_end("exit", Some("sess-1")))
+            .await;
+        assert!(matches!(exit, HookOutcome::Completed { .. }));
+
+        // A non-matching reason must not run the hook at all (no notices).
+        let observer = Arc::new(RecordingObserver::default());
+        let engine = engine.with_observer(observer.clone());
+        let other = engine
+            .run_event(HookEvent::SessionEnd, &HookContext::session_end("clear", None))
+            .await;
+        assert!(matches!(other, HookOutcome::Completed { ref messages } if messages.is_empty()));
+        assert!(observer.notices().is_empty(), "matcher must filter the hook");
+    }
+
+    #[tokio::test]
+    async fn observer_receives_ran_blocked_and_timed_out_notices_without_payloads() {
+        let observer = Arc::new(RecordingObserver::default());
+        let config = HooksConfig {
+            post_tool_use: vec![hook_with("ok", None, &echo_command("hook-output"), 5_000)],
+            pre_tool_use: vec![hook_with("deny", None, "exit 1", 5_000)],
+            turn_end: vec![hook_with("slow", None, &slow_command(), 100)],
+            ..Default::default()
+        };
+        let engine = HookEngine::new(config, std::env::temp_dir()).with_observer(observer.clone());
+
+        let post_ctx = HookContext::tool("Write", &json!({ "file_path": "secret.rs" })).with_tool_output("secret body");
+        let outcome = engine.run_event(HookEvent::PostToolUse, &post_ctx).await;
+        assert!(matches!(outcome, HookOutcome::Completed { .. }));
+        let block_ctx = HookContext::tool("Bash", &json!({}));
+        let outcome = engine.run_event(HookEvent::PreToolUse, &block_ctx).await;
+        assert!(matches!(outcome, HookOutcome::Blocked { .. }));
+        let outcome = engine
+            .run_event(HookEvent::TurnEnd, &HookContext::turn_end("completed", Some(1), None))
+            .await;
+        assert!(matches!(outcome, HookOutcome::Completed { .. }));
+
+        let notices = observer.notices();
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert_eq!(notices[0].event, HookEvent::PostToolUse);
+        assert_eq!(notices[0].hook, "ok");
+        assert_eq!(notices[0].action, HookAction::Ran);
+        assert_eq!(notices[0].level, HookNoticeLevel::Info);
+        assert_eq!(notices[0].tool.as_deref(), Some("Write"));
+
+        assert_eq!(notices[1].event, HookEvent::PreToolUse);
+        assert_eq!(notices[1].action, HookAction::Blocked);
+        assert_eq!(notices[1].level, HookNoticeLevel::Warn);
+        assert_eq!(notices[1].tool.as_deref(), Some("Bash"));
+
+        assert_eq!(notices[2].event, HookEvent::TurnEnd);
+        assert_eq!(notices[2].action, HookAction::TimedOut);
+        assert_eq!(notices[2].level, HookNoticeLevel::Warn);
+        assert!(notices[2].tool.is_none());
+
+        let debug = format!("{notices:?}");
+        assert!(!debug.contains("secret.rs"), "notice leaked tool input: {debug}");
+        assert!(!debug.contains("secret body"), "notice leaked tool output: {debug}");
+        assert!(!debug.contains("hook-output"), "notice leaked hook stdout: {debug}");
+    }
+
+    #[test]
+    fn hook_stdout_injection_joins_non_empty_stdout_and_truncates() {
+        let empty = HookOutputMessage {
+            hook: "quiet".to_string(),
+            text: "".to_string(),
+            stdout: "   ".to_string(),
+        };
+        assert_eq!(hook_stdout_injection(&[empty]), "");
+
+        let first = HookOutputMessage {
+            hook: "a".to_string(),
+            text: "stderr note".to_string(),
+            stdout: "ctx-a".to_string(),
+        };
+        let second = HookOutputMessage {
+            hook: "b".to_string(),
+            text: "".to_string(),
+            stdout: " ctx-b ".to_string(),
+        };
+        assert_eq!(
+            hook_stdout_injection(&[first, second]),
+            "[hook:a] ctx-a\n\n[hook:b] ctx-b"
+        );
+
+        let huge = HookOutputMessage {
+            hook: "big".to_string(),
+            text: String::new(),
+            stdout: "x".repeat(MAX_HOOK_TEXT_BYTES * 2),
+        };
+        let injected = hook_stdout_injection(&[huge]);
+        assert!(injected.len() <= MAX_HOOK_TEXT_BYTES, "len={}", injected.len());
+        assert!(injected.ends_with("...[truncated]"));
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aion_process::CommandRunner;
@@ -37,6 +38,15 @@ pub struct HooksConfig {
     pub subagent_stop: Vec<HookDef>,
     #[serde(default)]
     pub permission_request: Vec<HookDef>,
+    /// Runs once when a model turn ends naturally (completed, interrupted or
+    /// failed); advisory and non-blocking. `stop` remains the host-driven
+    /// cancel/kill/delete hook.
+    #[serde(default)]
+    pub turn_end: Vec<HookDef>,
+    /// Runs when a session exits; advisory and non-blocking (bounded grace
+    /// window, see `AgentEngine::run_session_end_hooks`).
+    #[serde(default)]
+    pub session_end: Vec<HookDef>,
 }
 
 /// A single hook definition
@@ -84,10 +94,12 @@ pub enum HookEvent {
     SubagentStart,
     SubagentStop,
     PermissionRequest,
+    TurnEnd,
+    SessionEnd,
 }
 
 impl HookEvent {
-    pub const ALL: [HookEvent; 10] = [
+    pub const ALL: [HookEvent; 12] = [
         HookEvent::PreToolUse,
         HookEvent::PostToolUse,
         HookEvent::PostToolUseFailure,
@@ -98,6 +110,8 @@ impl HookEvent {
         HookEvent::SubagentStart,
         HookEvent::SubagentStop,
         HookEvent::PermissionRequest,
+        HookEvent::TurnEnd,
+        HookEvent::SessionEnd,
     ];
 
     /// Snake-case event name, also passed as the `HOOK_EVENT` env variable.
@@ -113,6 +127,8 @@ impl HookEvent {
             Self::SubagentStart => "subagent_start",
             Self::SubagentStop => "subagent_stop",
             Self::PermissionRequest => "permission_request",
+            Self::TurnEnd => "turn_end",
+            Self::SessionEnd => "session_end",
         }
     }
 
@@ -140,6 +156,8 @@ impl HookEvent {
             Self::SessionStart => "session source",
             Self::PreCompact => "compact trigger",
             Self::SubagentStart | Self::SubagentStop => "subagent mode",
+            Self::TurnEnd => "turn status",
+            Self::SessionEnd => "session end reason",
             Self::Stop | Self::UserPromptSubmit => "none",
         }
     }
@@ -156,6 +174,8 @@ impl HookEvent {
             Self::SubagentStart => &config.subagent_start,
             Self::SubagentStop => &config.subagent_stop,
             Self::PermissionRequest => &config.permission_request,
+            Self::TurnEnd => &config.turn_end,
+            Self::SessionEnd => &config.session_end,
         }
     }
 }
@@ -178,6 +198,12 @@ pub struct HookContext {
     pub subagent_mode: Option<String>,
     pub subagent_status: Option<String>,
     pub subagent_turns: Option<usize>,
+    /// `turn_end`: `completed` | `interrupted` | `failed`.
+    pub turn_status: Option<String>,
+    /// `turn_end`: number of model turns counted in the run (when completed).
+    pub turn_turns: Option<usize>,
+    /// `session_end`: why the session ended (for example `exit`).
+    pub session_end_reason: Option<String>,
 }
 
 impl HookContext {
@@ -249,6 +275,23 @@ impl HookContext {
         }
     }
 
+    pub fn turn_end(status: &str, turns: Option<usize>, session_id: Option<&str>) -> Self {
+        Self {
+            turn_status: Some(status.to_string()),
+            turn_turns: turns,
+            session_id: session_id.map(str::to_string),
+            ..Self::default()
+        }
+    }
+
+    pub fn session_end(reason: &str, session_id: Option<&str>) -> Self {
+        Self {
+            session_end_reason: Some(reason.to_string()),
+            session_id: session_id.map(str::to_string),
+            ..Self::default()
+        }
+    }
+
     fn subject(&self, event: HookEvent) -> Option<&str> {
         match event {
             HookEvent::PreToolUse
@@ -258,6 +301,8 @@ impl HookContext {
             HookEvent::SessionStart => self.session_source.as_deref(),
             HookEvent::PreCompact => self.compact_trigger.as_deref(),
             HookEvent::SubagentStart | HookEvent::SubagentStop => self.subagent_mode.as_deref(),
+            HookEvent::TurnEnd => self.turn_status.as_deref(),
+            HookEvent::SessionEnd => self.session_end_reason.as_deref(),
             HookEvent::Stop | HookEvent::UserPromptSubmit => None,
         }
     }
@@ -296,11 +341,69 @@ pub enum HookOutcome {
     },
 }
 
+/// What happened to one hook invocation, for observability notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookAction {
+    /// Hook executed (zero or non-zero exit on a non-blocking event).
+    Ran,
+    /// A blocking hook exited non-zero and stopped the operation.
+    Blocked,
+    /// A blocking hook could not be executed.
+    Failed,
+    /// A hook exceeded its timeout.
+    TimedOut,
+}
+
+impl HookAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ran => "ran",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+/// Severity of an observability hook notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookNoticeLevel {
+    Info,
+    Warn,
+}
+
+impl HookNoticeLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+        }
+    }
+}
+
+/// Metadata-only notice for one hook invocation. Never carries prompts, tool
+/// input/output, hook commands or hook output text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookEventNotice {
+    pub event: HookEvent,
+    pub hook: String,
+    pub action: HookAction,
+    pub level: HookNoticeLevel,
+    /// Tool name for tool-scoped events; `None` otherwise.
+    pub tool: Option<String>,
+}
+
+/// Receives one [`HookEventNotice`] per hook invocation (observability only).
+pub trait HookObserver: Send + Sync {
+    fn on_hook_event(&self, notice: &HookEventNotice);
+}
+
 /// Event-driven hook engine
 pub struct HookEngine {
     config: HooksConfig,
     cwd: PathBuf,
     runtime_env: HashMap<String, String>,
+    observer: Option<Arc<dyn HookObserver>>,
 }
 
 impl HookEngine {
@@ -309,6 +412,7 @@ impl HookEngine {
             config,
             cwd,
             runtime_env: HashMap::new(),
+            observer: None,
         }
     }
 
@@ -317,7 +421,33 @@ impl HookEngine {
             config,
             cwd,
             runtime_env: runtime_env.into_iter().collect(),
+            observer: None,
         }
+    }
+
+    /// Install an observer that receives one metadata-only notice per hook
+    /// invocation (before its result is returned to the caller).
+    pub fn with_observer(mut self, observer: Arc<dyn HookObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    fn notify(&self, event: HookEvent, hook: &str, action: HookAction, level: HookNoticeLevel, ctx: &HookContext) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        let tool = if event.uses_tool_matching() {
+            ctx.tool_name.clone()
+        } else {
+            None
+        };
+        observer.on_hook_event(&HookEventNotice {
+            event,
+            hook: hook.to_string(),
+            action,
+            level,
+            tool,
+        });
     }
 
     /// Unified entry point: run every hook configured for `event` whose filters
@@ -342,11 +472,13 @@ impl HookEngine {
                 Ok(result) => {
                     let text = result.output.trim().to_string();
                     if !result.success && blocking {
+                        self.notify(event, &hook.name, HookAction::Blocked, HookNoticeLevel::Warn, ctx);
                         return HookOutcome::Blocked {
                             hook: hook.name.clone(),
                             output: result.output,
                         };
                     }
+                    self.notify(event, &hook.name, HookAction::Ran, HookNoticeLevel::Info, ctx);
                     if !text.is_empty() {
                         messages.push(HookOutputMessage {
                             hook: hook.name.clone(),
@@ -356,8 +488,14 @@ impl HookEngine {
                     }
                 }
                 Err(e) => {
+                    let timed_out = matches!(e, HookError::Timeout { .. });
+                    let (action, level) = if timed_out {
+                        (HookAction::TimedOut, HookNoticeLevel::Warn)
+                    } else {
+                        (HookAction::Failed, HookNoticeLevel::Warn)
+                    };
+                    self.notify(event, &hook.name, action, level, ctx);
                     if blocking {
-                        let timed_out = matches!(e, HookError::Timeout { .. });
                         return HookOutcome::Failed {
                             hook: hook.name.clone(),
                             error: e,
@@ -429,6 +567,8 @@ impl HookEngine {
             subagent_start,
             subagent_stop,
             permission_request,
+            turn_end,
+            session_end,
         } = additional;
         merge_vec(&mut self.config.pre_tool_use, pre_tool_use);
         merge_vec(&mut self.config.post_tool_use, post_tool_use);
@@ -440,6 +580,8 @@ impl HookEngine {
         merge_vec(&mut self.config.subagent_start, subagent_start);
         merge_vec(&mut self.config.subagent_stop, subagent_stop);
         merge_vec(&mut self.config.permission_request, permission_request);
+        merge_vec(&mut self.config.turn_end, turn_end);
+        merge_vec(&mut self.config.session_end, session_end);
     }
 
     fn build_env(&self, event: HookEvent, hook: &HookDef, ctx: &HookContext) -> HashMap<String, String> {
@@ -517,6 +659,19 @@ impl HookEngine {
                     }
                 }
             }
+            HookEvent::TurnEnd => {
+                if let Some(status) = ctx.turn_status.as_deref() {
+                    insert("TURN_STATUS", status);
+                }
+                if let Some(turns) = ctx.turn_turns {
+                    insert("TURN_TURNS", &turns.to_string());
+                }
+            }
+            HookEvent::SessionEnd => {
+                if let Some(reason) = ctx.session_end_reason.as_deref() {
+                    insert("SESSION_END_REASON", reason);
+                }
+            }
             HookEvent::PreToolUse | HookEvent::Stop => {}
         }
         env
@@ -559,6 +714,24 @@ pub fn truncate_hook_text(text: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}{}", &text[..end], marker)
+}
+
+/// Build the extra context block injected for hook stdout (`user_prompt_submit`
+/// and `post_tool_use`): one `[hook:<name>] <stdout>` entry per hook that wrote
+/// to stdout, joined by blank lines and truncated to [`MAX_HOOK_TEXT_BYTES`].
+/// Returns an empty string when no hook produced stdout.
+pub fn hook_stdout_injection(messages: &[HookOutputMessage]) -> String {
+    let parts: Vec<String> = messages
+        .iter()
+        .filter_map(|message| {
+            let stdout = message.stdout.trim();
+            (!stdout.is_empty()).then(|| format!("[hook:{}] {}", message.hook, stdout))
+        })
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    truncate_hook_text(&parts.join("\n\n"), MAX_HOOK_TEXT_BYTES)
 }
 
 fn matches_hook(hook: &HookDef, event: HookEvent, ctx: &HookContext, subject: Option<&str>) -> bool {
@@ -703,6 +876,8 @@ pub(crate) fn append_hooks(target: &mut HooksConfig, other: HooksConfig) {
     target.subagent_start.extend(other.subagent_start);
     target.subagent_stop.extend(other.subagent_stop);
     target.permission_request.extend(other.permission_request);
+    target.turn_end.extend(other.turn_end);
+    target.session_end.extend(other.session_end);
 }
 
 /// Warn once at config load about tool filters that have no effect on

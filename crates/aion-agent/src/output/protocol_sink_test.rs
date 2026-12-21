@@ -135,3 +135,92 @@ fn background_observer_forwards_tools_update_to_sink() {
     assert_eq!(json["exit_code"], 2);
     assert_eq!(json["output_path"], "logs/b0000003.log");
 }
+
+#[test]
+fn emit_hook_event_maps_to_protocol_event_without_payloads() {
+    use aion_protocol::events::{HookEventAction, HookEventLevel};
+
+    use super::{HookEventInfo, ProtocolSink};
+
+    let emitter = std::sync::Arc::new(RecordingEmitter::default());
+    let sink = ProtocolSink::with_emitter(emitter.clone());
+
+    sink.emit_hook_event(&HookEventInfo {
+        event: "post_tool_use".to_string(),
+        hook: "fmt".to_string(),
+        action: HookEventAction::Ran,
+        level: HookEventLevel::Info,
+        tool: Some("Edit".to_string()),
+    });
+    sink.emit_hook_event(&HookEventInfo {
+        event: "turn_end".to_string(),
+        hook: "end".to_string(),
+        action: HookEventAction::TimedOut,
+        level: HookEventLevel::Warn,
+        tool: None,
+    });
+
+    let events = emitter.events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    let first: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(first["type"], "hook_event");
+    assert_eq!(first["event"], "post_tool_use");
+    assert_eq!(first["hook"], "fmt");
+    assert_eq!(first["action"], "ran");
+    assert_eq!(first["level"], "info");
+    assert_eq!(first["tool"], "Edit");
+
+    let second: serde_json::Value = serde_json::from_str(&events[1]).unwrap();
+    assert_eq!(second["event"], "turn_end");
+    assert_eq!(second["action"], "timed_out");
+    assert_eq!(second["level"], "warn");
+    assert!(second.get("tool").is_none(), "tool must be omitted for non-tool events");
+    for event in [&first, &second] {
+        assert!(event.get("output").is_none());
+        assert!(event.get("command").is_none());
+    }
+}
+
+#[test]
+fn hook_observer_forwards_config_notice_to_sink() {
+    use aion_config::hooks::{HookAction, HookEvent, HookEventNotice, HookNoticeLevel, HookObserver};
+
+    use super::{HookEventInfo, OutputSink, ProtocolSink};
+    use crate::output::OutputSinkHookObserver;
+
+    struct CaptureSink(std::sync::Mutex<Vec<HookEventInfo>>);
+    impl OutputSink for CaptureSink {
+        fn emit_text_delta(&self, _: &str, _: &str) {}
+        fn emit_thinking(&self, _: &str, _: &str) {}
+        fn emit_tool_call(&self, _: &str, _: &str, _: &str) {}
+        fn emit_tool_result(&self, _: &str, _: &str, _: bool, _: &str) {}
+        fn emit_stream_start(&self, _: &str) {}
+        fn emit_stream_end(&self, _: &str, _: usize, _: u64, _: u64, _: u64, _: u64) {}
+        fn emit_error(&self, _: &str) {}
+        fn emit_info(&self, _: &str) {}
+        fn emit_hook_event(&self, event: &HookEventInfo) {
+            self.0.lock().unwrap().push(event.clone());
+        }
+    }
+
+    let sink = std::sync::Arc::new(CaptureSink(std::sync::Mutex::new(Vec::new())));
+    let observer = OutputSinkHookObserver::new(sink.clone());
+    observer.on_hook_event(&HookEventNotice {
+        event: HookEvent::PreToolUse,
+        hook: "deny".to_string(),
+        action: HookAction::Blocked,
+        level: HookNoticeLevel::Warn,
+        tool: Some("Bash".to_string()),
+    });
+
+    let captured = sink.0.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].event, "pre_tool_use");
+    assert_eq!(captured[0].hook, "deny");
+    assert_eq!(captured[0].action, aion_protocol::events::HookEventAction::Blocked);
+    assert_eq!(captured[0].level, aion_protocol::events::HookEventLevel::Warn);
+    assert_eq!(captured[0].tool.as_deref(), Some("Bash"));
+
+    // Keep ProtocolSink referenced so the import is exercised as well.
+    let _sink: ProtocolSink = ProtocolSink::with_emitter(std::sync::Arc::new(RecordingEmitter::default()));
+}

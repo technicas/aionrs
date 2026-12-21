@@ -1134,7 +1134,7 @@ max_sessions = 20                # auto-cleanup oldest
 # hook system: run shell commands at lifecycle events
 # Events: pre_tool_use, post_tool_use, post_tool_use_failure, stop,
 #         session_start, user_prompt_submit, pre_compact, subagent_start,
-#         subagent_stop, permission_request
+#         subagent_stop, permission_request, turn_end, session_end
 # [[hooks.post_tool_use]]
 # name = "rustfmt"
 # tool_match = ["Write", "Edit"]

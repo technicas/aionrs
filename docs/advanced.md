@@ -91,9 +91,12 @@ nothing (no queueing, no automatic eviction).
 ## Hook System
 
 Event-driven hooks execute shell commands at lifecycle points (tool calls,
-session start, user prompt submission, compaction, sub-agents, permission
-checks, session stop), enabling auto-formatting, linting, auditing, guards,
-and context injection.
+session and turn boundaries, user prompt submission, compaction, sub-agents,
+permission checks, session stop), enabling auto-formatting, linting, auditing,
+guards, and context injection. Every hook invocation also emits a
+metadata-only `hook_event` observability notice (event, hook name, action,
+level, tool name — never payloads, commands or output text); see
+[JSON Stream Protocol](json-stream-protocol.md#120-hook_event).
 
 ### Hook Types
 
@@ -109,6 +112,8 @@ and context injection.
 | `pre_compact` | Before microcompact or autocompact runs, and before `/compact` | No (advisory; cannot block compaction) | trigger: `auto`, `manual` |
 | `subagent_start` | Before a sub-agent (foreground or background) starts a run | No | mode: `foreground`, `background` |
 | `subagent_stop` | After a sub-agent run ends | No | mode: `foreground`, `background` |
+| `turn_end` | When a model run finishes naturally (returns `completed`, `interrupted`, or `failed`) | No (advisory) | turn status: `completed`, `interrupted`, `failed` |
+| `session_end` | When the host session exits (aionrs CLI natural exit; hosts call `AgentEngine::run_session_end_hooks`) | No (advisory; bounded by a 3 s grace window) | reason: `exit` |
 
 Notes:
 - `pre_tool_use` runs after tool approval; `permission_request` runs before the
@@ -118,11 +123,31 @@ Notes:
   turn's context as an extra text block (`[hook:<name>] <stdout>`). Multiple
   hooks are joined with blank lines and capped at 64 KiB. stderr is never
   injected.
+- A successful `post_tool_use` hook may likewise inject its **stdout** as a
+  follow-up context block for the next model request (`[hook:<name>] <stdout>`,
+  joined with blank lines, capped at 64 KiB on a UTF-8 boundary with
+  `...[truncated]`). Empty stdout injects nothing; the tool result itself is
+  unchanged. This applies uniformly to built-in tools and MCP tools.
+  `post_tool_use_failure` stdout is only logged and is **not** injected.
+- `turn_end` fires once per engine run that actually started a model turn:
+  `completed` (normal `EndTurn`, turn-budget/max-token endings), `interrupted`
+  (cancelled run), or `failed` (provider/engine error). A prompt blocked by
+  `user_prompt_submit` or a slash command never starts a turn and does not fire
+  it. `stop` remains the host-driven cancel/kill/delete hook. Sub-agent runs
+  also fire `turn_end` (they inherit the parent hook config and additionally
+  emit `subagent_stop`).
+- `session_end` is advisory and non-blocking: the host waits at most **3
+  seconds** for it on exit; hooks still running afterwards are abandoned and
+  their process tree is terminated.
 - `subagent_stop` status values: `completed`, `failed`, `interrupted`,
   `closed`. Foreground sub-agents leave `SUBAGENT_ID` unset; background
   sub-agents receive their `sa_…` id.
 - Sub-agents inherit the parent's hook configuration (same trust model).
 - Events without a subject (`stop`, `user_prompt_submit`) ignore `matcher`.
+- Hook invocations emit metadata-only `hook_event` notices (`event`, `hook`,
+  `action` = `ran|blocked|failed|timed_out`, `level` = `info|warn`, optional
+  `tool`) through `OutputSink::emit_hook_event`; they never include prompts,
+  tool input/output, hook commands or hook output text.
 - Compatibility: `pre_tool_use`, `post_tool_use` (for successful tools) and
   `stop` keep their previous behavior. `post_tool_use` no longer runs for
   failed tool calls — configure `post_tool_use_failure` for those.
@@ -195,6 +220,18 @@ command = "echo \"stop $SUBAGENT_NAME: $SUBAGENT_STATUS turns=$SUBAGENT_TURNS\" 
 name = "deny-rm-rf"
 tool_match = ["ExecCommand"]
 command = "printf '%s' \"$TOOL_INPUT_COMMAND\" | grep -q 'rm -rf /' && exit 1 || exit 0"
+
+# Record how each turn ended (advisory)
+[[hooks.turn_end]]
+name = "turn-log"
+matcher = "completed|failed|interrupted"
+command = "echo \"turn $TURN_STATUS turns=$TURN_TURNS\" >> .aionrs/turns.log"
+
+# Clean up when the session exits (advisory, 3 s grace window)
+[[hooks.session_end]]
+name = "cleanup"
+matcher = "exit"
+command = "rm -f .aionrs/tmp-*"
 ```
 
 ### Environment Variables
@@ -232,6 +269,9 @@ on a UTF-8 boundary and end with `...[truncated]`.
 | `SUBAGENT_MODE` | `foreground` or `background` |
 | `SUBAGENT_STATUS` | `completed`, `failed`, `interrupted`, or `closed` (`subagent_stop`) |
 | `SUBAGENT_TURNS` | Model turns used (`subagent_stop`, when available) |
+| `TURN_STATUS` | `completed`, `interrupted`, or `failed` (`turn_end`) |
+| `TURN_TURNS` | Model turns counted in the run (`turn_end`, when completed) |
+| `SESSION_END_REASON` | Why the session ended, e.g. `exit` (`session_end`) |
 
 ### Project hooks are opt-in
 

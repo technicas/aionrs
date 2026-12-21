@@ -458,6 +458,36 @@ the log file). No `running` event is emitted; tasks are running from the
 `ExecCommand` tool result onward. There is no client answer command for this
 event.
 
+### 1.20 `hook_event`
+
+Metadata-only observability notice for one hook invocation
+(`[[hooks.<event>]]`). Emitted once per hook that ran, before the
+corresponding hook outcome is applied; never carries prompts, tool input or
+output, hook commands, or hook output text.
+
+```json
+{
+  "type": "hook_event",
+  "event": "post_tool_use",
+  "hook": "rustfmt",
+  "action": "ran",
+  "level": "info",
+  "tool": "Edit"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `event` | string | Hook event name (`pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `permission_request`, `stop`, `session_start`, `user_prompt_submit`, `pre_compact`, `subagent_start`, `subagent_stop`, `turn_end`, `session_end`) |
+| `hook` | string | Hook `name` from config |
+| `action` | string | `ran` \| `blocked` \| `failed` \| `timed_out` |
+| `level` | string | `info` (successful run) or `warn` (blocked / failed / timed out) |
+| `tool` | string? | Tool name for tool-scoped events (`*_tool_use`, `permission_request`); omitted otherwise |
+
+Hosts also receive the same notice in-process via
+`OutputSink::emit_hook_event`. The event is informational only; there is no
+client answer command.
+
 ## 2. Client → Agent Commands (stdin)
 
 Every line is a JSON object with a `type` field.

@@ -18,7 +18,7 @@ use crate::context_usage::{
 };
 use crate::error::AgentError;
 use crate::orchestration::{ExecutionControl, execute_tool_calls, execute_tool_calls_with_approval};
-use crate::output::OutputSink;
+use crate::output::{OutputSink, OutputSinkHookObserver};
 use crate::plan::approval::PlanSubmitContext;
 use crate::plan::prompt::plan_mode_instructions;
 use crate::plan::state::PlanState;
@@ -36,9 +36,7 @@ use aion_compact::CompactLevel;
 use aion_config::compact::CompactConfig;
 use aion_config::compat::ProviderCompat;
 use aion_config::config::Config;
-use aion_config::hooks::{
-    HookContext, HookEngine, HookEvent, HookOutcome, HookOutputMessage, MAX_HOOK_TEXT_BYTES, truncate_hook_text,
-};
+use aion_config::hooks::{HookContext, HookEngine, HookEvent, HookOutcome, HookOutputMessage};
 use aion_protocol::events::ToolCategory;
 use aion_protocol::writer::ProtocolEmitter;
 use aion_protocol::{PlanApprovalManager, QuestionManager, ToolApprovalManager};
@@ -180,6 +178,10 @@ pub struct AgentEngine {
     commands: CommandRegistry,
 }
 
+/// Maximum time `run_session_end_hooks` waits for advisory `session_end`
+/// hooks so process exit is never blocked indefinitely.
+pub const SESSION_END_GRACE_MS: u64 = 3_000;
+
 impl AgentEngine {
     pub fn new(config: Config, tools: ToolRegistry, output: Arc<dyn OutputSink>, cwd: PathBuf) -> Self {
         let provider = create_provider(&config);
@@ -247,7 +249,10 @@ impl AgentEngine {
             tool_policy: ToolPolicy::default(),
             confirmer: Arc::new(Mutex::new(confirmer)),
             allow_list,
-            hooks: Some(HookEngine::new_with_env(config.hooks.clone(), cwd.clone(), runtime_env)),
+            hooks: Some(
+                HookEngine::new_with_env(config.hooks.clone(), cwd.clone(), runtime_env)
+                    .with_observer(Arc::new(OutputSinkHookObserver::new(Arc::clone(&output)))),
+            ),
             session_manager,
             current_session: None,
             output,
@@ -351,7 +356,10 @@ impl AgentEngine {
             tool_policy: ToolPolicy::default(),
             confirmer: Arc::new(Mutex::new(confirmer)),
             allow_list,
-            hooks: Some(HookEngine::new_with_env(config.hooks.clone(), cwd, runtime_env)),
+            hooks: Some(
+                HookEngine::new_with_env(config.hooks.clone(), cwd, runtime_env)
+                    .with_observer(Arc::new(OutputSinkHookObserver::new(Arc::clone(&output)))),
+            ),
             session_manager,
             current_session: Some(session),
             output,
@@ -530,7 +538,9 @@ impl AgentEngine {
             session_id = %session_id,
             msg_id = %msg_id,
         );
-        self.run_inner(content_blocks, msg_id).instrument(span).await
+        let result = self.run_inner(content_blocks, msg_id).instrument(span).await;
+        self.emit_turn_end_hooks(&result).await;
+        result
     }
 
     /// Set the turn id for the NEXT run. Hosts that mint their own turn ids
@@ -1853,6 +1863,60 @@ impl AgentEngine {
         self.save_session();
     }
 
+    /// Run `turn_end` hooks (advisory, non-blocking) for a finished run.
+    ///
+    /// Fires once per run that actually started a model turn:
+    /// `completed` (normal result, including turn-budget/max-token endings),
+    /// `interrupted` (cancelled run) or `failed` (provider/engine error).
+    /// A prompt blocked by `user_prompt_submit` never starts a turn and does
+    /// not fire `turn_end`; slash commands do not fire it either. `stop`
+    /// remains the host-driven cancel/kill/delete hook.
+    async fn emit_turn_end_hooks(&self, result: &Result<AgentResult, AgentError>) {
+        let Some(hook_engine) = &self.hooks else {
+            return;
+        };
+        if !hook_engine.has_event_hooks(HookEvent::TurnEnd) {
+            return;
+        }
+        let (status, turns) = match result {
+            Ok(result) => ("completed", Some(result.turns)),
+            Err(AgentError::Interrupted) => ("interrupted", None),
+            Err(AgentError::UserPromptBlocked { .. }) => return,
+            Err(_) => ("failed", None),
+        };
+        let session_id = self.current_session.as_ref().map(|s| s.id.clone());
+        let ctx = HookContext::turn_end(status, turns, session_id.as_deref());
+        let outcome = hook_engine.run_event(HookEvent::TurnEnd, &ctx).await;
+        log_hook_outcome(HookEvent::TurnEnd, outcome);
+    }
+
+    /// Run `session_end` hooks (advisory, non-blocking) when a session exits.
+    ///
+    /// Bounded by [`SESSION_END_GRACE_MS`]: hooks still running after the
+    /// grace window are abandoned (their process tree is terminated) and a
+    /// warning is logged, so exiting never blocks indefinitely. Hosts call
+    /// this once at natural end / teardown with a reason such as `exit`.
+    pub async fn run_session_end_hooks(&self, reason: &str) {
+        let Some(hook_engine) = &self.hooks else {
+            return;
+        };
+        if !hook_engine.has_event_hooks(HookEvent::SessionEnd) {
+            return;
+        }
+        let session_id = self.current_session.as_ref().map(|s| s.id.clone());
+        let ctx = HookContext::session_end(reason, session_id.as_deref());
+        let grace = std::time::Duration::from_millis(SESSION_END_GRACE_MS);
+        match tokio::time::timeout(grace, hook_engine.run_event(HookEvent::SessionEnd, &ctx)).await {
+            Ok(outcome) => log_hook_outcome(HookEvent::SessionEnd, outcome),
+            Err(_) => warn!(
+                target: "aion_agent",
+                hook_event = HookEvent::SessionEnd.as_str(),
+                grace_ms = SESSION_END_GRACE_MS,
+                "session_end hooks exceeded the grace window and were abandoned"
+            ),
+        }
+    }
+
     /// Run stop hooks when the agent session ends
     pub async fn run_stop_hooks(&self) {
         if let Some(hook_engine) = &self.hooks {
@@ -1979,17 +2043,7 @@ fn collect_prompt_text(blocks: &[ContentBlock]) -> String {
 
 /// Build the extra context block injected for `user_prompt_submit` stdout.
 fn user_prompt_injection(messages: &[HookOutputMessage]) -> String {
-    let parts: Vec<String> = messages
-        .iter()
-        .filter_map(|message| {
-            let stdout = message.stdout.trim();
-            (!stdout.is_empty()).then(|| format!("[hook:{}] {}", message.hook, stdout))
-        })
-        .collect();
-    if parts.is_empty() {
-        return String::new();
-    }
-    truncate_hook_text(&parts.join("\n\n"), MAX_HOOK_TEXT_BYTES)
+    aion_config::hooks::hook_stdout_injection(messages)
 }
 
 /// Log the outcome of a non-blocking lifecycle hook run without echoing payloads.

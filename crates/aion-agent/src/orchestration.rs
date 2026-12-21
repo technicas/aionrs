@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use crate::confirm::{ConfirmResult, ToolConfirmer};
 use crate::plan::approval::{PlanSubmitContext, normalize_feedback, resolve_plan};
 use crate::plan::tools::EXIT_PLAN_MODE_TOOL_NAME;
-use aion_config::hooks::{HookContext, HookEngine, HookEvent, HookOutcome};
+use aion_config::hooks::{HookContext, HookEngine, HookEvent, HookOutcome, hook_stdout_injection};
 use aion_protocol::events::{OutputType, ProtocolEvent, ToolCategory, ToolInfo, ToolStatus};
 use aion_protocol::writer::ProtocolEmitter;
 use aion_protocol::{
@@ -218,7 +218,7 @@ async fn execute_single(
         );
     }
 
-    let (result, modifier, follow_up_blocks) = match registry.get(name) {
+    let (result, modifier, mut follow_up_blocks) = match registry.get(name) {
         Some(tool) => {
             let max_size = tool.max_result_size();
             let execution = tool.execute_with_call_id(input.clone(), id).await;
@@ -280,9 +280,19 @@ async fn execute_single(
                 }
             }
         } else {
-            let messages = hook_engine.run_post_tool_use(name, input, &result.content).await;
-            for msg in messages {
-                tracing::info!(target: "aion_agent", hook_message = %msg, "post-tool-use hook output");
+            // Successful tools: collect post_tool_use output and inject any
+            // stdout as extra context for the next model request (the tool
+            // result itself is unchanged). `post_tool_use_failure` stdout is
+            // logged only and is not injected.
+            let ctx = HookContext::tool(name, input).with_tool_output(&result.content);
+            if let HookOutcome::Completed { messages } = hook_engine.run_event(HookEvent::PostToolUse, &ctx).await {
+                for msg in &messages {
+                    tracing::info!(target: "aion_agent", hook_message = %msg.formatted(), "post-tool-use hook output");
+                }
+                let injected = hook_stdout_injection(&messages);
+                if !injected.is_empty() {
+                    follow_up_blocks.push(ContentBlock::Text { text: injected });
+                }
             }
         }
     }

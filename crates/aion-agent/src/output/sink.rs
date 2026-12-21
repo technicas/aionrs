@@ -1,4 +1,4 @@
-use aion_protocol::events::{BackgroundTaskStatus, SubagentStatus};
+use aion_protocol::events::{BackgroundTaskStatus, HookEventAction, HookEventLevel, SubagentStatus};
 
 /// Lifecycle update for a session-scoped sub-agent (background `Spawn`,
 /// `ListAgents`, `WaitAgent`, `InterruptAgent`, `ResumeAgent`,
@@ -27,6 +27,17 @@ pub struct BackgroundTaskUpdateEvent {
     pub exit_code: Option<i32>,
     pub output_path: String,
     pub elapsed_ms: u64,
+}
+
+/// Metadata-only observability notice for one hook invocation. Never carries
+/// prompts, tool input/output, hook commands or hook output text.
+#[derive(Debug, Clone)]
+pub struct HookEventInfo {
+    pub event: String,
+    pub hook: String,
+    pub action: HookEventAction,
+    pub level: HookEventLevel,
+    pub tool: Option<String>,
 }
 
 /// Abstraction over output channels (terminal vs JSON stream protocol)
@@ -74,4 +85,10 @@ pub trait OutputSink: Send + Sync {
     /// Default implementation is a no-op so existing sinks (terminal, null,
     /// host adapters) keep working; protocol/host sinks override it.
     fn emit_background_task_update(&self, _event: &BackgroundTaskUpdateEvent) {}
+
+    /// Report one hook invocation (observability; metadata only).
+    ///
+    /// Default implementation is a no-op so existing sinks (terminal, null,
+    /// host adapters) keep working; protocol/host sinks override it.
+    fn emit_hook_event(&self, _event: &HookEventInfo) {}
 }

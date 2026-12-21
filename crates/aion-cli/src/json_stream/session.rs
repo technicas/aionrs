@@ -138,6 +138,7 @@ pub(crate) async fn run(
     ask_manager.cancel_all();
     plan_approval_manager.cancel_all();
     engine.run_stop_hooks().await;
+    engine.run_session_end_hooks("exit").await;
     result.subagent_manager.close_all_and_wait().await;
     for mgr in &result.mcp_managers {
         mgr.shutdown().await;

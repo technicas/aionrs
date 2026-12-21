@@ -164,6 +164,8 @@ pub fn to_hook_defs(config: &SkillHooksConfig, skill_name: &str) -> HooksConfig 
         subagent_start: build_defs(&config.subagent_start, skill_name, "subagent_start", false),
         subagent_stop: build_defs(&config.subagent_stop, skill_name, "subagent_stop", false),
         permission_request: build_defs(&config.permission_request, skill_name, "permission_request", true),
+        turn_end: Vec::new(),
+        session_end: Vec::new(),
     }
 }
 

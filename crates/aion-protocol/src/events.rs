@@ -72,6 +72,20 @@ pub enum ProtocolEvent {
         output_path: String,
         elapsed_ms: u64,
     },
+    /// Observability notice for one hook invocation (`[hooks.<event>]`).
+    /// Carries metadata only — never prompts, tool input/output, hook
+    /// commands or hook output text.
+    HookEvent {
+        /// Hook event name, e.g. `post_tool_use`, `turn_end`, `session_end`.
+        event: String,
+        /// Hook name from config (`[[hooks.<event>]] name`).
+        hook: String,
+        action: HookEventAction,
+        level: HookEventLevel,
+        /// Tool name for tool-scoped hook events; omitted otherwise.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+    },
     PlanSubmitted {
         msg_id: String,
         call_id: String,
@@ -168,6 +182,60 @@ pub enum ToolStatus {
 }
 
 /// Lifecycle status of a session-scoped sub-agent.
+/// What happened to one hook invocation (observability only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEventAction {
+    /// Hook executed (zero or non-zero exit on a non-blocking event).
+    Ran,
+    /// A blocking hook exited non-zero and stopped the operation.
+    Blocked,
+    /// A blocking hook could not be executed.
+    Failed,
+    /// A hook exceeded its timeout.
+    TimedOut,
+}
+
+impl HookEventAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ran => "ran",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+impl std::fmt::Display for HookEventAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Severity of an observability hook notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEventLevel {
+    Info,
+    Warn,
+}
+
+impl HookEventLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+        }
+    }
+}
+
+impl std::fmt::Display for HookEventLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Terminal/live status of a background shell task (`ExecCommand` with
 /// `run_in_background`, `BashOutput`, `KillShell`, `ListBackgroundTasks`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
