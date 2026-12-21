@@ -47,7 +47,7 @@ Emitted once after initialization completes. Client MUST wait for this before se
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `version` | string | Protocol version (semver) |
+| `version` | string | Protocol version (semver, currently `0.3.0`; emitted from `aion_protocol::JSON_STREAM_PROTOCOL_VERSION`) |
 | `session_id` | string? | Session ID (omitted when sessions are disabled in config) |
 | `capabilities.tool_approval` | bool | Whether agent supports pause-and-wait tool approval |
 | `capabilities.image_input` | string | Resolved image-input capability: `supported`, `unsupported`, or `unknown` |

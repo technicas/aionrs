@@ -318,3 +318,25 @@ fn hook_observer_forwards_config_notice_to_sink() {
     // Keep ProtocolSink referenced so the import is exercised as well.
     let _sink: ProtocolSink = ProtocolSink::with_emitter(std::sync::Arc::new(RecordingEmitter::default()));
 }
+
+#[test]
+fn emit_ready_uses_json_stream_protocol_version() {
+    use aion_config::compat::ProviderCompat;
+
+    let emitter = std::sync::Arc::new(RecordingEmitter::default());
+    let sink = ProtocolSink::with_emitter(emitter.clone());
+
+    sink.emit_ready(&ProviderCompat::default(), false, Some("sess-1".to_string()), "default");
+
+    let events = emitter.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let json: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(json["type"], "ready");
+    assert_eq!(json["session_id"], "sess-1");
+    assert_eq!(
+        json["version"],
+        aion_protocol::JSON_STREAM_PROTOCOL_VERSION,
+        "ready.version must match the JSON stream protocol version constant"
+    );
+    assert_eq!(json["version"], "0.3.0");
+}

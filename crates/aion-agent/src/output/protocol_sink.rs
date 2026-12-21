@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use aion_config::compat::ProviderCompat;
+use aion_protocol::JSON_STREAM_PROTOCOL_VERSION;
 use aion_protocol::events::{Capabilities, ErrorInfo, ProtocolEvent, Usage};
 use aion_protocol::writer::{ProtocolEmitter, ProtocolWriter};
 
@@ -24,7 +25,7 @@ impl ProtocolSink {
     /// Emit the ready event at session start
     pub fn emit_ready(&self, compat: &ProviderCompat, has_mcp: bool, session_id: Option<String>, current_mode: &str) {
         let _ = self.writer.emit(&ProtocolEvent::Ready {
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: JSON_STREAM_PROTOCOL_VERSION.to_string(),
             session_id,
             capabilities: Self::build_capabilities(compat, has_mcp, current_mode),
         });
