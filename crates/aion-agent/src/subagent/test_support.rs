@@ -10,7 +10,7 @@ use aion_providers::{LlmProvider, ProviderError};
 use aion_types::llm::{LlmEvent, LlmRequest};
 use aion_types::message::{ContentBlock, Message, StopReason, TokenUsage};
 
-use crate::output::{OutputSink, SubagentUpdateEvent};
+use crate::output::{OutputSink, SubagentStepEvent, SubagentUpdateEvent};
 use crate::spawner::{AgentSpawner, SubAgentConfig};
 use crate::tool_policy::ToolPolicy;
 
@@ -206,11 +206,16 @@ impl LlmProvider for ScriptedProvider {
 #[derive(Default)]
 pub(crate) struct RecordingSink {
     updates: Mutex<Vec<SubagentUpdateEvent>>,
+    steps: Mutex<Vec<SubagentStepEvent>>,
 }
 
 impl RecordingSink {
     pub(crate) fn updates(&self) -> Vec<SubagentUpdateEvent> {
         self.updates.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn steps(&self) -> Vec<SubagentStepEvent> {
+        self.steps.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -234,6 +239,12 @@ impl OutputSink for RecordingSink {
     fn emit_info(&self, _msg: &str) {}
     fn emit_subagent_update(&self, event: &SubagentUpdateEvent) {
         self.updates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event.clone());
+    }
+    fn emit_subagent_step(&self, event: &SubagentStepEvent) {
+        self.steps
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(event.clone());

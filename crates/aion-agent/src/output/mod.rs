@@ -9,4 +9,4 @@ pub mod terminal;
 pub use background_observer::OutputSinkBackgroundObserver;
 pub use formatter::OutputFormatter;
 pub use hook_observer::OutputSinkHookObserver;
-pub use sink::{BackgroundTaskUpdateEvent, HookEventInfo, OutputSink, SubagentUpdateEvent};
+pub use sink::{BackgroundTaskUpdateEvent, HookEventInfo, OutputSink, SubagentStepEvent, SubagentUpdateEvent};

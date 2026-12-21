@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -14,6 +14,7 @@ use crate::output::SubagentUpdateEvent;
 use crate::spawner::SubAgentConfig;
 
 use super::notifier::{NoticeStatus, SubagentNotice, SubagentNotifier};
+use super::steps::SubagentStepTracker;
 
 /// Commands delivered to a background sub-agent driver task.
 pub(crate) enum SubagentCommand {
@@ -58,8 +59,6 @@ struct SubagentInner {
     elapsed_ms: u64,
     active_since: Option<Instant>,
     pending_messages: VecDeque<String>,
-    /// Monotonic run version; bumped when a terminal entry starts a new run.
-    run_seq: u64,
 }
 
 /// Shared state for one session-scoped sub-agent.
@@ -76,6 +75,9 @@ pub(crate) struct SubagentEntry {
     inner: Mutex<SubagentInner>,
     updates: Arc<watch::Sender<u64>>,
     notifier: Arc<SubagentNotifier>,
+    /// Monotonic run version; bumped when a terminal entry starts a new run.
+    run_seq: Arc<AtomicU64>,
+    step_tracker: Arc<SubagentStepTracker>,
 }
 
 impl SubagentEntry {
@@ -89,6 +91,8 @@ impl SubagentEntry {
         cmd_tx: mpsc::UnboundedSender<SubagentCommand>,
         updates: Arc<watch::Sender<u64>>,
         notifier: Arc<SubagentNotifier>,
+        run_seq: Arc<AtomicU64>,
+        step_tracker: Arc<SubagentStepTracker>,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -110,10 +114,11 @@ impl SubagentEntry {
                 elapsed_ms: 0,
                 active_since: Some(now),
                 pending_messages: VecDeque::new(),
-                run_seq: 1,
             }),
             updates,
             notifier,
+            run_seq,
+            step_tracker,
         }
     }
 
@@ -131,14 +136,24 @@ impl SubagentEntry {
 
     /// Current run version of this entry.
     pub(crate) fn run_seq(&self) -> u64 {
-        self.lock_inner().run_seq
+        self.run_seq.load(Ordering::Acquire)
     }
 
     /// Snapshot paired with the run version it was taken at, so callers can
     /// acknowledge exactly the run they observed.
+    ///
+    /// `begin_run_locked` bumps `run_seq` while holding the inner lock, so
+    /// reading it under the same lock yields a consistent pair.
     pub(crate) fn snapshot_with_seq(&self) -> (SubagentSnapshot, u64) {
         let inner = self.lock_inner();
-        (self.snapshot_locked(&inner), inner.run_seq)
+        let snapshot = self.snapshot_locked(&inner);
+        let run_seq = self.run_seq.load(Ordering::Acquire);
+        (snapshot, run_seq)
+    }
+
+    /// Subscribe to entry status-change notifications.
+    pub(crate) fn subscribe_updates(&self) -> watch::Receiver<u64> {
+        self.updates.subscribe()
     }
 
     pub(crate) fn is_close_requested(&self) -> bool {
@@ -189,6 +204,10 @@ impl SubagentEntry {
             tokens_in: Some(snapshot.input_tokens),
             tokens_out: Some(snapshot.output_tokens),
             elapsed_ms: Some(snapshot.elapsed_ms),
+            steps_total: {
+                let total = self.step_tracker.steps_total();
+                (total > 0).then_some(total)
+            },
         }
     }
 
@@ -359,7 +378,7 @@ impl SubagentEntry {
         Some(SubagentNotice {
             subagent_id: self.id.clone(),
             name: self.name.clone(),
-            run_seq: inner.run_seq,
+            run_seq: self.run_seq(),
             status,
             turns: inner.turns,
             tokens_in: inner.usage.input_tokens,
@@ -377,7 +396,7 @@ impl SubagentEntry {
     fn begin_run_locked(&self, inner: &mut SubagentInner) {
         self.cancel.reset();
         self.clear_pending_locked(inner, "run_started");
-        inner.run_seq = inner.run_seq.wrapping_add(1);
+        self.run_seq.fetch_add(1, Ordering::AcqRel);
         inner.status = SubagentStatus::Running;
         inner.result_text = None;
         inner.error = None;

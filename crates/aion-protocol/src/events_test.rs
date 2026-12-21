@@ -257,6 +257,7 @@ mod tests {
             tokens_in: Some(120),
             tokens_out: Some(45),
             elapsed_ms: Some(1500),
+            steps_total: Some(7),
         };
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "subagent_update");
@@ -269,6 +270,7 @@ mod tests {
         assert_eq!(json["tokens_in"], 120);
         assert_eq!(json["tokens_out"], 45);
         assert_eq!(json["elapsed_ms"], 1500);
+        assert_eq!(json["steps_total"], 7);
 
         let minimal = ProtocolEvent::SubagentUpdate {
             subagent_id: "sa_1".to_string(),
@@ -280,6 +282,7 @@ mod tests {
             tokens_in: None,
             tokens_out: None,
             elapsed_ms: None,
+            steps_total: None,
         };
         let json = serde_json::to_value(&minimal).unwrap();
         assert_eq!(json["status"], "closed");
@@ -290,6 +293,7 @@ mod tests {
             "tokens_in",
             "tokens_out",
             "elapsed_ms",
+            "steps_total",
         ] {
             assert!(json.get(key).is_none(), "{key} omitted when absent: {json}");
         }
@@ -312,5 +316,97 @@ mod tests {
         ] {
             assert!(status.is_terminal(), "{status} should be terminal");
         }
+    }
+    #[test]
+    fn test_subagent_step_event_serialization_carries_no_payloads() {
+        let running = ProtocolEvent::SubagentStep {
+            subagent_id: "sa_deadbeef".to_string(),
+            run_seq: 2,
+            step_index: 1,
+            call_id: "call_read_1".to_string(),
+            tool_name: "Read".to_string(),
+            status: StepStatus::Running,
+            elapsed_ms: None,
+        };
+        let json = serde_json::to_value(&running).unwrap();
+        assert_eq!(json["type"], "subagent_step");
+        assert_eq!(json["subagent_id"], "sa_deadbeef");
+        assert_eq!(json["run_seq"], 2);
+        assert_eq!(json["step_index"], 1);
+        assert_eq!(json["call_id"], "call_read_1");
+        assert_eq!(json["tool_name"], "Read");
+        assert_eq!(json["status"], "running");
+        assert!(json.get("elapsed_ms").is_none(), "running elapsed_ms omitted: {json}");
+        for forbidden in ["input", "output", "content", "text", "args", "thinking"] {
+            assert!(
+                json.get(forbidden).is_none(),
+                "subagent_step must not carry {forbidden}: {json}"
+            );
+        }
+
+        let failed = ProtocolEvent::SubagentStep {
+            subagent_id: "sa_deadbeef".to_string(),
+            run_seq: 2,
+            step_index: 2,
+            call_id: "call_exec_2".to_string(),
+            tool_name: "ExecCommand".to_string(),
+            status: StepStatus::Error,
+            elapsed_ms: Some(87),
+        };
+        let json = serde_json::to_value(&failed).unwrap();
+        assert_eq!(json["status"], "error");
+        assert_eq!(json["elapsed_ms"], 87);
+
+        let done = ProtocolEvent::SubagentStep {
+            subagent_id: "sa_deadbeef".to_string(),
+            run_seq: 2,
+            step_index: 3,
+            call_id: "call_glob_3".to_string(),
+            tool_name: "Glob".to_string(),
+            status: StepStatus::Done,
+            elapsed_ms: Some(12),
+        };
+        assert_eq!(serde_json::to_value(&done).unwrap()["status"], "done");
+    }
+
+    #[test]
+    fn test_subagent_update_includes_optional_steps_total() {
+        let event = ProtocolEvent::SubagentUpdate {
+            subagent_id: "sa_1".to_string(),
+            name: "worker".to_string(),
+            status: SubagentStatus::Completed,
+            parent_call_id: None,
+            description: None,
+            turns: Some(1),
+            tokens_in: None,
+            tokens_out: None,
+            elapsed_ms: Some(10),
+            steps_total: Some(47),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["steps_total"], 47);
+
+        let without = ProtocolEvent::SubagentUpdate {
+            subagent_id: "sa_1".to_string(),
+            name: "worker".to_string(),
+            status: SubagentStatus::Running,
+            parent_call_id: None,
+            description: None,
+            turns: None,
+            tokens_in: None,
+            tokens_out: None,
+            elapsed_ms: None,
+            steps_total: None,
+        };
+        let json = serde_json::to_value(&without).unwrap();
+        assert!(
+            json.get("steps_total").is_none(),
+            "steps_total omitted when absent: {json}"
+        );
+    }
+
+    #[test]
+    fn json_stream_protocol_version_constant_is_0_3_0() {
+        assert_eq!(crate::JSON_STREAM_PROTOCOL_VERSION, "0.3.0");
     }
 }

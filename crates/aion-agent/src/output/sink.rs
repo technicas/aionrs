@@ -1,4 +1,4 @@
-use aion_protocol::events::{BackgroundTaskStatus, HookEventAction, HookEventLevel, SubagentStatus};
+use aion_protocol::events::{BackgroundTaskStatus, HookEventAction, HookEventLevel, StepStatus, SubagentStatus};
 
 /// Lifecycle update for a session-scoped sub-agent (background `Spawn`,
 /// `ListAgents`, `WaitAgent`, `InterruptAgent`, `ResumeAgent`,
@@ -13,6 +13,24 @@ pub struct SubagentUpdateEvent {
     pub turns: Option<usize>,
     pub tokens_in: Option<u64>,
     pub tokens_out: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+    /// Total tool steps executed by the sub-agent across runs (including
+    /// steps beyond the emitted `subagent_step` cap).
+    pub steps_total: Option<u64>,
+}
+
+/// Lightweight tool-call lifecycle step inside a background sub-agent.
+///
+/// Carries metadata only — never tool input, tool output, or model
+/// text/thinking.
+#[derive(Debug, Clone)]
+pub struct SubagentStepEvent {
+    pub subagent_id: String,
+    pub run_seq: u64,
+    pub step_index: u32,
+    pub call_id: String,
+    pub tool_name: String,
+    pub status: StepStatus,
     pub elapsed_ms: Option<u64>,
 }
 
@@ -79,6 +97,12 @@ pub trait OutputSink: Send + Sync {
     /// Default implementation is a no-op so existing sinks (terminal, null,
     /// host adapters) keep working; protocol/host sinks override it.
     fn emit_subagent_update(&self, _event: &SubagentUpdateEvent) {}
+
+    /// Report a lightweight tool-call step inside a background sub-agent.
+    ///
+    /// Default implementation is a no-op so existing sinks (terminal, null,
+    /// host adapters) keep working; protocol/host sinks override it.
+    fn emit_subagent_step(&self, _event: &SubagentStepEvent) {}
 
     /// Report a background task terminal state change.
     ///

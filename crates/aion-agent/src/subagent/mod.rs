@@ -6,6 +6,7 @@ mod manager;
 pub(crate) mod notifier;
 mod runtime;
 mod state;
+pub(crate) mod steps;
 mod tools;
 
 pub use manager::{

@@ -167,6 +167,7 @@ impl AgentSpawner {
         max_turns: usize,
         max_tokens: u32,
         cancel: Arc<crate::cancel::CancelFlag>,
+        output: Arc<dyn OutputSink>,
     ) -> AgentEngine {
         let mut config = self.base_config.clone();
         config.max_turns = Some(max_turns);
@@ -182,7 +183,6 @@ impl AgentSpawner {
             &self.runtime_env,
             &self.base_config.tools.write_allow_paths,
         );
-        let output: Arc<dyn OutputSink> = Arc::new(NullSink);
         let mut engine = AgentEngine::new_with_provider_and_env(
             self.provider.clone(),
             config,

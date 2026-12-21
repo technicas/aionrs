@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use aion_protocol::events::SubagentStatus;
 use aion_types::message::{StopReason, TokenUsage};
@@ -8,6 +10,9 @@ use crate::cancel::CancelFlag;
 use crate::engine::AgentResult;
 use crate::spawner::SubAgentConfig;
 
+use crate::output::null_sink::NullSink;
+
+use super::super::steps::SubagentStepTracker;
 use super::{SendDecision, SubagentCommand, SubagentEntry, prompt_preview};
 
 fn make_entry() -> (Arc<SubagentEntry>, mpsc::UnboundedReceiver<SubagentCommand>) {
@@ -20,6 +25,13 @@ fn make_entry() -> (Arc<SubagentEntry>, mpsc::UnboundedReceiver<SubagentCommand>
     };
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (updates_tx, _) = watch::channel(0u64);
+    let run_seq = Arc::new(AtomicU64::new(1));
+    let tracker = Arc::new(SubagentStepTracker::new(
+        "sa_test0001".to_string(),
+        Arc::new(NullSink),
+        Arc::clone(&run_seq),
+        Duration::from_millis(250),
+    ));
     let entry = Arc::new(SubagentEntry::new(
         "sa_test0001".to_string(),
         0,
@@ -29,6 +41,8 @@ fn make_entry() -> (Arc<SubagentEntry>, mpsc::UnboundedReceiver<SubagentCommand>
         cmd_tx,
         Arc::new(updates_tx),
         Arc::new(SubagentNotifier::new(true, 1000)),
+        run_seq,
+        tracker,
     ));
     (entry, cmd_rx)
 }
@@ -229,6 +243,13 @@ fn make_entry_with_notifier() -> (
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (updates_tx, _) = watch::channel(0u64);
     let notifier = Arc::new(SubagentNotifier::new(true, 1000));
+    let run_seq = Arc::new(AtomicU64::new(1));
+    let tracker = Arc::new(SubagentStepTracker::new(
+        "sa_test0002".to_string(),
+        Arc::new(NullSink),
+        Arc::clone(&run_seq),
+        Duration::from_millis(250),
+    ));
     let entry = Arc::new(SubagentEntry::new(
         "sa_test0002".to_string(),
         0,
@@ -238,6 +259,8 @@ fn make_entry_with_notifier() -> (
         cmd_tx,
         Arc::new(updates_tx),
         Arc::clone(&notifier),
+        run_seq,
+        tracker,
     ));
     (entry, cmd_rx, notifier)
 }

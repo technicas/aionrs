@@ -36,6 +36,7 @@ fn emit_subagent_update_maps_to_protocol_event() {
         tokens_in: Some(120),
         tokens_out: Some(45),
         elapsed_ms: Some(1500),
+        steps_total: Some(4),
     });
 
     let events = emitter.events.lock().unwrap();
@@ -51,6 +52,45 @@ fn emit_subagent_update_maps_to_protocol_event() {
     assert_eq!(json["tokens_in"], 120);
     assert_eq!(json["tokens_out"], 45);
     assert_eq!(json["elapsed_ms"], 1500);
+    assert_eq!(json["steps_total"], 4);
+}
+
+#[test]
+fn emit_subagent_step_maps_to_protocol_event_without_payloads() {
+    use aion_protocol::events::StepStatus;
+
+    use super::{ProtocolSink, SubagentStepEvent};
+
+    let emitter = std::sync::Arc::new(RecordingEmitter::default());
+    let sink = ProtocolSink::with_emitter(emitter.clone());
+
+    sink.emit_subagent_step(&SubagentStepEvent {
+        subagent_id: "sa_1234abcd".to_string(),
+        run_seq: 2,
+        step_index: 3,
+        call_id: "call_read_1".to_string(),
+        tool_name: "Read".to_string(),
+        status: StepStatus::Done,
+        elapsed_ms: Some(42),
+    });
+
+    let events = emitter.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let json: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(json["type"], "subagent_step");
+    assert_eq!(json["subagent_id"], "sa_1234abcd");
+    assert_eq!(json["run_seq"], 2);
+    assert_eq!(json["step_index"], 3);
+    assert_eq!(json["call_id"], "call_read_1");
+    assert_eq!(json["tool_name"], "Read");
+    assert_eq!(json["status"], "done");
+    assert_eq!(json["elapsed_ms"], 42);
+    for forbidden in ["input", "output", "content", "text", "args", "thinking", "file_path"] {
+        assert!(
+            json.get(forbidden).is_none(),
+            "subagent_step must not carry {forbidden}: {json}"
+        );
+    }
 }
 
 #[test]

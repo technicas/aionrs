@@ -109,6 +109,25 @@ pub enum ProtocolEvent {
         tokens_out: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         elapsed_ms: Option<u64>,
+        /// Total tool steps executed by this sub-agent across all runs,
+        /// including steps beyond the emitted cap.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        steps_total: Option<u64>,
+    },
+    /// One tool-call lifecycle step inside a background sub-agent.
+    ///
+    /// Carries metadata only: sub-agent id, run version, step index, tool-call
+    /// id, tool name, status and optional elapsed time. Tool input/output and
+    /// model text/thinking are never included.
+    SubagentStep {
+        subagent_id: String,
+        run_seq: u64,
+        step_index: u32,
+        call_id: String,
+        tool_name: String,
+        status: StepStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
     },
     StreamEnd {
         msg_id: String,
@@ -293,6 +312,31 @@ impl SubagentStatus {
 }
 
 impl std::fmt::Display for SubagentStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle status of one tool-call step inside a background sub-agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Running,
+    Done,
+    Error,
+}
+
+impl StepStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl std::fmt::Display for StepStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }

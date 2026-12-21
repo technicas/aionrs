@@ -30,7 +30,7 @@ Emitted once after initialization completes. Client MUST wait for this before se
 ```json
 {
   "type": "ready",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "session_id": "a1b2c3",
   "capabilities": {
     "tool_approval": true,
@@ -390,6 +390,7 @@ entry reaches a new state.
 | `turns` | integer? | Cumulative model turns across runs |
 | `tokens_in` / `tokens_out` | integer? | Cumulative usage reported by the sub-agent engine |
 | `elapsed_ms` | integer? | Active elapsed time in milliseconds |
+| `steps_total` | integer? | Cumulative background tool steps executed by this sub-agent, including steps beyond the 30-step emitted cap; omitted while 0 |
 
 This event is informational only; lifecycle control is model-driven through the
 `ListAgents` / `SendMessage` / `WaitAgent` / `InterruptAgent` / `ResumeAgent` /
@@ -487,6 +488,50 @@ output, hook commands, or hook output text.
 Hosts also receive the same notice in-process via
 `OutputSink::emit_hook_event`. The event is informational only; there is no
 client answer command.
+
+### 1.21 `subagent_step`
+
+Lightweight tool-call lifecycle step inside a background sub-agent. Emitted via
+`OutputSink::emit_subagent_step`. Each step has a `running` event when the tool
+call starts and a `done` or `error` event when it finishes. Updates are
+coalesced per step and flushed in batches per sub-agent (250–500 ms throttle),
+and flushed again before the sub-agent's terminal `subagent_update`.
+
+The event carries metadata only: tool input, tool output, and model
+text/thinking are never included.
+
+```json
+{
+  "type": "subagent_step",
+  "subagent_id": "sa_1a2b3c4d",
+  "run_seq": 1,
+  "step_index": 1,
+  "call_id": "call_read_1",
+  "tool_name": "Read",
+  "status": "running"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `subagent_id` | string | Stable id (`sa_` + 8 hex chars) of the background sub-agent |
+| `run_seq` | integer | Monotonic run version; increments when `SendMessage`/`ResumeAgent` starts a new run |
+| `step_index` | integer | 1-based step index within the sub-agent across runs |
+| `call_id` | string | Tool-call id from the sub-agent's tool invocation |
+| `tool_name` | string | Tool name (`Read`, `Write`, `Edit`, `ExecCommand`, `Grep`, `Glob`, …) |
+| `status` | string | `running` \| `done` \| `error` |
+| `elapsed_ms` | integer? | Tool duration in milliseconds for `done`/`error`; omitted for `running` |
+
+Rules and bounds:
+
+- Only background sub-agents emit steps; foreground `Spawn` remains silent.
+- A `running` update followed by `done`/`error` within the same flush interval
+  is coalesced into the final state; the `elapsed_ms` uses the tool-call start.
+- At most 30 steps per sub-agent emit `subagent_step` events (`step_index`
+  1..=30). Steps past 30 emit no events here; their cumulative count is
+  reported as `steps_total` on `subagent_update`.
+- Steps are informational only and do not enter the parent model context.
+  There is no client answer command for this event.
 
 ## 2. Client → Agent Commands (stdin)
 
@@ -944,4 +989,7 @@ The `ready` event includes a `version` field. Clients should check version compa
 - **Minor version bump**: New optional event types or fields added (backward compatible)
 - **Major version bump**: Breaking changes to existing events/commands
 
-Current version: `0.2.0`
+Current version: `0.3.0` (from `0.2.0`: added the optional `subagent_step` event
+and the optional `steps_total` field on `subagent_update`; clients that ignore
+unknown event types and optional fields remain compatible). The Rust constant
+is `aion_protocol::JSON_STREAM_PROTOCOL_VERSION`.

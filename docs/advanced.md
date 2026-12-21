@@ -59,14 +59,24 @@ Notification rules:
   each rendered notice message at 4 KiB.
 - `notify_parent = false` disables notice generation and leaves the parent
   prompt unchanged.
-- Sub-agent internal tool steps are not nested into the parent stream; only
-  lifecycle updates, completion notices, and the final result are exposed.
+- Background sub-agents emit lightweight `subagent_step` events
+  (`running` / `done` / `error`) for tool-call lifecycles through
+  `OutputSink::emit_subagent_step` (`ProtocolEvent::SubagentStep`). They carry
+  only tool name, status, ids, and optional elapsed time — never tool input,
+  tool output, or model text/thinking. Steps are coalesced and flushed in
+  batches (about 250 ms), capped at 30 emitted steps per sub-agent, and the
+  cumulative count beyond the cap is reported as `steps_total` on
+  `subagent_update`. After 30 steps no further `subagent_step` events are
+  emitted. Foreground `Spawn` stays silent, and sub-agent internal text is
+  never nested into the parent stream.
 
-Known limitations: sub-agent state, results, and queued notices live only in
-memory — rebuilding the engine/session drops undelivered notices. An idle
-parent turn is not woken automatically; notices wait for the next user message
-or run start (IM channel sessions therefore deliver them with the next message
-or final answer).
+Known limitations: sub-agent state, results, queued notices, and step events
+live only in memory — rebuilding the engine/session drops undelivered notices
+and in-flight step updates. An idle parent turn is not woken automatically;
+notices wait for the next user message or run start (IM channel sessions
+therefore deliver them with the next message or final answer). Step events do
+not enter the parent model context, are background-only, and stop after 30
+emitted steps per sub-agent (`steps_total` still tracks the total).
 
 ### Lifecycle states
 

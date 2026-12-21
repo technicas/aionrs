@@ -1,7 +1,9 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use aion_protocol::events::SubagentStatus;
 use aion_types::message::ContentBlock;
 
 use crate::engine::AgentEngine;
@@ -9,6 +11,7 @@ use crate::error::AgentError;
 use crate::output::OutputSink;
 
 use super::state::{SubagentCommand, SubagentEntry};
+use super::steps::SubagentStepTracker;
 
 /// Driver loop owning one long-lived background sub-agent engine.
 ///
@@ -22,10 +25,11 @@ pub(crate) async fn run_driver(
     mut engine: AgentEngine,
     mut cmd_rx: UnboundedReceiver<SubagentCommand>,
     output: Arc<dyn OutputSink>,
+    tracker: Arc<SubagentStepTracker>,
 ) {
     loop {
         let Some(command) = cmd_rx.recv().await else {
-            close_entry(&entry, &output);
+            close_entry(&entry, &output, &tracker);
             return;
         };
         match command {
@@ -46,7 +50,7 @@ pub(crate) async fn run_driver(
                                 Some(entry.snapshot().turns),
                             )
                             .await;
-                        close_entry(&entry, &output);
+                        close_entry(&entry, &output, &tracker);
                         return;
                     }
                     let (blocks, msg_id) = match current.take() {
@@ -86,7 +90,7 @@ pub(crate) async fn run_driver(
                                 Some(entry.snapshot().turns),
                             )
                             .await;
-                        close_entry(&entry, &output);
+                        close_entry(&entry, &output, &tracker);
                         return;
                     }
 
@@ -96,6 +100,7 @@ pub(crate) async fn run_driver(
                         // engine's own `AgentError::Interrupted` result.
                         engine.abort_current_turn("Subagent interrupted");
                         entry.finish_interrupted();
+                        tracker.flush();
                         tracing::info!(target: "aion_agent", subagent_id = %entry.id, "subagent interrupted");
                         engine
                             .run_subagent_stop_hooks(
@@ -114,6 +119,7 @@ pub(crate) async fn run_driver(
                     match outcome {
                         Ok(result) => {
                             let had_pending = entry.finish_success(result);
+                            tracker.flush();
                             if had_pending {
                                 continue;
                             }
@@ -143,6 +149,7 @@ pub(crate) async fn run_driver(
                         Err(AgentError::Interrupted) => {
                             engine.abort_current_turn("Subagent interrupted");
                             entry.finish_interrupted();
+                            tracker.flush();
                             tracing::info!(target: "aion_agent", subagent_id = %entry.id, "subagent interrupted");
                             engine
                                 .run_subagent_stop_hooks(
@@ -159,6 +166,7 @@ pub(crate) async fn run_driver(
                         Err(err) => {
                             engine.abort_current_turn("Subagent failed");
                             entry.finish_failed(err.to_string());
+                            tracker.flush();
                             tracing::warn!(target: "aion_agent", subagent_id = %entry.id, error = %err, "subagent failed");
                             engine
                                 .run_subagent_stop_hooks(
@@ -177,17 +185,41 @@ pub(crate) async fn run_driver(
             }
             SubagentCommand::Close => {
                 engine.abort_current_turn("Subagent closed");
-                close_entry(&entry, &output);
+                close_entry(&entry, &output, &tracker);
                 return;
             }
         }
     }
 }
 
-fn close_entry(entry: &SubagentEntry, output: &Arc<dyn OutputSink>) {
+fn close_entry(entry: &SubagentEntry, output: &Arc<dyn OutputSink>, tracker: &SubagentStepTracker) {
+    tracker.flush();
     if entry.finish_closed() {
         output.emit_subagent_update(&entry.update_event());
         tracing::info!(target: "aion_agent", subagent_id = %entry.id, "subagent closed");
+    }
+}
+
+/// Periodically flush batched step events while the sub-agent is running, and
+/// flush once more when the entry reaches a terminal state.
+pub(crate) async fn run_step_flusher(tracker: Arc<SubagentStepTracker>, entry: Arc<SubagentEntry>, interval: Duration) {
+    let mut updates = entry.subscribe_updates();
+    loop {
+        if entry.status() != SubagentStatus::Running {
+            tracker.flush();
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {
+                tracker.flush();
+            }
+            changed = updates.changed() => {
+                if changed.is_err() {
+                    tracker.flush();
+                    break;
+                }
+            }
+        }
     }
 }
 

@@ -12,8 +12,9 @@ use crate::output::OutputSink;
 use crate::spawner::{AgentSpawner, SubAgentConfig};
 
 use super::notifier::SubagentNotifier;
-use super::runtime::{next_run_msg_id, run_driver};
+use super::runtime::{next_run_msg_id, run_driver, run_step_flusher};
 use super::state::{SendDecision, SubagentCommand, SubagentEntry, SubagentSnapshot, text_blocks};
+use super::steps::{STEP_BATCH_INTERVAL_MS, SubagentStepSink, SubagentStepTracker};
 
 /// Maximum accepted `SendMessage`/`ResumeAgent` message length in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
@@ -171,6 +172,13 @@ impl SubagentManager {
             let order = self.next_order.fetch_add(1, Ordering::Relaxed);
             let cancel = Arc::new(CancelFlag::new());
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let run_seq = Arc::new(AtomicU64::new(1));
+            let step_tracker = Arc::new(SubagentStepTracker::new(
+                id.clone(),
+                Arc::clone(&self.output),
+                Arc::clone(&run_seq),
+                Duration::from_millis(STEP_BATCH_INTERVAL_MS),
+            ));
             let entry = Arc::new(SubagentEntry::new(
                 id.clone(),
                 order,
@@ -180,14 +188,31 @@ impl SubagentManager {
                 cmd_tx.clone(),
                 Arc::clone(&self.updates),
                 Arc::clone(&self.notifier),
+                Arc::clone(&run_seq),
+                Arc::clone(&step_tracker),
             ));
-            let engine = self
-                .spawner
-                .build_background_engine(config.max_turns, config.max_tokens, Arc::clone(&cancel));
+            let step_sink: Arc<dyn OutputSink> = Arc::new(SubagentStepSink::new(Arc::clone(&step_tracker)));
+            let engine = self.spawner.build_background_engine(
+                config.max_turns,
+                config.max_tokens,
+                Arc::clone(&cancel),
+                step_sink,
+            );
             let driver_entry = Arc::clone(&entry);
             let output = Arc::clone(&self.output);
-            let handle = tokio::spawn(run_driver(driver_entry, engine, cmd_rx, output));
+            let handle = tokio::spawn(run_driver(
+                driver_entry,
+                engine,
+                cmd_rx,
+                output,
+                Arc::clone(&step_tracker),
+            ));
             entry.set_handle(handle);
+            tokio::spawn(run_step_flusher(
+                Arc::clone(&step_tracker),
+                Arc::clone(&entry),
+                step_tracker.flush_interval(),
+            ));
 
             tracing::info!(
                 target: "aion_agent",

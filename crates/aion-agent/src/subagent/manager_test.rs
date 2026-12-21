@@ -867,3 +867,236 @@ async fn close_all_and_interrupt_leave_no_queued_notices() {
     let _ = snapshot;
     fx.manager.close_all_and_wait().await;
 }
+
+// ---------------------------------------------------------------------------
+// Lightweight step events (REQ-049 phase 2b)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn background_subagent_emits_step_events_without_payloads() {
+    use aion_protocol::events::StepStatus;
+    use serde_json::json;
+
+    let fx = fixture(
+        vec![
+            Script::ToolUse {
+                id: "call_glob_1".to_string(),
+                name: "Glob".to_string(),
+                input: json!({"pattern": "*.secret_pattern"}),
+            },
+            Script::Text("all done".to_string()),
+        ],
+        test_config(),
+    );
+    let snapshot = fx
+        .manager
+        .start_background(task("worker", "explore src"), None)
+        .unwrap();
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+
+    let steps = fx.sink.steps();
+    assert_eq!(steps.len(), 1, "expected one tool step event: {steps:?}");
+    let step = &steps[0];
+    assert_eq!(step.subagent_id, snapshot.id);
+    assert_eq!(step.run_seq, 1);
+    assert_eq!(step.step_index, 1);
+    assert_eq!(step.call_id, "call_glob_1");
+    assert_eq!(step.tool_name, "Glob");
+    assert_eq!(step.status, StepStatus::Done);
+    assert!(step.elapsed_ms.is_some(), "completed step carries elapsed_ms");
+    let debug = format!("{step:?}");
+    for forbidden in ["*.secret_pattern", "all done", "explore src", "pattern"] {
+        assert!(
+            !debug.contains(forbidden),
+            "step event must not carry payload {forbidden}: {debug}"
+        );
+    }
+
+    let updates = fx.sink.updates();
+    let last = updates.last().expect("terminal update");
+    assert_eq!(last.steps_total, Some(1), "terminal update reports steps_total");
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn background_subagent_step_cap_emits_30_and_tracks_steps_total() {
+    use aion_protocol::events::StepStatus;
+    use serde_json::json;
+
+    let mut config = task("worker", "many steps");
+    config.max_turns = 40;
+    let mut scripts: Vec<Script> = (0..31)
+        .map(|index| Script::ToolUse {
+            id: format!("call_{index}"),
+            name: "Glob".to_string(),
+            input: json!({"pattern": "*.none"}),
+        })
+        .collect();
+    scripts.push(Script::Text("finished".to_string()));
+    let fx = fixture(scripts, test_config());
+    let snapshot = fx.manager.start_background(config, None).unwrap();
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+
+    let steps = fx.sink.steps();
+    let unique: std::collections::BTreeSet<u32> = steps.iter().map(|step| step.step_index).collect();
+    assert_eq!(
+        unique.into_iter().collect::<Vec<_>>(),
+        (1..=30).collect::<Vec<_>>(),
+        "only step indexes 1..=30 may be emitted: {steps:?}"
+    );
+    assert!(
+        steps.iter().all(|step| step.status != StepStatus::Running),
+        "all emitted steps for fast tools should be settled: {steps:?}"
+    );
+    assert!(
+        !steps.iter().any(|step| step.call_id == "call_30"),
+        "31st step must not emit an event"
+    );
+
+    let updates = fx.sink.updates();
+    let last = updates.last().expect("terminal update");
+    assert_eq!(last.status, SubagentStatus::Completed);
+    assert_eq!(last.steps_total, Some(31), "steps_total counts all 31 steps");
+
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn resumed_subagent_uses_new_run_seq_and_continues_step_index() {
+    use aion_protocol::events::StepStatus;
+    use serde_json::json;
+
+    let fx = fixture(
+        vec![
+            Script::ToolUse {
+                id: "call_first".to_string(),
+                name: "Glob".to_string(),
+                input: json!({"pattern": "*.a"}),
+            },
+            Script::Text("first done".to_string()),
+            Script::ToolUse {
+                id: "call_second".to_string(),
+                name: "Grep".to_string(),
+                input: json!({"pattern": "needle"}),
+            },
+            Script::Text("second done".to_string()),
+        ],
+        test_config(),
+    );
+    let snapshot = fx.manager.start_background(task("worker", "first task"), None).unwrap();
+    let first = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(first[0].status, SubagentStatus::Completed);
+
+    assert_eq!(
+        fx.manager.send_message(&snapshot.id, "continue").unwrap(),
+        SendOutcome::Resumed
+    );
+    let second = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(second[0].status, SubagentStatus::Completed);
+
+    let steps = fx.sink.steps();
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(steps[0].call_id, "call_first");
+    assert_eq!(steps[0].run_seq, 1);
+    assert_eq!(steps[0].step_index, 1);
+    assert_eq!(steps[0].status, StepStatus::Done);
+    assert_eq!(steps[1].call_id, "call_second");
+    assert_eq!(steps[1].run_seq, 2, "resumed run increments run_seq");
+    assert_eq!(steps[1].step_index, 2, "step_index continues across runs");
+    assert_eq!(steps[1].status, StepStatus::Done);
+
+    let updates = fx.sink.updates();
+    assert_eq!(updates.last().unwrap().steps_total, Some(2));
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn running_subagent_flushes_batched_step_event_before_terminal() {
+    use aion_protocol::events::StepStatus;
+    use serde_json::json;
+
+    let fx = fixture(
+        vec![
+            Script::ToolUse {
+                id: "call_running".to_string(),
+                name: "Glob".to_string(),
+                input: json!({"pattern": "*.x"}),
+            },
+            Script::Block,
+        ],
+        test_config(),
+    );
+    let snapshot = fx.manager.start_background(task("worker", "long task"), None).unwrap();
+    wait_for_requests(&fx.provider, 2).await;
+
+    for _ in 0..200 {
+        if !fx.sink.steps().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let steps = fx.sink.steps();
+    assert_eq!(
+        steps.len(),
+        1,
+        "batched step must flush while sub-agent is running: {steps:?}"
+    );
+    assert_eq!(steps[0].status, StepStatus::Done);
+    assert_eq!(
+        fx.manager.get_entry(&snapshot.id).expect("entry").status(),
+        SubagentStatus::Running,
+        "step event must be emitted before the terminal update"
+    );
+
+    fx.provider.release_all();
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+    fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn foreground_spawn_does_not_emit_step_events() {
+    use serde_json::json;
+
+    let fx = fixture(
+        vec![
+            Script::ToolUse {
+                id: "call_fg".to_string(),
+                name: "Glob".to_string(),
+                input: json!({"pattern": "*.fg"}),
+            },
+            Script::Text("foreground done".to_string()),
+        ],
+        test_config(),
+    );
+    let result = fx.spawner.spawn_one(task("fg", "foreground task")).await;
+    assert!(!result.is_error, "foreground spawn should succeed: {}", result.text);
+    assert!(
+        fx.sink.steps().is_empty(),
+        "foreground spawn must not forward step events: {:?}",
+        fx.sink.steps()
+    );
+}
