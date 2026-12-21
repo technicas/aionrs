@@ -115,6 +115,16 @@ pub trait Tool: Send + Sync {
     /// Tool category for protocol classification
     fn category(&self) -> ToolCategory;
 
+    /// Whether this tool must always go through an explicit user approval.
+    ///
+    /// When true, auto-approve, the allow list, session-mode auto-approval
+    /// (including YOLO) and per-category "always" grants are all bypassed.
+    /// Used for tools that drive shared external resources (for example the
+    /// CUA MCP server), where a blanket approval must never cover them.
+    fn requires_explicit_approval(&self) -> bool {
+        false
+    }
+
     /// Whether this tool's schema should be deferred (sent as name-only stub).
     /// Override to `true` for tools with large schemas or infrequent use.
     fn is_deferred(&self) -> bool {

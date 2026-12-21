@@ -85,3 +85,50 @@ mod tests {
         assert!(deferred, "deferred should be true when explicitly set");
     }
 }
+
+#[cfg(test)]
+mod explicit_approval_tests {
+    use super::*;
+
+    fn proxy(display: &str, tool: &str, server: &str) -> McpToolProxy {
+        let manager = Arc::new(McpManager::new_for_test(vec![]));
+        McpToolProxy::new(
+            display.into(),
+            tool.into(),
+            server.into(),
+            "desc".into(),
+            serde_json::json!({"type": "object"}),
+            manager,
+            false,
+        )
+    }
+
+    #[test]
+    fn cua_server_tools_require_explicit_approval() {
+        for tool in CUA_TOOL_NAMES {
+            assert!(
+                proxy(tool, tool, CUA_MCP_SERVER_NAME).requires_explicit_approval(),
+                "{tool} on {CUA_MCP_SERVER_NAME} must force approval"
+            );
+        }
+    }
+
+    #[test]
+    fn cua_server_any_tool_requires_explicit_approval() {
+        assert!(proxy("cua_future_tool", "cua_future_tool", CUA_MCP_SERVER_NAME).requires_explicit_approval());
+    }
+
+    #[test]
+    fn cua_tool_names_force_approval_even_on_other_server_name() {
+        assert!(proxy("cua_run_code", "cua_run_code", "custom-cua").requires_explicit_approval());
+        assert!(proxy("mcp__aionui-cua_cua_run_code", "cua_run_code", "renamed").requires_explicit_approval());
+        assert!(proxy("mcp__aionui-cua_cua_reset", "cua_reset", "renamed").requires_explicit_approval());
+    }
+
+    #[test]
+    fn unrelated_mcp_tools_do_not_require_explicit_approval() {
+        assert!(!proxy("web_search", "web_search", "aionui-websearch").requires_explicit_approval());
+        assert!(!proxy("cua_other", "cua_other", "other").requires_explicit_approval());
+        assert!(!proxy("mcp__other_cua_run_code", "cua_run_code_x", "other").requires_explicit_approval());
+    }
+}

@@ -10,6 +10,29 @@ use aion_protocol::events::ToolCategory;
 use aion_tools::Tool;
 use aion_types::tool::{JsonSchema, ToolResult};
 
+/// Built-in MCP server name for the Computer Use (CUA) capability.
+/// Must match AionCore `CUA_MCP_SERVER_NAME` and AionUi `BUILTIN_CUA_MCP_NAME`.
+pub const CUA_MCP_SERVER_NAME: &str = "aionui-cua";
+
+/// Tool names exposed by the CUA MCP server (REQ-052).
+pub const CUA_TOOL_NAMES: [&str; 3] = ["cua_get_api_reference", "cua_run_code", "cua_reset"];
+
+/// Display-name prefix used when a CUA tool name collided and was prefixed.
+const CUA_PREFIXED_TOOL_PREFIX: &str = "mcp__aionui-cua_";
+
+/// Whether an MCP tool belongs to the CUA capability and therefore always
+/// requires explicit per-call approval (REQ-052 phase B).
+///
+/// Matches by server name first (covers every tool of the built-in row, even
+/// if the tool list grows), then by bare tool name or the collision-prefixed
+/// display name.
+pub fn is_cua_tool(server_name: &str, display_name: &str, tool_name: &str) -> bool {
+    server_name == CUA_MCP_SERVER_NAME
+        || CUA_TOOL_NAMES.contains(&tool_name)
+        || CUA_TOOL_NAMES.contains(&display_name)
+        || display_name.starts_with(CUA_PREFIXED_TOOL_PREFIX)
+}
+
 /// Wraps an MCP server tool as a local Tool trait implementation.
 /// Uses naming convention "mcp__{server}__{tool}" when collisions exist,
 /// otherwise uses the tool's original name.
@@ -87,6 +110,10 @@ impl Tool for McpToolProxy {
 
     fn category(&self) -> ToolCategory {
         ToolCategory::Mcp
+    }
+
+    fn requires_explicit_approval(&self) -> bool {
+        is_cua_tool(&self.server_name, &self.display_name, &self.tool_name)
     }
 
     fn describe(&self, input: &Value) -> String {

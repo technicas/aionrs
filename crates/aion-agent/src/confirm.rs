@@ -29,7 +29,13 @@ impl ToolConfirmer {
     /// Whether `check` would prompt the user for this tool (i.e. neither
     /// auto-approve nor the allow list covers it).
     pub fn needs_confirmation(&self, tool_name: &str) -> bool {
-        !self.auto_approve && !self.allow_list.contains(tool_name)
+        self.needs_confirmation_with_policy(tool_name, false)
+    }
+
+    /// Like [`Self::needs_confirmation`], but `force_prompt` always prompts
+    /// even when auto-approve or the allow list would normally approve.
+    pub fn needs_confirmation_with_policy(&self, tool_name: &str, force_prompt: bool) -> bool {
+        force_prompt || (!self.auto_approve && !self.allow_list.contains(tool_name))
     }
 
     /// Add a tool name to the allow list at runtime.
@@ -40,7 +46,18 @@ impl ToolConfirmer {
 
     /// Check if the tool needs confirmation. Returns the user's decision.
     pub fn check(&mut self, tool_name: &str, tool_input_display: &str) -> ConfirmResult {
-        if self.auto_approve || self.allow_list.contains(tool_name) {
+        self.check_with_policy(tool_name, tool_input_display, false)
+    }
+
+    /// Like [`Self::check`], but `force_prompt` bypasses auto-approve and the
+    /// allow list and never persists an "always" answer to the allow list.
+    pub fn check_with_policy(
+        &mut self,
+        tool_name: &str,
+        tool_input_display: &str,
+        force_prompt: bool,
+    ) -> ConfirmResult {
+        if !force_prompt && (self.auto_approve || self.allow_list.contains(tool_name)) {
             return ConfirmResult::Approved;
         }
 
@@ -58,7 +75,9 @@ impl ToolConfirmer {
         match input.trim().to_lowercase().as_str() {
             "y" | "yes" | "" => ConfirmResult::Approved,
             "a" | "always" => {
-                self.allow_list.insert(tool_name.to_string());
+                if !force_prompt {
+                    self.allow_list.insert(tool_name.to_string());
+                }
                 ConfirmResult::Approved
             }
             "q" | "quit" => ConfirmResult::Quit,

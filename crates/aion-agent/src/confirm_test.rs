@@ -57,3 +57,21 @@ mod tests {
         assert!(!confirmer.allow_list.contains("Write"));
     }
 }
+
+#[cfg(test)]
+mod explicit_approval_tests {
+    use super::*;
+
+    #[test]
+    fn force_prompt_bypasses_auto_approve_and_allow_list() {
+        let confirmer = ToolConfirmer::new(true, vec!["cua_run_code".into()]);
+        assert!(
+            confirmer.needs_confirmation_with_policy("cua_run_code", true),
+            "force_prompt must still prompt under auto_approve + allow list"
+        );
+        assert!(
+            !confirmer.needs_confirmation_with_policy("cua_run_code", false),
+            "control: the same confirmer auto-approves without force_prompt"
+        );
+    }
+}

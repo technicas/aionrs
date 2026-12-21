@@ -1239,3 +1239,207 @@ mod plan_tests {
         assert!(outcome.plan_submitted_ids.is_empty());
     }
 }
+
+#[cfg(test)]
+mod explicit_approval_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use aion_protocol::ToolApprovalManager;
+    use aion_protocol::commands::{ApprovalScope, SessionMode};
+    use aion_protocol::events::{ProtocolEvent, ToolCategory};
+    use aion_protocol::writer::ProtocolEmitter;
+    use aion_tools::Tool;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::message::ContentBlock;
+    use serde_json::{Value, json};
+
+    use crate::orchestration::execute_tool_calls_with_approval;
+
+    #[derive(Default)]
+    struct RecordingEmitter {
+        events: Mutex<Vec<Value>>,
+    }
+
+    impl RecordingEmitter {
+        fn events(&self) -> Vec<Value> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl ProtocolEmitter for RecordingEmitter {
+        fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
+            self.events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+            Ok(())
+        }
+    }
+
+    /// MCP-style tool that opts into forced per-call approval (REQ-052 CUA shape).
+    struct ForcedApprovalTool {
+        name: &'static str,
+        forced: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for ForcedApprovalTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "mcp tool"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            false
+        }
+        async fn execute(&self, input: Value) -> aion_types::tool::ToolResult {
+            aion_types::tool::ToolResult {
+                content: format!("executed:{}", input),
+                is_error: false,
+            }
+        }
+        fn category(&self) -> ToolCategory {
+            ToolCategory::Mcp
+        }
+        fn requires_explicit_approval(&self) -> bool {
+            self.forced
+        }
+    }
+
+    fn registry_with(name: &'static str, forced: bool) -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(ForcedApprovalTool { name, forced }));
+        registry
+    }
+
+    fn call(id: &str, name: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: name.to_string(),
+            input: json!({"code": "click(1, 2)"}),
+            extra: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_tool_still_requests_approval_under_yolo_auto_approve_and_allow_list() {
+        let registry = registry_with("cua_run_code", true);
+        let approval = Arc::new(ToolApprovalManager::new());
+        approval.set_mode(SessionMode::Yolo);
+        let emitter = Arc::new(RecordingEmitter::default());
+
+        let emitter_trait: Arc<dyn ProtocolEmitter> = emitter.clone();
+        let allow = vec!["cua_run_code".to_string()];
+        let calls = [call("call_1", "cua_run_code")];
+        let fut = execute_tool_calls_with_approval(
+            &registry,
+            &calls,
+            &approval,
+            None,
+            None,
+            &emitter_trait,
+            "msg_1",
+            true,
+            &allow,
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        );
+        tokio::pin!(fut);
+        let blocked = tokio::select! {
+            _ = &mut fut => false,
+            _ = tokio::time::sleep(Duration::from_millis(60)) => true,
+        };
+        assert!(
+            blocked,
+            "forced-approval tool must block despite YOLO + auto_approve + allow_list"
+        );
+        let pending: Vec<Value> = emitter
+            .events()
+            .into_iter()
+            .filter(|e| e["type"] == "tool_request")
+            .collect();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["tool"]["name"], "cua_run_code");
+
+        approval.resolve("call_1", aion_protocol::ToolApprovalResult::Approved);
+        let outcome = fut.await.unwrap();
+        match &outcome.results[0] {
+            ContentBlock::ToolResult { is_error, .. } => assert!(!is_error),
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_tool_always_scope_does_not_persist_category_auto_approval() {
+        let registry = registry_with("cua_run_code", true);
+        let approval = Arc::new(ToolApprovalManager::new());
+        let emitter = Arc::new(RecordingEmitter::default());
+        let emitter_trait: Arc<dyn ProtocolEmitter> = emitter.clone();
+
+        let calls = [call("call_1", "cua_run_code")];
+        let fut = execute_tool_calls_with_approval(
+            &registry,
+            &calls,
+            &approval,
+            None,
+            None,
+            &emitter_trait,
+            "msg_1",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        );
+        tokio::pin!(fut);
+        let blocked = tokio::select! {
+            _ = &mut fut => false,
+            _ = tokio::time::sleep(Duration::from_millis(60)) => true,
+        };
+        assert!(blocked, "forced-approval tool must wait for approval");
+        approval.approve("call_1", ApprovalScope::Always);
+        fut.await.unwrap();
+
+        assert!(
+            !approval.is_auto_approved("mcp"),
+            "Always on a forced-approval tool must not auto-approve the mcp category"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_non_forced_mcp_tool_is_auto_approved_under_yolo() {
+        let registry = registry_with("normal_mcp_tool", false);
+        let approval = Arc::new(ToolApprovalManager::new());
+        approval.set_mode(SessionMode::Yolo);
+        let emitter = Arc::new(RecordingEmitter::default());
+        let emitter_trait: Arc<dyn ProtocolEmitter> = emitter.clone();
+
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &[call("call_1", "normal_mcp_tool")],
+            &approval,
+            None,
+            None,
+            &emitter_trait,
+            "msg_1",
+            true,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &outcome.results[0],
+            ContentBlock::ToolResult { is_error: false, .. }
+        ));
+        assert!(
+            emitter.events().iter().all(|e| e["type"] != "tool_request"),
+            "control tool must not request approval under YOLO"
+        );
+    }
+}

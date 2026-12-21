@@ -16,6 +16,9 @@ pub enum ToolApprovalResult {
 struct PendingApproval {
     tx: oneshot::Sender<ToolApprovalResult>,
     category: String,
+    /// When true, an `ApprovalScope::Always` approval for this call must not
+    /// persist auto-approval for the category (REQ-052: CUA tools).
+    force_prompt: bool,
 }
 
 /// Manages pending tool approval requests using oneshot channels.
@@ -42,6 +45,19 @@ impl ToolApprovalManager {
     }
 
     pub fn request_approval(&self, call_id: &str, category: &ToolCategory) -> oneshot::Receiver<ToolApprovalResult> {
+        self.request_approval_with_policy(call_id, category, false)
+    }
+
+    /// Like [`Self::request_approval`], but records whether this call is
+    /// exempt from blanket/category approvals. When `force_prompt` is true, an
+    /// `ApprovalScope::Always` approval resolves only this call and does not
+    /// add the category to `auto_approved`.
+    pub fn request_approval_with_policy(
+        &self,
+        call_id: &str,
+        category: &ToolCategory,
+        force_prompt: bool,
+    ) -> oneshot::Receiver<ToolApprovalResult> {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut pending) = self.pending.lock() {
             pending.insert(
@@ -49,6 +65,7 @@ impl ToolApprovalManager {
                 PendingApproval {
                     tx,
                     category: category.to_string(),
+                    force_prompt,
                 },
             );
         }
@@ -59,7 +76,7 @@ impl ToolApprovalManager {
         let pending = self.pending.lock().ok().and_then(|mut pending| pending.remove(call_id));
 
         if let Some(pending) = pending {
-            if matches!(scope, ApprovalScope::Always) {
+            if matches!(scope, ApprovalScope::Always) && !pending.force_prompt {
                 self.add_auto_approve(&pending.category);
             }
             let _ = pending.tx.send(ToolApprovalResult::Approved);

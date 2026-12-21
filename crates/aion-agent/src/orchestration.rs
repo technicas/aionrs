@@ -139,7 +139,14 @@ async fn confirm_call(
         return Ok(None);
     };
 
-    let needs_confirmation = confirmer.lock().unwrap().needs_confirmation(name);
+    let force_prompt = registry
+        .get(name)
+        .map(|tool| tool.requires_explicit_approval())
+        .unwrap_or(false);
+    let needs_confirmation = confirmer
+        .lock()
+        .unwrap()
+        .needs_confirmation_with_policy(name, force_prompt);
     if needs_confirmation && let Some(hook_engine) = hooks {
         let category = registry.get(name).map(|t| t.category()).unwrap_or(ToolCategory::Exec);
         let ctx = HookContext::tool(name, input).with_permission_category(&category.to_string());
@@ -157,10 +164,11 @@ async fn confirm_call(
     }
 
     let input_display = serde_json::to_string(input).unwrap_or_default();
-    let result = confirmer
-        .lock()
-        .unwrap()
-        .check(name, &truncate_display(&input_display, 200));
+    let result =
+        confirmer
+            .lock()
+            .unwrap()
+            .check_with_policy(name, &truncate_display(&input_display, 200), force_prompt);
 
     match result {
         ConfirmResult::Approved => Ok(None),
@@ -352,10 +360,14 @@ pub(crate) async fn execute_tool_calls_with_approval(
         let category = tool.map(|t| t.category()).unwrap_or(ToolCategory::Exec);
         let description = tool.map(|t| t.describe(input)).unwrap_or_default();
 
-        // Check if approval is needed
-        let needs_approval = !auto_approve
-            && !allow_list.contains(&name.to_string())
-            && !approval_manager.is_auto_approved(&category.to_string());
+        // Check if approval is needed. Tools that require explicit approval
+        // (for example CUA MCP tools) bypass auto-approve, the allow list,
+        // session-mode auto-approval (YOLO/AutoEdit) and "always" grants.
+        let requires_explicit_approval = tool.map(|t| t.requires_explicit_approval()).unwrap_or(false);
+        let needs_approval = requires_explicit_approval
+            || (!auto_approve
+                && !allow_list.contains(&name.to_string())
+                && !approval_manager.is_auto_approved(&category.to_string()));
 
         if needs_approval {
             // permission_request hooks run before the approval request is
@@ -403,7 +415,7 @@ pub(crate) async fn execute_tool_calls_with_approval(
                 },
             });
 
-            let rx = approval_manager.request_approval(id, &category);
+            let rx = approval_manager.request_approval_with_policy(id, &category, requires_explicit_approval);
             match rx.await {
                 Ok(ToolApprovalResult::Approved) => { /* continue to execute */ }
                 Ok(ToolApprovalResult::Denied { reason }) => {

@@ -110,3 +110,29 @@ mod tests {
         assert!(!mgr.is_auto_approved("info")); // mode no longer provides this
     }
 }
+
+#[cfg(test)]
+mod explicit_approval_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn always_scope_on_force_prompt_call_does_not_persist_category() {
+        let mgr = ToolApprovalManager::new();
+        let rx = mgr.request_approval_with_policy("call_cua", &ToolCategory::Mcp, true);
+        mgr.approve("call_cua", ApprovalScope::Always);
+        assert!(matches!(rx.await, Ok(ToolApprovalResult::Approved)));
+        assert!(
+            !mgr.is_auto_approved("mcp"),
+            "force-prompt call must not persist mcp auto-approval"
+        );
+    }
+
+    #[tokio::test]
+    async fn always_scope_on_normal_call_still_persists_category() {
+        let mgr = ToolApprovalManager::new();
+        let rx = mgr.request_approval_with_policy("call_normal", &ToolCategory::Mcp, false);
+        mgr.approve("call_normal", ApprovalScope::Always);
+        assert!(matches!(rx.await, Ok(ToolApprovalResult::Approved)));
+        assert!(mgr.is_auto_approved("mcp"));
+    }
+}
