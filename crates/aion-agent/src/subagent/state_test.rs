@@ -134,3 +134,75 @@ fn prepare_resume_rejects_running_and_resets_cancel_when_interrupted() {
     assert_eq!(entry.snapshot().status, SubagentStatus::Running);
     assert!(!entry.cancel.is_cancelled(), "resume must clear a stale cancellation");
 }
+
+#[test]
+fn interrupt_discards_queued_messages_so_resume_result_is_not_overwritten() {
+    let (entry, _rx) = make_entry();
+    assert!(matches!(
+        entry.decide_send("stale queued question".to_string()),
+        SendDecision::Queued
+    ));
+
+    entry.cancel.cancel();
+    entry.finish_interrupted();
+    assert_eq!(entry.snapshot().status, SubagentStatus::Interrupted);
+    assert!(
+        entry.pop_pending_message().is_none(),
+        "interrupt must discard messages queued before it"
+    );
+
+    entry.prepare_resume().unwrap();
+    assert!(
+        entry.pop_pending_message().is_none(),
+        "resume must not see a pre-interrupt queue"
+    );
+    // Only the resume turn runs: finish_success must settle as completed
+    // instead of keeping the entry running for stale queued turns (BUG-177).
+    assert!(!entry.finish_success(result("resume answer", 1)));
+    let snapshot = entry.snapshot();
+    assert_eq!(snapshot.status, SubagentStatus::Completed);
+    assert_eq!(snapshot.result_text.as_deref(), Some("resume answer"));
+    assert_eq!(snapshot.turns, 1);
+}
+
+#[test]
+fn failure_discards_queued_messages_before_resume() {
+    let (entry, _rx) = make_entry();
+    assert!(matches!(
+        entry.decide_send("queued before failure".to_string()),
+        SendDecision::Queued
+    ));
+
+    entry.finish_failed("provider error".to_string());
+    assert_eq!(entry.snapshot().status, SubagentStatus::Failed);
+    assert!(
+        entry.pop_pending_message().is_none(),
+        "failure must discard messages queued before it"
+    );
+
+    entry.prepare_resume().unwrap();
+    assert!(!entry.finish_success(result("after failure resume", 1)));
+    let snapshot = entry.snapshot();
+    assert_eq!(snapshot.status, SubagentStatus::Completed);
+    assert_eq!(snapshot.result_text.as_deref(), Some("after failure resume"));
+}
+
+#[test]
+fn messages_queued_while_resumed_run_is_running_still_drain() {
+    let (entry, _rx) = make_entry();
+    entry.cancel.cancel();
+    entry.finish_interrupted();
+    entry.prepare_resume().unwrap();
+
+    assert!(matches!(
+        entry.decide_send("new message during resume run".to_string()),
+        SendDecision::Queued
+    ));
+    assert!(entry.finish_success(result("resume turn", 1)));
+    assert_eq!(
+        entry.pop_pending_message().as_deref(),
+        Some("new message during resume run")
+    );
+    assert!(!entry.finish_success(result("queued turn", 1)));
+    assert_eq!(entry.snapshot().result_text.as_deref(), Some("queued turn"));
+}

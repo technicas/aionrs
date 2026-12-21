@@ -24,7 +24,7 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 | **ListAgents** | List session sub-agents, status, turns, token usage, prompt preview | Yes |
 | **SendMessage** | Send a message to a sub-agent (queue for running, resume for stopped) | No |
 | **WaitAgent** | Wait for sub-agents to finish (or time out) and read results | No |
-| **InterruptAgent** | Cooperatively interrupt a running sub-agent | No |
+| **InterruptAgent** | Interrupt a running sub-agent | No |
 | **ResumeAgent** | Resume a stopped sub-agent with an optional continuation message | No |
 | **CloseAgent** | Close a sub-agent and free its concurrency/retention slot | No |
 | **ToolSearch** | Load schemas for deferred tools | Yes |
@@ -294,6 +294,9 @@ Send a follow-up message to a sub-agent (deferred, category `exec`).
 - Parameters: `id` (required), `message` (required, non-empty, ≤ 32 KiB)
 - Running sub-agent → `accepted: queued for the next turn` (does not interrupt
   the current turn; runs after it finishes)
+- Queued messages are discarded if the sub-agent is interrupted, fails, or is
+  closed before they run; a later `ResumeAgent` / `SendMessage` runs only its
+  own message
 - Completed / failed / interrupted sub-agent → `resumed: new turn started`
   (reuses the same engine history)
 - Closed or unknown id → error
@@ -314,14 +317,20 @@ Wait for sub-agents to reach a terminal state (deferred, category `exec`).
 
 ## InterruptAgent
 
-Cooperatively interrupt a running sub-agent (deferred, category `exec`).
+Interrupt a running sub-agent (deferred, category `exec`).
 
 - Parameters: `id` (required)
-- Cancellation is checked at safe boundaries (provider stream wait, turn
-  start, tool-round start); the currently executing tool call finishes first
+- The current turn is cancelled immediately: the driver races the engine run
+  against the cancel flag and drops the in-flight run, including the current
+  tool call (its child process tree is terminated through containment)
+- Messages queued via `SendMessage` while the sub-agent was running are
+  discarded on interrupt (likewise on failure or close); a later `ResumeAgent`
+  / `SendMessage` runs only its own message. Messages queued while a run is
+  still running keep draining after the current turn succeeds
+- `InterruptAgent` waits up to 5 seconds for the interrupted state to settle
 - Output: `interrupted`, `was <status>` (not running / finished before
   cancellation landed), or `interrupt requested; the subagent will stop after
-  its current step` when a tool is still finishing
+  its current step` when the state did not settle within the wait window
 - History stays reusable: `ResumeAgent` / `SendMessage` continue from it
 
 ## ResumeAgent
@@ -331,6 +340,8 @@ Resume a completed, failed, or interrupted sub-agent (deferred, category `exec`)
 - Parameters: `id` (required), `message` (optional; defaults to
   `Continue from where you stopped and complete the original task.`)
 - Output: `resumed: new turn started`
+- Queued messages left from before an interrupt/failure are not replayed; the
+  new turn runs only `message` (or the default prompt)
 - Running sub-agents are rejected (use `SendMessage`); closed sub-agents
   cannot be resumed
 

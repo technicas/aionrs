@@ -25,8 +25,11 @@ Sub-agents are session-scoped and in-process. They are distinct from team member
     read results (single result capped at 16,000 chars)
   - `SendMessage { id, message }` — queue a message for the next turn while
     running, or start a new turn from completed/failed/interrupted history
-  - `InterruptAgent { id }` — cooperative cancellation at the next safe
-    boundary; the currently executing tool finishes first
+    (queued messages are discarded if the sub-agent is interrupted, fails, or
+    is closed before they run)
+  - `InterruptAgent { id }` — interrupt a running sub-agent; the current turn
+    and in-flight tool call are cancelled immediately (tool child processes are
+    terminated) and pre-interrupt queued messages are discarded
   - `ResumeAgent { id, message? }` — resume a stopped sub-agent (default
     prompt: `Continue from where you stopped and complete the original task.`)
   - `CloseAgent { id }` — interrupt, release engine/buffers, and free the

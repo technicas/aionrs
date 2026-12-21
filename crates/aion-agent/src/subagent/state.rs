@@ -188,6 +188,11 @@ impl SubagentEntry {
     /// Mark the run completed. Returns `true` when queued messages remain, in
     /// which case the entry stays `running` and the driver immediately starts
     /// the next turn instead of emitting a terminal state.
+    ///
+    /// Queued `SendMessage` turns are only drained while the entry keeps
+    /// running; once a run reaches a terminal state (interrupted / failed /
+    /// closed) any still-queued messages are discarded, see
+    /// [`Self::finish_interrupted`].
     pub(crate) fn finish_success(&self, result: AgentResult) -> bool {
         let mut inner = self.lock_inner();
         inner.turns += result.turns;
@@ -208,9 +213,18 @@ impl SubagentEntry {
         false
     }
 
+    /// Mark the entry interrupted and discard any queued `SendMessage` turns.
+    ///
+    /// BUG-177: an interrupt is an explicit stop. Messages queued while the
+    /// sub-agent was running describe turns of the run that was just stopped;
+    /// keeping them would let a later `ResumeAgent` run with the resume message
+    /// and then continue with the stale queue, overwriting the resume result.
+    /// Interrupting therefore drops the queue, and a resume starts from the
+    /// resume message alone.
     pub(crate) fn finish_interrupted(&self) {
         let mut inner = self.lock_inner();
         inner.status = SubagentStatus::Interrupted;
+        self.clear_pending_locked(&mut inner, "interrupted");
         inner.result_text = None;
         inner.error = None;
         settle_elapsed(&mut inner);
@@ -218,9 +232,12 @@ impl SubagentEntry {
         self.notify();
     }
 
+    /// Mark the entry failed and discard any queued `SendMessage` turns
+    /// (same terminal-transition semantics as [`Self::finish_interrupted`]).
     pub(crate) fn finish_failed(&self, error: String) {
         let mut inner = self.lock_inner();
         inner.status = SubagentStatus::Failed;
+        self.clear_pending_locked(&mut inner, "failed");
         inner.result_text = None;
         inner.error = Some(error);
         settle_elapsed(&mut inner);
@@ -233,7 +250,7 @@ impl SubagentEntry {
         let mut inner = self.lock_inner();
         let changed = inner.status != SubagentStatus::Closed;
         inner.status = SubagentStatus::Closed;
-        inner.pending_messages.clear();
+        self.clear_pending_locked(&mut inner, "closed");
         inner.result_text = None;
         inner.error = None;
         settle_elapsed(&mut inner);
@@ -242,6 +259,23 @@ impl SubagentEntry {
             self.notify();
         }
         changed
+    }
+
+    /// Drop queued turns for a terminal transition and log how many were
+    /// discarded (BUG-177). Returns the discarded count.
+    fn clear_pending_locked(&self, inner: &mut SubagentInner, reason: &str) -> usize {
+        let dropped = inner.pending_messages.len();
+        if dropped > 0 {
+            inner.pending_messages.clear();
+            tracing::info!(
+                target: "aion_agent",
+                subagent_id = %self.id,
+                dropped,
+                reason,
+                "discarded queued subagent messages"
+            );
+        }
+        dropped
     }
 
     pub(crate) fn ensure_closed(&self) -> bool {
@@ -288,8 +322,14 @@ impl SubagentEntry {
         }
     }
 
+    /// Start a new driver run from a terminal state. Any queued messages left
+    /// over from a previous run are stale and must not be replayed after the
+    /// new run (BUG-177); terminal transitions already clear the queue, so
+    /// this is a defensive guard. Messages queued *while* the new run is
+    /// `Running` continue to be drained normally by `finish_success`.
     fn begin_run_locked(&self, inner: &mut SubagentInner) {
         self.cancel.reset();
+        self.clear_pending_locked(inner, "run_started");
         inner.status = SubagentStatus::Running;
         inner.result_text = None;
         inner.error = None;

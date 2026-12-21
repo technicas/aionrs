@@ -616,3 +616,54 @@ async fn background_subagent_emits_start_and_stop_hooks_with_env() {
     assert_eq!(wait_marker(&start_marker).await, "worker background");
     assert_eq!(wait_marker(&stop_marker).await, "completed 1");
 }
+
+#[tokio::test]
+async fn interrupt_discards_queued_messages_so_resume_runs_only_resume_message() {
+    let fx = fixture(
+        vec![Script::Block, Script::Text("resumed ok".to_string())],
+        test_config(),
+    );
+    let snapshot = fx.manager.start_background(task("worker", "long task"), None).unwrap();
+    wait_for_requests(&fx.provider, 1).await;
+
+    assert_eq!(
+        fx.manager.send_message(&snapshot.id, "stale queued question").unwrap(),
+        SendOutcome::Queued
+    );
+    assert_eq!(
+        fx.manager.interrupt(&snapshot.id).await.unwrap(),
+        InterruptOutcome::Interrupted
+    );
+
+    assert_eq!(
+        fx.manager
+            .resume(&snapshot.id, Some("continue, answer ok only"))
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+    assert_eq!(done[0].result_text.as_deref(), Some("resumed ok"));
+
+    let requests = fx.provider.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "stale queued message must not start an extra turn after resume"
+    );
+    let second = requests[1].all_text();
+    assert!(
+        second.contains("continue, answer ok only"),
+        "missing resume message: {second}"
+    );
+    assert!(
+        !second.contains("stale queued question"),
+        "stale queued message leaked into the resume run: {second}"
+    );
+
+    fx.manager.close_all_and_wait().await;
+}

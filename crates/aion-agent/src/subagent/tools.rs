@@ -180,7 +180,7 @@ impl Tool for SendMessageTool {
     }
 
     fn description(&self) -> &str {
-        "Send a message to a sub-agent by id. A running sub-agent queues the message as its next turn (without interrupting the current turn); a completed, failed, or interrupted sub-agent starts a new turn reusing its conversation history. Closed sub-agents reject messages."
+        "Send a message to a sub-agent by id. A running sub-agent queues the message as its next turn (without interrupting the current turn); queued messages are discarded if the sub-agent is interrupted, fails, or is closed before they run. A completed, failed, or interrupted sub-agent starts a new turn reusing its conversation history. Closed sub-agents reject messages."
     }
 
     fn input_schema(&self) -> JsonSchema {
@@ -398,7 +398,7 @@ impl Tool for InterruptAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Interrupt a running sub-agent. Cancellation is cooperative: the engine stops at the next safe boundary (stream wait, turn start, or tool-round start) and the current tool call is allowed to finish. The sub-agent becomes interrupted and keeps its history for ResumeAgent or SendMessage. Non-running sub-agents are a no-op reporting their status."
+        "Interrupt a running sub-agent. The current turn is cancelled immediately: the in-flight model request or tool call is dropped (running tool child processes are terminated) and the sub-agent becomes interrupted, keeping its conversation history for ResumeAgent or SendMessage. Messages queued via SendMessage before the interrupt are discarded; messages queued while a resumed run is still running keep running after its current turn. Non-running sub-agents are a no-op reporting their status."
     }
 
     fn input_schema(&self) -> JsonSchema {
