@@ -478,6 +478,82 @@ async fn close_all_and_wait_stops_running_drivers_and_emits_closed() {
 }
 
 #[tokio::test]
+async fn close_all_interrupts_running_long_tool_and_terminates_process_tree() {
+    use aion_config::shell::{ShellKind, default_shell};
+
+    let marker_dir = tempfile::tempdir().unwrap();
+    let started_marker = marker_dir.path().join("tool-started.txt");
+    let finished_marker = marker_dir.path().join("tool-finished.txt");
+    let started = started_marker.display();
+    let finished = finished_marker.display();
+    // The command starts a shell child that sleeps and then writes the finish
+    // marker — mirroring the real bug (`pwsh -> powershell Start-Sleep`), so
+    // killing only the direct child is not enough.
+    let cmd = match default_shell().kind {
+        ShellKind::PowerShell | ShellKind::Cmd => format!(
+            "Set-Content -Path '{started}' -Value started; powershell -NoProfile -Command \"Start-Sleep -Seconds 3; Set-Content -Path '{finished}' -Value done\""
+        ),
+        _ => format!("touch '{started}'; sh -c \"sleep 3; touch '{finished}'\""),
+    };
+
+    let fx = fixture(
+        vec![
+            Script::ToolUse {
+                id: "call_long".into(),
+                name: "ExecCommand".into(),
+                input: serde_json::json!({ "cmd": cmd, "timeout": 60_000 }),
+            },
+            Script::Text("done after tool".into()),
+        ],
+        test_config(),
+    );
+    let snapshot = fx
+        .manager
+        .start_background(task("worker", "run long tool"), None)
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !started_marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ExecCommand tool never started; marker {} missing",
+            started_marker.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let close_started = std::time::Instant::now();
+    fx.manager.close_all_and_wait().await;
+    let elapsed = close_started.elapsed();
+    // Generous bound for parallel test load; without the fix the call waits
+    // for the child's 3s sleep (measured 3.3s before the fix).
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "close_all_and_wait must interrupt the in-flight tool promptly, took {elapsed:?}"
+    );
+
+    let all = fx.manager.list(true);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].status, SubagentStatus::Closed);
+    let updates = fx.sink.updates();
+    assert!(
+        updates
+            .iter()
+            .any(|update| update.subagent_id == snapshot.id && update.status == SubagentStatus::Closed),
+        "closed update missing: {updates:?}"
+    );
+
+    // If the grandchild survived the cancellation it writes the finish marker
+    // once its 3s sleep elapses.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(
+        !finished_marker.exists(),
+        "the cancelled ExecCommand process tree must not keep running ({} exists)",
+        finished_marker.display()
+    );
+}
+
+#[tokio::test]
 async fn background_subagent_emits_start_and_stop_hooks_with_env() {
     use aion_config::hooks::{HookDef, HooksConfig};
     use aion_config::shell::{ShellKind, default_shell};

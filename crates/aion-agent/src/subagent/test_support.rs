@@ -23,6 +23,12 @@ pub(crate) enum Script {
     Text(String),
     /// Emit `TextDelta("working")` and hold the stream open until released.
     Block,
+    /// Emit one tool call then `Done` with `stop_reason = ToolUse`.
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
     /// Emit `LlmEvent::Error(message)`.
     Error(String),
 }
@@ -159,6 +165,32 @@ impl LlmProvider for ScriptedProvider {
                     return Err(ProviderError::Connection("test stream channel closed".to_string()));
                 }
                 self.held.lock().unwrap_or_else(PoisonError::into_inner).push(tx);
+            }
+            Script::ToolUse { id, name, input } => {
+                if tx
+                    .try_send(LlmEvent::ToolUse {
+                        id,
+                        name,
+                        input,
+                        extra: None,
+                    })
+                    .is_err()
+                {
+                    return Err(ProviderError::Connection("test stream channel closed".to_string()));
+                }
+                if tx
+                    .try_send(LlmEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: TokenUsage {
+                            input_tokens: 10,
+                            output_tokens: 5,
+                            ..TokenUsage::default()
+                        },
+                    })
+                    .is_err()
+                {
+                    return Err(ProviderError::Connection("test stream channel closed".to_string()));
+                }
             }
             Script::Error(message) => {
                 if tx.try_send(LlmEvent::Error(message)).is_err() {

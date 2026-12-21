@@ -59,7 +59,21 @@ pub(crate) async fn run_driver(
                     entry.begin_driver_run();
                     output.emit_subagent_update(&entry.update_event());
 
-                    let outcome = engine.run_with_blocks(blocks, &msg_id).await;
+                    // BUG-175: the engine only checks cancellation at turn /
+                    // stream boundaries, so a run blocked inside a long tool
+                    // (e.g. ExecCommand) ignored `cancel.cancel()` until the
+                    // tool returned. Race the run against cancellation and drop
+                    // the engine future when cancelled: dropping it drops the
+                    // in-flight tool future, whose containment terminates the
+                    // child process tree (see aion-process CommandRunner).
+                    let outcome = {
+                        let run = engine.run_with_blocks(blocks, &msg_id);
+                        tokio::pin!(run);
+                        tokio::select! {
+                            result = &mut run => Some(result),
+                            _ = entry.cancel.cancelled() => None,
+                        }
+                    };
 
                     if entry.is_close_requested() {
                         engine.abort_current_turn("Subagent closed");
@@ -75,6 +89,27 @@ pub(crate) async fn run_driver(
                         close_entry(&entry, &output);
                         return;
                     }
+
+                    let Some(outcome) = outcome else {
+                        // Cancelled mid-run (cooperative interrupt): the engine
+                        // future was dropped, so take the same path as the
+                        // engine's own `AgentError::Interrupted` result.
+                        engine.abort_current_turn("Subagent interrupted");
+                        entry.finish_interrupted();
+                        tracing::info!(target: "aion_agent", subagent_id = %entry.id, "subagent interrupted");
+                        engine
+                            .run_subagent_stop_hooks(
+                                Some(&entry.id),
+                                &entry.name,
+                                "background",
+                                "interrupted",
+                                Some(entry.snapshot().turns),
+                            )
+                            .await;
+                        output.emit_subagent_update(&entry.update_event());
+                        break;
+                    };
+                    let outcome = outcome;
 
                     match outcome {
                         Ok(result) => {

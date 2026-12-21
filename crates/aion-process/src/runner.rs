@@ -47,7 +47,7 @@ impl CommandRunner {
 
         let mut child = self.command.spawn()?;
         let child_id = child.id();
-        let containment = ChildContainment::attach(&mut child)?;
+        let mut containment = ChildContainment::attach(&mut child)?;
         let stdout = Arc::new(Mutex::new(Vec::new()));
         let stderr = Arc::new(Mutex::new(Vec::new()));
 
@@ -60,7 +60,7 @@ impl CommandRunner {
             .take()
             .map(|reader| read_stream(reader, Arc::clone(&stderr)));
 
-        match tokio::time::timeout(self.timeout, child.wait()).await {
+        let result = match tokio::time::timeout(self.timeout, child.wait()).await {
             Ok(status) => {
                 let status = status?;
                 let (stdout_result, stderr_result) = tokio::join!(
@@ -70,12 +70,12 @@ impl CommandRunner {
                 stdout_result?;
                 stderr_result?;
 
-                Ok(CommandResult {
+                CommandResult {
                     exit_code: status.code(),
                     timed_out: false,
                     stdout: take_output(stdout),
                     stderr: take_output(stderr),
-                })
+                }
             }
             Err(_) => {
                 containment.terminate(&mut child, child_id)?;
@@ -87,14 +87,18 @@ impl CommandRunner {
                     drain_reader(stderr_reader, self.post_process_drain)
                 );
 
-                Ok(CommandResult {
+                CommandResult {
                     exit_code: None,
                     timed_out: true,
                     stdout: take_output(stdout),
                     stderr: take_output(stderr),
-                })
+                }
             }
-        }
+        };
+        // The command has finished (or was explicitly terminated on timeout);
+        // only a dropped future should terminate the tree from Drop.
+        containment.disarm();
+        Ok(result)
     }
 }
 
