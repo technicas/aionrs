@@ -152,6 +152,10 @@ pub enum ProtocolEvent {
     Info {
         msg_id: String,
         message: String,
+        /// Optional severity. Omitted on the wire by legacy emitters; hosts
+        /// should treat an absent level as `success` (historical behaviour).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        level: Option<InfoLevel>,
     },
     ConfigChanged {
         capabilities: Capabilities,
@@ -208,6 +212,31 @@ impl std::fmt::Display for ToolCategory {
 pub enum ToolStatus {
     Success,
     Error,
+}
+
+/// Severity of an informational (`info`) event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfoLevel {
+    Success,
+    Info,
+    Warning,
+}
+
+impl InfoLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Info => "info",
+            Self::Warning => "warning",
+        }
+    }
+}
+
+impl std::fmt::Display for InfoLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Lifecycle status of a session-scoped sub-agent.

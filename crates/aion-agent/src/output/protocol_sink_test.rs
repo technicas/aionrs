@@ -340,3 +340,73 @@ fn emit_ready_uses_json_stream_protocol_version() {
     );
     assert_eq!(json["version"], "0.3.0");
 }
+
+#[test]
+fn emit_info_keeps_legacy_wire_without_level() {
+    let emitter = std::sync::Arc::new(RecordingEmitter::default());
+    let sink = ProtocolSink::with_emitter(emitter.clone());
+
+    sink.emit_info("legacy message");
+
+    let events = emitter.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let json: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(json["type"], "info");
+    assert_eq!(json["msg_id"], "");
+    assert_eq!(json["message"], "legacy message");
+    assert!(
+        json.get("level").is_none(),
+        "emit_info must not add a level field: {json}"
+    );
+}
+
+#[test]
+fn emit_info_level_maps_to_optional_protocol_level() {
+    use aion_protocol::events::InfoLevel;
+
+    let emitter = std::sync::Arc::new(RecordingEmitter::default());
+    let sink = ProtocolSink::with_emitter(emitter.clone());
+
+    sink.emit_info_level(InfoLevel::Warning, "Cache full miss: TtlExpiry");
+    sink.emit_info_level(InfoLevel::Info, "Cache: 80% hit rate");
+    sink.emit_info_level(InfoLevel::Success, "done");
+
+    let events = emitter.events.lock().unwrap();
+    assert_eq!(events.len(), 3);
+    let warning: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(warning["type"], "info");
+    assert_eq!(warning["level"], "warning");
+    assert_eq!(warning["message"], "Cache full miss: TtlExpiry");
+    let info: serde_json::Value = serde_json::from_str(&events[1]).unwrap();
+    assert_eq!(info["type"], "info");
+    assert_eq!(info["level"], "info");
+    let success: serde_json::Value = serde_json::from_str(&events[2]).unwrap();
+    assert_eq!(success["type"], "info");
+    assert_eq!(success["level"], "success");
+}
+
+#[test]
+fn emit_info_level_default_delegates_to_emit_info() {
+    use std::sync::Arc;
+
+    use aion_protocol::events::InfoLevel;
+
+    struct LegacySink(std::sync::Mutex<Vec<String>>);
+    impl OutputSink for LegacySink {
+        fn emit_text_delta(&self, _: &str, _: &str) {}
+        fn emit_thinking(&self, _: &str, _: &str) {}
+        fn emit_tool_call(&self, _: &str, _: &str, _: &str) {}
+        fn emit_tool_result(&self, _: &str, _: &str, _: bool, _: &str) {}
+        fn emit_stream_start(&self, _: &str) {}
+        fn emit_stream_end(&self, _: &str, _: usize, _: u64, _: u64, _: u64, _: u64) {}
+        fn emit_error(&self, _: &str) {}
+        fn emit_info(&self, msg: &str) {
+            self.0.lock().unwrap().push(msg.to_string());
+        }
+    }
+
+    let sink = Arc::new(LegacySink(std::sync::Mutex::new(Vec::new())));
+    OutputSink::emit_info_level(sink.as_ref(), InfoLevel::Warning, "legacy fallback");
+
+    assert_eq!(sink.0.lock().unwrap().as_slice(), ["legacy fallback"]);
+}

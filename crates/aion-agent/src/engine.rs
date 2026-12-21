@@ -18,7 +18,7 @@ use crate::context_usage::{
 };
 use crate::error::AgentError;
 use crate::orchestration::{ExecutionControl, execute_tool_calls, execute_tool_calls_with_approval};
-use crate::output::{OutputSink, OutputSinkHookObserver};
+use crate::output::{InfoLevel, OutputSink, OutputSinkHookObserver};
 use crate::plan::approval::PlanSubmitContext;
 use crate::plan::prompt::plan_mode_instructions;
 use crate::plan::state::PlanState;
@@ -55,12 +55,36 @@ use tokio::sync::mpsc::Receiver;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 use uuid::Uuid;
 
+/// Reason an [`AgentResult::text`] is a synthetic fallback rather than
+/// model-produced output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalizationFallback {
+    TurnBudget,
+    ToolFailure,
+    MaxTokens,
+    EmptyFinal,
+}
+
+impl From<FinalizationReason> for FinalizationFallback {
+    fn from(reason: FinalizationReason) -> Self {
+        match reason {
+            FinalizationReason::TurnBudget => Self::TurnBudget,
+            FinalizationReason::ToolFailure => Self::ToolFailure,
+            FinalizationReason::MaxTokens => Self::MaxTokens,
+            FinalizationReason::EmptyFinal => Self::EmptyFinal,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct AgentResult {
     pub text: String,
     pub stop_reason: StopReason,
     pub usage: TokenUsage,
     pub turns: usize,
+    /// Set when `text` came from the finalization fallback path instead of a
+    /// valid model answer. Hosts must not treat such text as a real answer.
+    pub finalization_fallback: Option<FinalizationFallback>,
 }
 
 /// Corrective prompt injected before the single tool-enabled retry that
@@ -665,6 +689,7 @@ impl AgentEngine {
                     stop_reason: StopReason::MaxTurns,
                     usage: self.total_usage.clone(),
                     turns: guards.counted_turns(),
+                    finalization_fallback: None,
                 });
             }
 
@@ -687,6 +712,7 @@ impl AgentEngine {
                         stop_reason: outcome.stop_reason,
                         usage: self.total_usage.clone(),
                         turns: guards.counted_turns(),
+                        finalization_fallback: None,
                     });
                 }
                 TurnOutcome::Truncated(outcome) => {
@@ -706,6 +732,7 @@ impl AgentEngine {
                             thinking_text_bytes = outcome.thinking_text.len(),
                             tool_call_count = outcome.tool_calls.len(),
                             retried = !retry_allowed,
+                            retry_available = retry_allowed,
                             "provider turn hit the token limit with reasoning only"
                         );
                         if retry_allowed {
@@ -760,6 +787,7 @@ impl AgentEngine {
                         thinking_text_bytes = outcome.thinking_text.len(),
                         tool_call_count = outcome.tool_calls.len(),
                         retried = !retry_allowed,
+                        retry_available = retry_allowed,
                         "provider turn produced no valid final answer"
                     );
                     if !retry_allowed {
@@ -1231,9 +1259,17 @@ impl AgentEngine {
                 stop_reason: StopReason::EndTurn,
                 usage: self.total_usage.clone(),
                 turns: counted_turns,
+                finalization_fallback: None,
             });
         }
 
+        let fallback = reason.fallback_prompt();
+        let fallback_emitted = combined_text.trim().is_empty();
+        let fallback_text = if fallback_emitted {
+            fallback.to_string()
+        } else {
+            combined_text
+        };
         warn!(
             target: "aion_agent",
             finalization_reason = ?reason,
@@ -1241,15 +1277,13 @@ impl AgentEngine {
             assistant_text_bytes = outcome.assistant_text.len(),
             thinking_text_bytes = outcome.thinking_text.len(),
             tool_call_count = outcome.tool_calls.len(),
+            fallback_emitted,
+            fallback_text_bytes = fallback_text.len(),
+            prefix_text_bytes = prefix_text.len(),
+            retry_available = false,
             "provider finalization did not produce a valid final answer"
         );
-        let fallback = reason.fallback_prompt();
         self.output.emit_error(fallback);
-        let fallback_text = if combined_text.trim().is_empty() {
-            fallback.to_string()
-        } else {
-            combined_text
-        };
 
         self.push_history(
             Role::Assistant,
@@ -1263,6 +1297,7 @@ impl AgentEngine {
             stop_reason: fallback_stop_reason,
             usage: self.total_usage.clone(),
             turns: counted_turns,
+            finalization_fallback: Some(reason.into()),
         })
     }
 
@@ -1372,18 +1407,21 @@ impl AgentEngine {
         if let Some(diagnostic) = self.cache_detector.check_response(cache_stats) {
             match &diagnostic {
                 CacheDiagnostic::FullMiss { cause } => {
-                    self.output.emit_info(&format!("Cache full miss: {cause:?}"));
+                    self.output
+                        .emit_info_level(InfoLevel::Warning, &format!("Cache full miss: {cause:?}"));
                 }
                 CacheDiagnostic::PartialMiss { hit_rate, cause } => {
                     if self.compact_config.cache_diagnostics {
-                        self.output
-                            .emit_info(&format!("Cache: {:.0}% hit rate (cause: {cause:?})", hit_rate * 100.0));
+                        self.output.emit_info_level(
+                            InfoLevel::Info,
+                            &format!("Cache: {:.0}% hit rate (cause: {cause:?})", hit_rate * 100.0),
+                        );
                     }
                 }
                 CacheDiagnostic::Healthy { hit_rate } => {
                     if self.compact_config.cache_diagnostics {
                         self.output
-                            .emit_info(&format!("Cache: {:.0}% hit rate", hit_rate * 100.0));
+                            .emit_info_level(InfoLevel::Info, &format!("Cache: {:.0}% hit rate", hit_rate * 100.0));
                     }
                 }
             }
@@ -1739,6 +1777,7 @@ impl AgentEngine {
                     stop_reason: StopReason::EndTurn,
                     usage: TokenUsage::default(),
                     turns: 0,
+                    finalization_fallback: None,
                 }))
             }
             Ok(CommandResult::ContextChanged) => {
@@ -1753,6 +1792,7 @@ impl AgentEngine {
                     stop_reason: StopReason::EndTurn,
                     usage: TokenUsage::default(),
                     turns: 0,
+                    finalization_fallback: None,
                 }))
             }
             Ok(CommandResult::Exit) => {

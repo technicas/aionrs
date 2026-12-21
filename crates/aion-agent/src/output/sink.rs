@@ -1,3 +1,4 @@
+pub use aion_protocol::events::InfoLevel;
 use aion_protocol::events::{BackgroundTaskStatus, HookEventAction, HookEventLevel, StepStatus, SubagentStatus};
 
 /// Lifecycle update for a session-scoped sub-agent (background `Spawn`,
@@ -95,6 +96,15 @@ pub trait OutputSink: Send + Sync {
 
     /// Display informational message
     fn emit_info(&self, msg: &str);
+
+    /// Display an informational message with an explicit severity level.
+    ///
+    /// Default implementation delegates to [`emit_info`](Self::emit_info) so
+    /// existing sinks keep working; hosts that distinguish severity override
+    /// this method to map [`InfoLevel`] onto their own tip categories.
+    fn emit_info_level(&self, _level: InfoLevel, msg: &str) {
+        self.emit_info(msg);
+    }
 
     /// Report a sub-agent lifecycle status change.
     ///

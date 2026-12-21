@@ -57,6 +57,7 @@ fn result(text: &str, turns: usize) -> AgentResult {
             ..TokenUsage::default()
         },
         turns,
+        finalization_fallback: None,
     }
 }
 

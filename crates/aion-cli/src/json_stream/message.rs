@@ -88,6 +88,7 @@ pub(super) async fn handle(
                             let _ = ctx.writer.emit(&ProtocolEvent::Info {
                                 msg_id: String::new(),
                                 message,
+                                level: None,
                             });
                         }
                         ProtocolCommand::AnswerElicitation {
@@ -117,6 +118,7 @@ pub(super) async fn handle(
                             let _ = ctx.writer.emit(&ProtocolEvent::Info {
                                 msg_id: String::new(),
                                 message,
+                                level: None,
                             });
                         }
                         ProtocolCommand::Stop => {
@@ -145,6 +147,7 @@ pub(super) async fn handle(
                             let _ = ctx.writer.emit(&ProtocolEvent::Info {
                                 msg_id: String::new(),
                                 message: "set_config: queued, will apply after current response".to_string(),
+                                level: None,
                             });
                         }
                         ProtocolCommand::SetMode { mode } => {
@@ -153,6 +156,7 @@ pub(super) async fn handle(
                             let _ = ctx.writer.emit(&ProtocolEvent::Info {
                                 msg_id: String::new(),
                                 message: format!("mode updated: {}", ctx.approval_manager.current_mode()),
+                                level: None,
                             });
                         }
                         ProtocolCommand::Ping => {
@@ -180,6 +184,7 @@ pub(super) async fn handle(
             let _ = ctx.writer.emit(&ProtocolEvent::Info {
                 msg_id: String::new(),
                 message: format!("config applied: {}", changes.join(", ")),
+                level: None,
             });
         }
         ctx.protocol_sink

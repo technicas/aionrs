@@ -479,4 +479,43 @@ mod tests {
         assert!(json.get("result_excerpt").is_none(), "{json}");
         assert!(json.get("error_excerpt").is_none(), "{json}");
     }
+
+    #[test]
+    fn test_info_event_level_is_optional_and_skipped_when_none() {
+        let legacy = ProtocolEvent::Info {
+            msg_id: "m1".to_string(),
+            message: "hello".to_string(),
+            level: None,
+        };
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(json["type"], "info");
+        assert_eq!(json["message"], "hello");
+        assert!(
+            json.get("level").is_none(),
+            "legacy info events must omit level for backward compatibility: {json}"
+        );
+
+        let warning = ProtocolEvent::Info {
+            msg_id: String::new(),
+            message: "cache".to_string(),
+            level: Some(InfoLevel::Warning),
+        };
+        let json = serde_json::to_value(&warning).unwrap();
+        assert_eq!(json["type"], "info");
+        assert_eq!(json["level"], "warning");
+
+        for (level, wire) in [
+            (InfoLevel::Success, "success"),
+            (InfoLevel::Info, "info"),
+            (InfoLevel::Warning, "warning"),
+        ] {
+            let json = serde_json::to_value(ProtocolEvent::Info {
+                msg_id: String::new(),
+                message: String::new(),
+                level: Some(level),
+            })
+            .unwrap();
+            assert_eq!(json["level"], wire);
+        }
+    }
 }

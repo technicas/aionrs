@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use aion_config::compat::ProviderCompat;
 use aion_protocol::JSON_STREAM_PROTOCOL_VERSION;
-use aion_protocol::events::{Capabilities, ErrorInfo, ProtocolEvent, Usage};
+use aion_protocol::events::{Capabilities, ErrorInfo, InfoLevel, ProtocolEvent, Usage};
 use aion_protocol::writer::{ProtocolEmitter, ProtocolWriter};
 
 use super::{BackgroundTaskUpdateEvent, HookEventInfo, OutputSink, SubagentStepEvent, SubagentUpdateEvent};
@@ -13,6 +13,14 @@ pub struct ProtocolSink {
 }
 
 impl ProtocolSink {
+    fn emit_info_with_level(&self, level: Option<InfoLevel>, msg: &str) {
+        let _ = self.writer.emit(&ProtocolEvent::Info {
+            msg_id: String::new(),
+            message: msg.to_string(),
+            level,
+        });
+    }
+
     pub fn new(writer: Arc<ProtocolWriter>) -> Self {
         Self { writer }
     }
@@ -78,6 +86,7 @@ impl OutputSink for ProtocolSink {
         let _ = self.writer.emit(&ProtocolEvent::Info {
             msg_id: String::new(),
             message: format!("Tool call: {name}"),
+            level: None,
         });
     }
 
@@ -88,6 +97,7 @@ impl OutputSink for ProtocolSink {
         let _ = self.writer.emit(&ProtocolEvent::Info {
             msg_id: String::new(),
             message: format!("[{name} {status}] {content}"),
+            level: None,
         });
     }
 
@@ -137,10 +147,11 @@ impl OutputSink for ProtocolSink {
     }
 
     fn emit_info(&self, msg: &str) {
-        let _ = self.writer.emit(&ProtocolEvent::Info {
-            msg_id: String::new(),
-            message: msg.to_string(),
-        });
+        self.emit_info_with_level(None, msg);
+    }
+
+    fn emit_info_level(&self, level: InfoLevel, msg: &str) {
+        self.emit_info_with_level(Some(level), msg);
     }
 
     fn emit_subagent_update(&self, event: &SubagentUpdateEvent) {

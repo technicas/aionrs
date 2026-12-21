@@ -2,7 +2,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use aion_agent::engine::AgentEngine;
+use aion_agent::engine::{AgentEngine, FinalizationFallback};
 use aion_agent::error::AgentError;
 use aion_agent::output::OutputSink;
 use aion_agent::output::terminal::TerminalSink;
@@ -201,6 +201,7 @@ async fn test_engine_text_response_ends_turn() {
     assert_eq!(result.text, "Hello, world!");
     assert_eq!(result.stop_reason, StopReason::EndTurn);
     assert_eq!(result.turns, 1);
+    assert_eq!(result.finalization_fallback, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -591,6 +592,7 @@ async fn empty_final_falls_back_after_one_empty_retry() {
     assert_eq!(result.stop_reason, StopReason::EndTurn);
     assert_eq!(result.turns, 2);
     assert!(result.text.contains("finished without visible answer text"));
+    assert_eq!(result.finalization_fallback, Some(FinalizationFallback::EmptyFinal));
 
     let recorded = requests.lock().unwrap();
     assert_eq!(recorded.len(), 3);
@@ -620,6 +622,328 @@ async fn empty_final_falls_back_after_one_empty_retry() {
         ),
         "fallback assistant message should be text-only"
     );
+}
+
+#[tokio::test]
+async fn empty_final_fallback_keeps_wire_text_unchanged() {
+    #[derive(Default)]
+    struct FallbackSink {
+        text_deltas: Mutex<Vec<String>>,
+        errors: Mutex<Vec<String>>,
+    }
+    impl OutputSink for FallbackSink {
+        fn emit_text_delta(&self, text: &str, _msg_id: &str) {
+            self.text_deltas.lock().unwrap().push(text.to_string());
+        }
+        fn emit_thinking(&self, _: &str, _: &str) {}
+        fn emit_tool_call(&self, _: &str, _: &str, _: &str) {}
+        fn emit_tool_result(&self, _: &str, _: &str, _: bool, _: &str) {}
+        fn emit_stream_start(&self, _: &str) {}
+        fn emit_stream_end(&self, _: &str, _: usize, _: u64, _: u64, _: u64, _: u64) {}
+        fn emit_error(&self, msg: &str) {
+            self.errors.lock().unwrap().push(msg.to_string());
+        }
+        fn emit_info(&self, _: &str) {}
+    }
+
+    let empty_turn = || {
+        vec![LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        }]
+    };
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![
+        empty_turn(),
+        empty_turn(),
+        empty_turn(),
+    ]));
+    let output = Arc::new(FallbackSink::default());
+
+    let mut engine = AgentEngine::new_with_provider(
+        provider,
+        test_config(),
+        ToolRegistry::new(),
+        output.clone(),
+        std::env::temp_dir(),
+    );
+    let result = engine
+        .run("Answer visibly", "")
+        .await
+        .expect("engine should fall back successfully");
+
+    assert_eq!(result.finalization_fallback, Some(FinalizationFallback::EmptyFinal));
+    assert!(
+        output.text_deltas.lock().unwrap().is_empty(),
+        "synthetic fallback must not be emitted as streamed text"
+    );
+    assert_eq!(
+        output.errors.lock().unwrap().as_slice(),
+        ["The model finished without visible answer text after one retry."],
+        "fallback must still surface only through the error channel"
+    );
+    assert!(
+        result
+            .text
+            .starts_with("The model finished without visible answer text"),
+        "AgentResult.text must keep the existing fallback text"
+    );
+}
+
+#[tokio::test]
+async fn turn_budget_finalization_failure_marks_fallback() {
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![
+        tool_call_failure_turn("tool-1"),
+        vec![LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        }],
+    ]));
+
+    let mut config = test_config();
+    config.max_turns = Some(1);
+
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(MockTool::new("mock_tool", "tool output", false)));
+
+    let mut engine = AgentEngine::new_with_provider(provider, config, registry, silent_output(), std::env::temp_dir());
+    let result = engine
+        .run("Reach the turn budget", "")
+        .await
+        .expect("engine should fall back gracefully");
+
+    assert_eq!(result.stop_reason, StopReason::MaxTurns);
+    assert_eq!(result.finalization_fallback, Some(FinalizationFallback::TurnBudget));
+    assert!(
+        result
+            .text
+            .contains("turn budget before the model produced a final answer")
+    );
+}
+
+#[tokio::test]
+async fn tool_failure_finalization_failure_marks_fallback() {
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![
+        tool_call_failure_turn("tool-1"),
+        vec![LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        }],
+    ]));
+
+    let mut config = test_config();
+    config.max_tool_call_failure_turns = Some(1);
+
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(MockTool::new("mock_tool", "permission denied", true)));
+
+    let mut engine = AgentEngine::new_with_provider(provider, config, registry, silent_output(), std::env::temp_dir());
+    let result = engine
+        .run("Keep failing a tool", "")
+        .await
+        .expect("engine should fall back gracefully");
+
+    assert_eq!(result.stop_reason, StopReason::MaxTurns);
+    assert_eq!(result.finalization_fallback, Some(FinalizationFallback::ToolFailure));
+    assert!(
+        result
+            .text
+            .contains("Tool execution repeatedly failed without making progress")
+    );
+}
+
+#[derive(Default)]
+struct CapturedLogs {
+    events: Mutex<Vec<CapturedLogEvent>>,
+}
+
+struct CapturedLogEvent {
+    level: String,
+    fields: std::collections::HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct FieldCollector {
+    fields: std::collections::HashMap<String, String>,
+}
+
+impl tracing::field::Visit for FieldCollector {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.fields.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.fields.insert(
+            field.name().to_string(),
+            format!("{value:?}").trim_matches('"').to_string(),
+        );
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.fields.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.fields.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.fields.insert(field.name().to_string(), value.to_string());
+    }
+}
+
+impl tracing::Subscriber for CapturedLogs {
+    fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        // Tests run in parallel on multiple threads with thread-local
+        // subscribers, so never cache interest globally.
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut collector = FieldCollector::default();
+        event.record(&mut collector);
+        self.events.lock().unwrap().push(CapturedLogEvent {
+            level: event.metadata().level().to_string(),
+            fields: collector.fields,
+        });
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn finalization_failure_warn_logs_fallback_fields() {
+    let empty_turn = || {
+        vec![LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        }]
+    };
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![
+        empty_turn(),
+        empty_turn(),
+        empty_turn(),
+    ]));
+    let logs = Arc::new(CapturedLogs::default());
+
+    let mut engine = AgentEngine::new_with_provider(
+        provider,
+        test_config(),
+        ToolRegistry::new(),
+        silent_output(),
+        std::env::temp_dir(),
+    );
+    let guard = tracing::subscriber::set_default(logs.clone());
+    let result = engine
+        .run("Answer visibly", "")
+        .await
+        .expect("engine should fall back successfully");
+    drop(guard);
+
+    assert_eq!(result.finalization_fallback, Some(FinalizationFallback::EmptyFinal));
+    let events = logs.events.lock().unwrap();
+    let warn = events
+        .iter()
+        .find(|event| {
+            event.level == "WARN"
+                && event
+                    .fields
+                    .get("message")
+                    .is_some_and(|message| message == "provider finalization did not produce a valid final answer")
+        })
+        .expect("finalization failure warn should be captured");
+    assert_eq!(warn.fields.get("fallback_emitted").map(String::as_str), Some("true"));
+    let expected_bytes = result.text.len().to_string();
+    assert_eq!(
+        warn.fields.get("fallback_text_bytes").map(String::as_str),
+        Some(expected_bytes.as_str())
+    );
+    assert_eq!(warn.fields.get("prefix_text_bytes").map(String::as_str), Some("0"));
+    assert_eq!(warn.fields.get("retry_available").map(String::as_str), Some("false"));
+
+    let empty_final_warn = events
+        .iter()
+        .find(|event| {
+            event.level == "WARN"
+                && event
+                    .fields
+                    .get("message")
+                    .is_some_and(|message| message == "provider turn produced no valid final answer")
+        })
+        .expect("empty-final warn should be captured");
+    assert!(
+        empty_final_warn.fields.contains_key("retry_available"),
+        "empty-final warn must expose retry_available: {:?}",
+        empty_final_warn.fields
+    );
+}
+
+#[tokio::test]
+async fn finalization_failure_warn_logs_prefix_fallback_fields() {
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![
+        vec![
+            LlmEvent::TextDelta("partial ".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::MaxTokens,
+                usage: TokenUsage::default(),
+            },
+        ],
+        vec![
+            LlmEvent::ToolUse {
+                id: "bad-tool".to_string(),
+                name: "mock_tool".to_string(),
+                input: json!({}),
+                extra: None,
+            },
+            LlmEvent::Done {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ],
+    ]));
+    let logs = Arc::new(CapturedLogs::default());
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(MockTool::new("mock_tool", "tool output", false)));
+
+    let mut engine =
+        AgentEngine::new_with_provider(provider, test_config(), registry, silent_output(), std::env::temp_dir());
+    let guard = tracing::subscriber::set_default(logs.clone());
+    let result = engine
+        .run("Give me a long answer", "")
+        .await
+        .expect("engine should fall back successfully");
+    drop(guard);
+
+    assert_eq!(result.finalization_fallback, Some(FinalizationFallback::MaxTokens));
+    assert_eq!(result.text, "partial ");
+    let events = logs.events.lock().unwrap();
+    let warn = events
+        .iter()
+        .find(|event| {
+            event.level == "WARN"
+                && event
+                    .fields
+                    .get("message")
+                    .is_some_and(|message| message == "provider finalization did not produce a valid final answer")
+        })
+        .expect("finalization failure warn should be captured");
+    assert_eq!(warn.fields.get("fallback_emitted").map(String::as_str), Some("false"));
+    assert_eq!(warn.fields.get("prefix_text_bytes").map(String::as_str), Some("8"));
+    assert_eq!(warn.fields.get("fallback_text_bytes").map(String::as_str), Some("8"));
+    assert_eq!(warn.fields.get("retry_available").map(String::as_str), Some("false"));
 }
 
 #[tokio::test]
@@ -670,6 +994,7 @@ async fn max_tokens_reasoning_only_retries_once_with_tools_enabled() {
 
     assert_eq!(result.text, "Recovered answer");
     assert_eq!(result.stop_reason, StopReason::EndTurn);
+    assert_eq!(result.finalization_fallback, None);
     assert_eq!(
         result.turns, 3,
         "initial truncated turn + tool-enabled retry + post-tool answer turn"
@@ -870,6 +1195,7 @@ async fn max_tokens_finalization_tool_call_falls_back_without_persisting_tool_us
 
     assert_eq!(result.stop_reason, StopReason::MaxTokens);
     assert_eq!(result.turns, 1);
+    assert_eq!(result.finalization_fallback, Some(FinalizationFallback::MaxTokens));
     assert!(
         !result.text.trim().is_empty(),
         "fallback result text should be non-empty"

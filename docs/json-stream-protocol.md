@@ -257,6 +257,13 @@ Informational message (non-critical, for display only).
 }
 ```
 
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `type` | string | yes | Always `"info"` |
+| `msg_id` | string | yes | Message id (may be empty for engine diagnostics) |
+| `message` | string | yes | Human-readable message |
+| `level` | string | no | Optional severity: `"success"`, `"info"`, or `"warning"`. Omitted by legacy emitters; hosts should treat an absent `level` as `"success"` (historical behaviour). Cache full-miss diagnostics are emitted with `"warning"`; cache hit-rate diagnostics with `"info"`. |
+
 ### 1.12 `config_changed`
 
 Emitted after a `set_config` command is processed. Contains the updated capabilities snapshot reflecting the current provider/model configuration.

@@ -44,6 +44,7 @@ fn emit_answer_info(ctx: &StreamContext, call_id: &str, delivered: bool) {
     let _ = ctx.writer.emit(&ProtocolEvent::Info {
         msg_id: String::new(),
         message,
+        level: None,
     });
 }
 
@@ -83,6 +84,7 @@ fn emit_plan_decision_info(ctx: &StreamContext, call_id: &str, result: Result<bo
     let _ = ctx.writer.emit(&ProtocolEvent::Info {
         msg_id: String::new(),
         message,
+        level: None,
     });
 }
 
@@ -103,6 +105,7 @@ pub(super) fn emit_elicitation_info(ctx: &StreamContext, request_id: &str, deliv
     let _ = ctx.writer.emit(&ProtocolEvent::Info {
         msg_id: String::new(),
         message,
+        level: None,
     });
 }
 
@@ -164,6 +167,7 @@ pub(super) fn handle(cmd: ProtocolCommand, engine: &mut AgentEngine, ctx: &Strea
             let _ = ctx.writer.emit(&ProtocolEvent::Info {
                 msg_id: String::new(),
                 message: format!("mode updated: {}", ctx.approval_manager.current_mode()),
+                level: None,
             });
             ctx.protocol_sink
                 .emit_config_changed(engine.compat(), ctx.has_mcp, &ctx.approval_manager.current_mode());
@@ -186,6 +190,7 @@ pub(super) fn handle(cmd: ProtocolCommand, engine: &mut AgentEngine, ctx: &Strea
             let _ = ctx.writer.emit(&ProtocolEvent::Info {
                 msg_id: String::new(),
                 message,
+                level: None,
             });
             ctx.protocol_sink
                 .emit_config_changed(engine.compat(), ctx.has_mcp, &ctx.approval_manager.current_mode());

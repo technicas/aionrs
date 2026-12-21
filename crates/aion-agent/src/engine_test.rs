@@ -619,7 +619,7 @@ mod tests_compact {
     use crate::compact::state::CompactState;
     use crate::confirm::ToolConfirmer;
     use crate::context_usage::{ContextState, ContextUsageSource};
-    use crate::output::OutputSink;
+    use crate::output::{InfoLevel, OutputSink};
     use crate::session::{Session, SessionManager};
 
     struct NullOutput;
@@ -883,6 +883,147 @@ mod tests_compact {
                 "Tool execution canceled by user".into()
             )
         );
+    }
+
+    #[derive(Default)]
+    struct LevelRecordingOutput {
+        infos: Mutex<Vec<String>>,
+        leveled_infos: Mutex<Vec<(InfoLevel, String)>>,
+    }
+
+    impl OutputSink for LevelRecordingOutput {
+        fn emit_text_delta(&self, _: &str, _: &str) {}
+        fn emit_thinking(&self, _: &str, _: &str) {}
+        fn emit_tool_call(&self, _: &str, _: &str, _: &str) {}
+        fn emit_tool_result(&self, _: &str, _: &str, _: bool, _: &str) {}
+        fn emit_stream_start(&self, _: &str) {}
+        fn emit_stream_end(&self, _: &str, _: usize, _: u64, _: u64, _: u64, _: u64) {}
+        fn emit_error(&self, _: &str) {}
+
+        fn emit_info(&self, msg: &str) {
+            self.infos.lock().unwrap().push(msg.to_string());
+        }
+
+        fn emit_info_level(&self, level: InfoLevel, msg: &str) {
+            self.leveled_infos.lock().unwrap().push((level, msg.to_string()));
+        }
+    }
+
+    fn run_cache_turns(engine: &mut super::AgentEngine, second_usage: TokenUsage) {
+        engine.cache_detector.record_request("prompt", &[]);
+        engine.record_turn_usage(&TokenUsage {
+            input_tokens: 10_000,
+            output_tokens: 100,
+            cache_creation_tokens: 2_000,
+            cache_read_tokens: 8_000,
+        });
+        engine.cache_detector.record_request("prompt", &[]);
+        engine.record_turn_usage(&second_usage);
+    }
+
+    #[test]
+    fn cache_full_miss_is_emitted_as_warning_info_level() {
+        let output = Arc::new(LevelRecordingOutput::default());
+        let mut engine =
+            make_compact_engine_with_output(CompactConfig::default(), CompactState::new(), vec![], output.clone());
+
+        run_cache_turns(
+            &mut engine,
+            TokenUsage {
+                input_tokens: 10_000,
+                output_tokens: 100,
+                cache_creation_tokens: 10_000,
+                cache_read_tokens: 0,
+            },
+        );
+
+        assert!(
+            output.infos.lock().unwrap().is_empty(),
+            "leveled cache diagnostics must not also fall back to unleveled emit_info"
+        );
+        assert_eq!(
+            output.leveled_infos.lock().unwrap().as_slice(),
+            [(InfoLevel::Warning, "Cache full miss: TtlExpiry".to_string())]
+        );
+    }
+
+    #[test]
+    fn cache_partial_and_healthy_diagnostics_use_info_level_and_remain_gated() {
+        let hidden_output = Arc::new(LevelRecordingOutput::default());
+        let mut hidden = make_compact_engine_with_output(
+            CompactConfig::default(),
+            CompactState::new(),
+            vec![],
+            hidden_output.clone(),
+        );
+        run_cache_turns(
+            &mut hidden,
+            TokenUsage {
+                input_tokens: 10_000,
+                output_tokens: 100,
+                cache_creation_tokens: 6_000,
+                cache_read_tokens: 4_000,
+            },
+        );
+        assert!(hidden_output.leveled_infos.lock().unwrap().is_empty());
+
+        let partial_output = Arc::new(LevelRecordingOutput::default());
+        let mut partial = make_compact_engine_with_output(
+            CompactConfig {
+                cache_diagnostics: true,
+                ..Default::default()
+            },
+            CompactState::new(),
+            vec![],
+            partial_output.clone(),
+        );
+        run_cache_turns(
+            &mut partial,
+            TokenUsage {
+                input_tokens: 10_000,
+                output_tokens: 100,
+                cache_creation_tokens: 6_000,
+                cache_read_tokens: 4_000,
+            },
+        );
+        let partial_infos = partial_output.leveled_infos.lock().unwrap();
+        let partial_diag: Vec<_> = partial_infos
+            .iter()
+            .filter(|(_, msg)| msg.starts_with("Cache: 40% hit rate"))
+            .collect();
+        assert_eq!(partial_diag.len(), 1, "partial miss diagnostic: {:?}", *partial_infos);
+        assert_eq!(partial_diag[0].0, InfoLevel::Info);
+        assert!(partial_infos.iter().all(|(level, _)| *level == InfoLevel::Info));
+        drop(partial_infos);
+
+        let healthy_output = Arc::new(LevelRecordingOutput::default());
+        let mut healthy = make_compact_engine_with_output(
+            CompactConfig {
+                cache_diagnostics: true,
+                ..Default::default()
+            },
+            CompactState::new(),
+            vec![],
+            healthy_output.clone(),
+        );
+        run_cache_turns(
+            &mut healthy,
+            TokenUsage {
+                input_tokens: 10_000,
+                output_tokens: 100,
+                cache_creation_tokens: 2_000,
+                cache_read_tokens: 8_000,
+            },
+        );
+        let healthy_infos = healthy_output.leveled_infos.lock().unwrap();
+        assert!(
+            healthy_infos
+                .iter()
+                .any(|(level, msg)| *level == InfoLevel::Info && msg == "Cache: 80% hit rate"),
+            "healthy diagnostic should be emitted at info level: {:?}",
+            *healthy_infos
+        );
+        assert!(healthy_infos.iter().all(|(level, _)| *level == InfoLevel::Info));
     }
 
     #[test]
