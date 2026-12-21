@@ -139,6 +139,7 @@ name = "aion-mcp"
 version = "0.2.23"
 dependencies = [
  "aion-config",
+ "aion-process",
  "aion-protocol",
  "aion-tools",
  "aion-types",

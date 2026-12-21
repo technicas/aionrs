@@ -1,7 +1,7 @@
 use std::io::Result;
 use std::process::ExitStatus;
 
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use crate::containment::ChildContainment;
 
@@ -38,6 +38,21 @@ impl ContainedChild {
         self.child_id
     }
 
+    /// Take the child's stdin pipe, when it was configured as piped.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Take the child's stdout pipe, when it was configured as piped.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Take the child's stderr pipe, when it was configured as piped.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
     /// Non-blocking exit check.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
         self.child.try_wait()
@@ -54,3 +69,7 @@ impl Drop for ContainedChild {
         let _terminate_result = self.containment.terminate(&mut self.child, self.child_id);
     }
 }
+
+#[cfg(test)]
+#[path = "contained_test.rs"]
+mod contained_test;

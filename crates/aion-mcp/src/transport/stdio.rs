@@ -3,42 +3,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
+
+use aion_process::ContainedChild;
 
 use super::{McpError, McpTransport};
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
 
-/// Stdio transport: communicates with MCP server via child process stdin/stdout
+/// Stdio transport: communicates with MCP server via child process stdin/stdout.
+///
+/// The child is spawned inside an `aion-process` containment boundary
+/// (Windows Job Object / Unix process group), so terminating the transport or
+/// dropping it kills the whole process tree — including grandchildren such as
+/// the CUA native helper spawned by the dsh wrapper (REQ-052 phase B).
 pub struct StdioTransport {
     stdin: Mutex<BufWriter<ChildStdin>>,
     stdout: Mutex<BufReader<ChildStdout>>,
-    child: Mutex<Child>,
+    child: Mutex<ContainedChild>,
     next_id: AtomicU64,
 }
 
 impl StdioTransport {
-    /// Spawn a child process and return the transport
+    /// Spawn a contained child process and return the transport
     pub async fn spawn(command: &str, args: &[String], env: &HashMap<String, String>) -> Result<Self, McpError> {
         let mut cmd = tokio::process::Command::new(command);
-        cmd.kill_on_drop(true)
-            .args(args)
+        cmd.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
             .envs(env);
 
-        let mut child = cmd
-            .spawn()
+        let mut child = ContainedChild::spawn(&mut cmd)
             .map_err(|e| McpError::Transport(format!("Failed to spawn '{}': {}", command, e)))?;
 
         let stdin = child
-            .stdin
-            .take()
+            .take_stdin()
             .ok_or_else(|| McpError::Transport("Failed to capture child stdin".into()))?;
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| McpError::Transport("Failed to capture child stdout".into()))?;
 
         Ok(Self {
@@ -125,10 +128,14 @@ impl McpTransport for StdioTransport {
     }
 
     async fn close(&self) -> Result<(), McpError> {
-        // Drop stdin to signal EOF, then wait for child
+        // Terminate the whole contained process tree (Job Object / process group).
         let mut child = self.child.lock().await;
-        // kill the child process gracefully
-        let _ = child.kill().await;
-        Ok(())
+        child
+            .terminate()
+            .map_err(|e| McpError::Transport(format!("Failed to terminate child process tree: {}", e)))
     }
 }
+
+#[cfg(test)]
+#[path = "stdio_test.rs"]
+mod stdio_test;
