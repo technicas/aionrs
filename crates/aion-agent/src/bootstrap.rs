@@ -26,6 +26,7 @@ use aion_tools::exec_command::ExecCommandTool;
 use aion_tools::file_cache::FileStateCache;
 use aion_tools::glob::GlobTool;
 use aion_tools::grep::GrepTool;
+use aion_tools::lsp::{EditDiagnosticsProvider, LspService, LspTool};
 use aion_tools::read::ReadTool;
 use aion_tools::registry::ToolRegistry;
 use aion_tools::todo_write::TodoWriteTool;
@@ -330,22 +331,41 @@ impl AgentBootstrap {
         let file_cache = self.build_file_cache();
         let mut registry = ToolRegistry::new();
 
+        // REQ-054: LSP is configured via `[lsp.<language>]`. With no enabled
+        // entry no service is created and no `LSP` tool is registered.
+        let lsp_service: Option<Arc<LspService>> = self
+            .config
+            .lsp
+            .has_enabled()
+            .then(|| Arc::new(LspService::new(self.config.lsp.clone(), workspace_path.to_path_buf())));
+        let lsp_provider: Option<Arc<dyn EditDiagnosticsProvider>> = lsp_service
+            .as_ref()
+            .map(|service| Arc::clone(service) as Arc<dyn EditDiagnosticsProvider>);
+
         registry.register(Box::new(ReadTool::new(file_cache.clone())));
-        registry.register(Box::new(WriteTool::new_with_policy(
+        let mut write_tool = WriteTool::new_with_policy(
             file_cache.clone(),
             workspace_path.to_path_buf(),
             self.config.tools.write_allow_paths.clone(),
-        )));
-        registry.register(Box::new(EditTool::new_with_policy(
+        );
+        let mut edit_tool = EditTool::new_with_policy(
             file_cache.clone(),
             workspace_path.to_path_buf(),
             self.config.tools.write_allow_paths.clone(),
-        )));
-        registry.register(Box::new(ApplyPatchTool::new_with_policy(
+        );
+        let mut apply_patch_tool = ApplyPatchTool::new_with_policy(
             file_cache,
             workspace_path.to_path_buf(),
             self.config.tools.write_allow_paths.clone(),
-        )));
+        );
+        if let Some(provider) = &lsp_provider {
+            write_tool = write_tool.with_edit_diagnostics(Arc::clone(provider));
+            edit_tool = edit_tool.with_edit_diagnostics(Arc::clone(provider));
+            apply_patch_tool = apply_patch_tool.with_edit_diagnostics(Arc::clone(provider));
+        }
+        registry.register(Box::new(write_tool));
+        registry.register(Box::new(edit_tool));
+        registry.register(Box::new(apply_patch_tool));
         let background_tasks = Arc::new(
             BackgroundTaskManager::with_temp_dir()
                 .with_observer(Arc::new(OutputSinkBackgroundObserver::new(self.output.clone()))),
@@ -367,6 +387,9 @@ impl AgentBootstrap {
         }
         if ask_manager.is_some() {
             registry.register(Box::new(AskUserQuestionTool::new()));
+        }
+        if let Some(service) = lsp_service {
+            registry.register(Box::new(LspTool::new(service)));
         }
 
         registry

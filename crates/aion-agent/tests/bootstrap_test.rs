@@ -26,6 +26,7 @@ fn minimal_config() -> Config {
         compact: Default::default(),
         plan: Default::default(),
         subagent: Default::default(),
+        lsp: Default::default(),
         shell: Default::default(),
         file_cache: Default::default(),
         hooks: Default::default(),
@@ -181,4 +182,81 @@ async fn bootstrap_with_external_provider() {
         .unwrap();
 
     assert!(!result.engine.tool_names().is_empty());
+}
+
+#[tokio::test]
+async fn bootstrap_does_not_register_lsp_tool_without_config() {
+    let config = minimal_config();
+    let result = AgentBootstrap::new(config, "/tmp/test-workspace", null_output())
+        .build()
+        .await
+        .unwrap();
+    let names = result.engine.tool_names();
+    assert!(
+        !names.iter().any(|n| n == "LSP"),
+        "LSP tool must not be registered when [lsp.*] is unconfigured"
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_registers_deferred_info_lsp_tool_when_configured() {
+    use std::collections::BTreeMap;
+
+    use aion_config::lsp::{LspConfig, LspServerConfig};
+
+    let mut config = minimal_config();
+    config.lsp = LspConfig {
+        servers: BTreeMap::from([(
+            "typescript".to_string(),
+            LspServerConfig {
+                command: "typescript-language-server".to_string(),
+                args: vec!["--stdio".to_string()],
+                root: None,
+                enable: true,
+            },
+        )]),
+    };
+    let mut result = AgentBootstrap::new(config, "/tmp/test-workspace", null_output())
+        .build()
+        .await
+        .unwrap();
+
+    let names = result.engine.tool_names();
+    assert!(
+        names.iter().any(|n| n == "LSP"),
+        "LSP tool should be registered: {names:?}"
+    );
+    let registry = result.engine.registry_mut();
+    let tool = registry.get("LSP").expect("LSP tool present");
+    assert!(tool.is_deferred(), "LSP tool must be deferred");
+    assert_eq!(tool.category(), aion_protocol::events::ToolCategory::Info);
+}
+
+#[tokio::test]
+async fn bootstrap_skips_lsp_tool_when_all_entries_disabled() {
+    use std::collections::BTreeMap;
+
+    use aion_config::lsp::{LspConfig, LspServerConfig};
+
+    let mut config = minimal_config();
+    config.lsp = LspConfig {
+        servers: BTreeMap::from([(
+            "typescript".to_string(),
+            LspServerConfig {
+                command: "typescript-language-server".to_string(),
+                args: vec!["--stdio".to_string()],
+                root: None,
+                enable: false,
+            },
+        )]),
+    };
+    let result = AgentBootstrap::new(config, "/tmp/test-workspace", null_output())
+        .build()
+        .await
+        .unwrap();
+    let names = result.engine.tool_names();
+    assert!(
+        !names.iter().any(|n| n == "LSP"),
+        "disabled [lsp.*] entries must not register the LSP tool"
+    );
 }

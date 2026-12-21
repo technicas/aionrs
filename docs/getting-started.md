@@ -172,7 +172,48 @@ plan_directory = ".aionrs/plans"
 # enabled = true              # enable file logging (default: false)
 # level = "info"              # log level filter (default: "info")
 # dir = "/path/to/logs"       # log directory (default: platform-specific)
+
+# Language servers for the LSP tool (REQ-054). User-level config only:
+# [lsp.*] in a project .aionrs.toml is ignored. The server binaries are NOT
+# bundled; install them yourself and make sure they are on PATH (or use an
+# absolute command path).
+# [lsp.typescript]
+# command = "typescript-language-server"
+# args = ["--stdio"]
+# root = "."                  # optional, relative to the workspace
+# enable = true               # optional, default true (set false to keep the entry disabled)
+#
+# [lsp.rust]
+# command = "rust-analyzer"
+# args = []
 ```
+
+### Language Servers (LSP)
+
+aionrs does not ship language servers. Configure `[lsp.<language>]` entries in
+the **user-level** config to enable the deferred `LSP` tool (`diagnostics`,
+`definition`, `references`) and post-edit diagnostics on `Write` / `Edit` /
+`ApplyPatch` results. With no enabled entry the `LSP` tool is not registered
+and edits do no LSP work. Project-level `[lsp.*]` sections are ignored so a
+repository cannot choose which executables aionrs spawns.
+
+Typical setups (install the server first, for example
+`npm install -g typescript-language-server typescript` or a `rust-analyzer`
+release on `PATH`):
+
+```toml
+[lsp.typescript]
+command = "typescript-language-server"
+args = ["--stdio"]
+
+[lsp.rust]
+command = "rust-analyzer"
+```
+
+`root` (optional) sets the server working directory / `rootUri` relative to the
+session workspace; `enable = false` keeps an entry configured but disabled.
+See [Bundled Tools](tools.md#lsp) for actions, 1-based / UTF-16 position rules
+and limits.
 
 ### Runtime Limits
 

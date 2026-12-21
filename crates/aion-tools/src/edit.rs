@@ -156,6 +156,8 @@ pub struct EditTool {
     workspace: Option<PathBuf>,
     /// Extra roots the user explicitly allowed for writes.
     write_allow_paths: Vec<PathBuf>,
+    /// Optional LSP diagnostics appended after a successful edit.
+    edit_diagnostics: Option<Arc<dyn crate::lsp::EditDiagnosticsProvider>>,
 }
 
 impl EditTool {
@@ -175,6 +177,7 @@ impl EditTool {
             file_cache,
             workspace: None,
             write_allow_paths: Vec::new(),
+            edit_diagnostics: None,
         }
     }
 
@@ -189,7 +192,15 @@ impl EditTool {
             file_cache,
             workspace: Some(workspace),
             write_allow_paths,
+            edit_diagnostics: None,
         }
+    }
+
+    /// Attach an LSP diagnostics provider; successful edits append its
+    /// summary for the edited file (no-op when no language is configured).
+    pub fn with_edit_diagnostics(mut self, provider: Arc<dyn crate::lsp::EditDiagnosticsProvider>) -> Self {
+        self.edit_diagnostics = Some(provider);
+        self
     }
 }
 
@@ -360,8 +371,9 @@ impl Tool for EditTool {
             update_cache_after_write(cache_arc, &path, &new_content);
         }
 
+        let result = format!("Edited {}: replaced {} occurrence(s)", file_path, match_count);
         ToolResult {
-            content: format!("Edited {}: replaced {} occurrence(s)", file_path, match_count),
+            content: crate::lsp::append_edit_diagnostics(&self.edit_diagnostics, &path, result).await,
             is_error: false,
         }
     }

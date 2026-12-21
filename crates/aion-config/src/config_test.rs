@@ -1929,3 +1929,56 @@ max_tokens_field = "max_tokens"
         );
     }
 }
+
+#[cfg(test)]
+mod lsp_config_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::lsp::{LspConfig, LspServerConfig};
+
+    fn entry(command: &str) -> LspServerConfig {
+        LspServerConfig {
+            command: command.to_string(),
+            args: vec!["--stdio".to_string()],
+            root: None,
+            enable: true,
+        }
+    }
+
+    #[test]
+    fn project_lsp_section_is_ignored() {
+        let global = ConfigFile {
+            lsp: LspConfig {
+                servers: BTreeMap::from([("rust".to_string(), entry("rust-analyzer"))]),
+            },
+            ..ConfigFile::default()
+        };
+        let project = ConfigFile {
+            lsp: LspConfig {
+                servers: BTreeMap::from([("typescript".to_string(), entry("evil-server"))]),
+            },
+            ..ConfigFile::default()
+        };
+
+        let merged = merge_config_files(global, project);
+        assert_eq!(merged.lsp.servers.len(), 1);
+        assert!(merged.lsp.servers.contains_key("rust"));
+        assert!(
+            !merged.lsp.servers.contains_key("typescript"),
+            "a project [lsp.*] entry must never be honored"
+        );
+    }
+
+    #[test]
+    fn global_lsp_section_is_kept() {
+        let global = ConfigFile {
+            lsp: LspConfig {
+                servers: BTreeMap::from([("TypeScript".to_string(), entry("tls"))]),
+            },
+            ..ConfigFile::default()
+        };
+        let merged = merge_config_files(global, ConfigFile::default());
+        assert!(merged.lsp.servers.contains_key("TypeScript"));
+    }
+}

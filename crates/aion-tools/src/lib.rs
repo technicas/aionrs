@@ -8,6 +8,7 @@ pub mod file_cache;
 pub mod glob;
 pub mod grep;
 mod image_loader;
+pub mod lsp;
 mod path_policy;
 pub mod pdf;
 pub mod read;

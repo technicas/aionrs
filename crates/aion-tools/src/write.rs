@@ -9,6 +9,7 @@ use aion_types::tool::{JsonSchema, ToolResult};
 
 use crate::Tool;
 use crate::file_cache::{FileStateCache, update_cache_after_write};
+use crate::lsp::{EditDiagnosticsProvider, append_edit_diagnostics};
 
 pub struct WriteTool {
     file_cache: Option<Arc<RwLock<FileStateCache>>>,
@@ -16,6 +17,8 @@ pub struct WriteTool {
     workspace: Option<PathBuf>,
     /// Extra roots the user explicitly allowed for writes.
     write_allow_paths: Vec<PathBuf>,
+    /// Optional LSP diagnostics appended after a successful write.
+    edit_diagnostics: Option<Arc<dyn EditDiagnosticsProvider>>,
 }
 
 impl WriteTool {
@@ -36,6 +39,7 @@ impl WriteTool {
             file_cache,
             workspace: None,
             write_allow_paths: Vec::new(),
+            edit_diagnostics: None,
         }
     }
 
@@ -50,7 +54,15 @@ impl WriteTool {
             file_cache,
             workspace: Some(workspace),
             write_allow_paths,
+            edit_diagnostics: None,
         }
+    }
+
+    /// Attach an LSP diagnostics provider; successful writes append its
+    /// summary for the written file (no-op when no language is configured).
+    pub fn with_edit_diagnostics(mut self, provider: Arc<dyn EditDiagnosticsProvider>) -> Self {
+        self.edit_diagnostics = Some(provider);
+        self
     }
 }
 
@@ -158,8 +170,9 @@ impl Tool for WriteTool {
                 update_cache_after_write(cache_arc, &path, content);
             }
 
+            let result = format!("Updated {} (rename failed: {}, used direct write)", file_path, e);
             return ToolResult {
-                content: format!("Updated {} (rename failed: {}, used direct write)", file_path, e),
+                content: append_edit_diagnostics(&self.edit_diagnostics, &path, result).await,
                 is_error: false,
             };
         }
@@ -170,8 +183,9 @@ impl Tool for WriteTool {
 
         let line_count = content.lines().count();
         let action = if existed { "Updated" } else { "Created" };
+        let result = format!("{} {} ({} lines)", action, file_path, line_count);
         ToolResult {
-            content: format!("{} {} ({} lines)", action, file_path, line_count),
+            content: append_edit_diagnostics(&self.edit_diagnostics, &path, result).await,
             is_error: false,
         }
     }

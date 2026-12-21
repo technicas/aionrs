@@ -27,6 +27,7 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 | **InterruptAgent** | Interrupt a running sub-agent | No |
 | **ResumeAgent** | Resume a stopped sub-agent with an optional continuation message | No |
 | **CloseAgent** | Close a sub-agent and free its concurrency/retention slot | No |
+| **LSP** | Query configured language servers: diagnostics, definition, references (deferred; registered only when `[lsp.*]` is configured) | No |
 | **ToolSearch** | Load schemas for deferred tools | Yes |
 
 ---
@@ -390,6 +391,49 @@ Skills are exposed through the **Skill** tool. When plan mode is enabled, **Ente
   surface as a normal tool row.
 - Without an injected manager (terminal CLI / older hosts) `ExitPlanMode` keeps
   its legacy immediate-exit behaviour.
+
+## LSP
+
+Query language servers configured under `[lsp.<language>]` in the **user-level**
+config (deferred, category `info`, registered only when at least one enabled
+entry exists; with no `[lsp.*]` config the tool is absent and edits pay no LSP
+cost).
+
+- Parameters: `action` (`diagnostics` | `definition` | `references`), `file`
+  (workspace-relative or absolute path), `line` and `character` (required for
+  `definition` / `references`)
+- Positions are **1-based**; `character` counts UTF-16 code units on the line
+  (the LSP convention). Output positions are also 1-based
+- `diagnostics`: syncs the file from disk (`didOpen` first time, then full-text
+  `didChange`), waits for the server's `textDocument/publishDiagnostics`, and
+  prints `line:col severity: message [source code]` (max 50 entries, then
+  `... and N more diagnostics`); clean files print `no diagnostics`
+- `definition` / `references`: print location ranges (`path:line:col-line:col`,
+  max result size 20,000 chars); `references` includes the declaration
+- Files whose language has no enabled `[lsp.<language>]` entry return an error
+  naming the configured languages
+- **After edits**: a successful `Write`, `Edit`, or `ApplyPatch` on a file whose
+  language has a configured server appends an `LSP diagnostics for <file> (N):`
+  block (max 10 entries) to the tool result; when the file is clean or no
+  server is configured for its language nothing is appended. An LSP failure
+  never fails the edit itself
+- Language matching: built-in table (`typescript` → `.ts/.tsx/.mts/.cts`,
+  `javascript`, `rust` → `.rs`, `python`, `go`, `java`, `c`, `cpp`, `csharp`,
+  `json`, `yaml`, `css`, `scss`, `html`, `ruby`, `php`, `lua`, `kotlin`,
+  `swift`, `shellscript`/`bash`/`sh`, `toml`, `markdown`), or the configured
+  language key itself as the extension (for example `[lsp.zig]` matches `.zig`)
+- Lifecycle: one server per language per session, started lazily on first use
+  with the configured `command`/`args` directly (no shell), working directory
+  and `rootUri` from `root` (relative to the workspace) or the workspace; a
+  server that times out (initialize 15s, requests 10s, diagnostics wait 3s) or
+  crashes is terminated with its process tree and restarted on the next call;
+  all servers are terminated with the session
+- The server executable is **not** bundled: the user must install it and put it
+  on `PATH` (or configure an absolute `command`). Logs never include file
+  contents; task output bodies and diagnostics stay in tool results
+
+See [Getting Started](getting-started.md#language-servers-lsp) for a
+`[lsp.typescript]` / `[lsp.rust]` configuration sample.
 
 ---
 

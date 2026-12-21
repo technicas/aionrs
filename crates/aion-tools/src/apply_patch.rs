@@ -87,6 +87,8 @@ pub struct ApplyPatchTool {
     workspace: Option<PathBuf>,
     /// Extra roots the user explicitly allowed for writes.
     write_allow_paths: Vec<PathBuf>,
+    /// Optional LSP diagnostics appended for modified files after a successful patch.
+    edit_diagnostics: Option<Arc<dyn crate::lsp::EditDiagnosticsProvider>>,
 }
 
 impl ApplyPatchTool {
@@ -96,6 +98,7 @@ impl ApplyPatchTool {
             file_cache,
             workspace: None,
             write_allow_paths: Vec::new(),
+            edit_diagnostics: None,
         }
     }
 
@@ -109,7 +112,15 @@ impl ApplyPatchTool {
             file_cache,
             workspace: Some(workspace),
             write_allow_paths,
+            edit_diagnostics: None,
         }
+    }
+
+    /// Attach an LSP diagnostics provider; a successful patch appends its
+    /// summary for each added/updated/moved file (no-op without a configured language).
+    pub fn with_edit_diagnostics(mut self, provider: Arc<dyn crate::lsp::EditDiagnosticsProvider>) -> Self {
+        self.edit_diagnostics = Some(provider);
+        self
     }
 
     fn resolve_target(&self, raw: &str, op_desc: &str) -> Result<PathBuf, String> {
@@ -756,10 +767,23 @@ impl Tool for ApplyPatchTool {
             }
         };
         match self.execute_plan(&planned) {
-            Ok(summary) => ToolResult {
-                content: summary,
-                is_error: false,
-            },
+            Ok(mut summary) => {
+                let targets: Vec<PathBuf> = planned
+                    .iter()
+                    .filter_map(|op| match op.kind {
+                        PatchOpKind::Add | PatchOpKind::Update => Some(op.src.clone()),
+                        PatchOpKind::Move => op.dst.clone(),
+                        PatchOpKind::Delete => None,
+                    })
+                    .collect();
+                for target in targets {
+                    summary = crate::lsp::append_edit_diagnostics(&self.edit_diagnostics, &target, summary).await;
+                }
+                ToolResult {
+                    content: summary,
+                    is_error: false,
+                }
+            }
             Err(error) => ToolResult {
                 content: format!("ApplyPatch failed: {error}"),
                 is_error: true,

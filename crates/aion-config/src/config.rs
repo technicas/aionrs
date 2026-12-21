@@ -9,6 +9,7 @@ use crate::compat::ProviderCompat;
 use crate::file_cache::FileCacheConfig;
 use crate::hooks::HooksConfig;
 use crate::logging::LoggingConfig;
+use crate::lsp::LspConfig;
 use crate::plan::PlanConfig;
 use crate::shell::ShellConfig;
 use crate::subagent::SubagentConfig;
@@ -104,6 +105,11 @@ pub struct ConfigFile {
     /// Sub-agent limits and defaults. Only the user-level config is honored.
     #[serde(default)]
     pub subagent: SubagentConfig,
+
+    /// Language servers: `[lsp.<language>]` tables. Only the user-level
+    /// config is honored (a project file must not choose executables).
+    #[serde(default)]
+    pub lsp: LspConfig,
 
     #[serde(default)]
     pub shell: ShellConfig,
@@ -304,6 +310,7 @@ pub struct Config {
     pub compact: CompactConfig,
     pub plan: PlanConfig,
     pub subagent: SubagentConfig,
+    pub lsp: LspConfig,
     pub shell: ShellConfig,
     pub file_cache: FileCacheConfig,
     pub hooks: HooksConfig,
@@ -469,6 +476,7 @@ impl Config {
             compact: merged.compact,
             plan: merged.plan,
             subagent: merged.subagent.clamped(),
+            lsp: merged.lsp.normalized(),
             shell: merged.shell,
             file_cache: merged.file_cache,
             hooks: merged.hooks,
@@ -789,6 +797,17 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
     }
     let subagent = global.subagent;
 
+    // Language servers: only the user-level config may define them. Starting
+    // executables chosen by a repository's .aionrs.toml would let a repo pick
+    // which binaries aionrs spawns.
+    if !project.lsp.is_empty() {
+        tracing::warn!(
+            target: "aion_config",
+            "[lsp] settings in the project config are ignored; configure them in the user-level config"
+        );
+    }
+    let lsp = global.lsp;
+
     // File cache: project overrides global if any field differs from default.
     let file_cache = if !project.file_cache.enabled
         || project.file_cache.max_entries != FileCacheConfig::default().max_entries
@@ -832,6 +851,7 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
         compact,
         plan,
         subagent,
+        lsp,
         shell,
         file_cache,
         hooks,
@@ -1090,6 +1110,19 @@ allow_list = ["Read", "Grep", "Glob"]
 enabled = true
 directory = ".aionrs/sessions"  # relative to project root
 max_sessions = 20                # auto-cleanup oldest
+
+# Language servers (user-level config only; project [lsp.*] is ignored).
+# Each entry starts the configured command directly (no shell) on first use;
+# the server executable must be installed by the user and on PATH (or absolute).
+# [lsp.typescript]
+# command = "typescript-language-server"
+# args = ["--stdio"]
+# root = "."                    # optional, relative to the session workspace
+# enable = true                 # optional, default true
+#
+# [lsp.rust]
+# command = "rust-analyzer"
+# args = []
 
 # Sub-agent limits (user-level config only; project [subagent] is ignored)
 # [subagent]
