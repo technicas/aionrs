@@ -43,3 +43,32 @@ fn empty_deny_policy_allows_every_tool() {
     assert!(policy.allows("Skill"));
     assert!(policy.allows("Read"));
 }
+
+#[cfg(test)]
+mod denying_tests {
+    use super::*;
+
+    #[test]
+    fn denying_is_a_noop_for_an_empty_list() {
+        assert_eq!(
+            ToolPolicy::Unrestricted.denying(Vec::<String>::new()),
+            ToolPolicy::Unrestricted
+        );
+    }
+
+    #[test]
+    fn denying_narrows_each_policy_shape() {
+        let denied = ToolPolicy::Unrestricted.denying(["ExecCommand"]);
+        assert!(!denied.allows("ExecCommand"));
+        assert!(denied.allows("Read"));
+
+        let allow = ToolPolicy::allow_only(["ExecCommand", "Read"]).denying(["ExecCommand"]);
+        assert!(!allow.allows("ExecCommand"));
+        assert!(allow.allows("Read"));
+
+        let deny = ToolPolicy::deny(["Skill"]).denying(["ExecCommand"]);
+        assert!(!deny.allows("Skill"));
+        assert!(!deny.allows("ExecCommand"));
+        assert!(deny.allows("Read"));
+    }
+}

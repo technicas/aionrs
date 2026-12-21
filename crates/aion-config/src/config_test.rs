@@ -1982,3 +1982,56 @@ mod lsp_config_tests {
         assert!(merged.lsp.servers.contains_key("TypeScript"));
     }
 }
+
+#[cfg(test)]
+mod exec_command_explicit_approval_tests {
+    use super::*;
+
+    fn global_with(flag: bool) -> ConfigFile {
+        ConfigFile {
+            tools: ToolsConfig {
+                exec_command_requires_explicit_approval: flag,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn project_with(flag: bool) -> ConfigFile {
+        ConfigFile {
+            tools: ToolsConfig {
+                exec_command_requires_explicit_approval: flag,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn default_is_false() {
+        assert!(!ToolsConfig::default().exec_command_requires_explicit_approval);
+        let parsed: ConfigFile = toml::from_str("").unwrap();
+        assert!(!parsed.tools.exec_command_requires_explicit_approval);
+    }
+
+    #[test]
+    fn parses_from_user_tools_section() {
+        let parsed: ConfigFile = toml::from_str("[tools]\nexec_command_requires_explicit_approval = true\n").unwrap();
+        assert!(parsed.tools.exec_command_requires_explicit_approval);
+    }
+
+    #[test]
+    fn project_setting_is_ignored_and_global_wins() {
+        let merged = merge_config_files(global_with(false), project_with(true));
+        assert!(
+            !merged.tools.exec_command_requires_explicit_approval,
+            "a project .aionrs.toml must not enable the switch"
+        );
+
+        let merged = merge_config_files(global_with(true), project_with(false));
+        assert!(
+            merged.tools.exec_command_requires_explicit_approval,
+            "a project .aionrs.toml must not disable the user-level switch"
+        );
+    }
+}

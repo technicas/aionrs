@@ -144,6 +144,14 @@ Notes:
   sub-agents receive their `sa_…` id.
 - Sub-agents inherit the parent's hook configuration (same trust model).
 - Events without a subject (`stop`, `user_prompt_submit`) ignore `matcher`.
+- Strict ExecCommand approval: with
+  `[tools] exec_command_requires_explicit_approval = true` (default `false`,
+  user-level config only), `ExecCommand` always needs explicit approval and
+  "always" answers do not persist the `exec` category. Under that switch,
+  `permission_request` fires for `ExecCommand` even when `auto_approve`,
+  `allow_list`, or YOLO/AutoEdit would normally skip the approval prompt, and
+  `pre_tool_use` still runs before execution; sub-agents deny `ExecCommand`
+  fail-closed because they have no approval channel.
 - Hook invocations emit metadata-only `hook_event` notices (`event`, `hook`,
   `action` = `ran|blocked|failed|timed_out`, `level` = `info|warn`, optional
   `tool`) through `OutputSink::emit_hook_event`; they never include prompts,

@@ -35,6 +35,35 @@ impl ToolPolicy {
         Self::Deny(tool_names.into_iter().map(Into::into).collect())
     }
 
+    /// Return a policy that additionally denies `tool_names`.
+    ///
+    /// Works by narrowing `AllowOnly` sets and extending `Deny` sets; used by
+    /// the sub-agent spawner to fail closed when forced approval is enabled
+    /// for a tool sub-agents have no approval channel for.
+    pub fn denying<I, S>(self, tool_names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let denied: Vec<String> = tool_names.into_iter().map(Into::into).collect();
+        if denied.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Unrestricted => Self::Deny(denied.into_iter().collect()),
+            Self::AllowOnly(mut allowed) => {
+                for name in &denied {
+                    allowed.remove(name);
+                }
+                Self::AllowOnly(allowed)
+            }
+            Self::Deny(mut existing) => {
+                existing.extend(denied);
+                Self::Deny(existing)
+            }
+        }
+    }
+
     pub fn allows(&self, tool_name: &str) -> bool {
         match self {
             Self::Unrestricted => true,

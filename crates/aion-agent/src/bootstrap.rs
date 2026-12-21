@@ -371,11 +371,14 @@ impl AgentBootstrap {
             BackgroundTaskManager::with_temp_dir()
                 .with_observer(Arc::new(OutputSinkBackgroundObserver::new(self.output.clone()))),
         );
-        registry.register(Box::new(ExecCommandTool::new_with_background_tasks(
-            workspace_path.to_path_buf(),
-            self.runtime_env.clone(),
-            Arc::clone(&background_tasks),
-        )));
+        registry.register(Box::new(
+            ExecCommandTool::new_with_background_tasks(
+                workspace_path.to_path_buf(),
+                self.runtime_env.clone(),
+                Arc::clone(&background_tasks),
+            )
+            .with_explicit_approval(self.config.tools.exec_command_requires_explicit_approval),
+        ));
         registry.register(Box::new(GrepTool::new(workspace_path.to_path_buf())));
         registry.register(Box::new(GlobTool::new(workspace_path.to_path_buf())));
         registry.register(Box::new(ViewImageTool::new()));

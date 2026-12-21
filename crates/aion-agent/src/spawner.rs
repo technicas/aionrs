@@ -78,7 +78,7 @@ impl AgentSpawner {
 
         tracing::info!(target: "aion_agent", cwd = %self.cwd.display(), "sub-agent spawned with workspace cwd");
 
-        let child_policy = effective_child_tool_policy(&self.tool_policy, &[]);
+        let child_policy = effective_child_tool_policy(&self.tool_policy, &[]).denying(self.denied_subagent_tools());
         let tools = build_tool_registry(
             &child_policy,
             &self.cwd,
@@ -175,7 +175,7 @@ impl AgentSpawner {
         // Same rationale as spawn_one: sub-agents have no approval channel.
         config.tools.auto_approve = true;
 
-        let child_policy = effective_child_tool_policy(&self.tool_policy, &[]);
+        let child_policy = effective_child_tool_policy(&self.tool_policy, &[]).denying(self.denied_subagent_tools());
         let tools = build_tool_registry(
             &child_policy,
             &self.cwd,
@@ -194,6 +194,19 @@ impl AgentSpawner {
         engine.set_tool_policy(child_policy);
         engine.set_cancel_flag(cancel);
         engine
+    }
+
+    /// Tools sub-agents must not use because they need an interactive approval
+    /// channel that sub-agents do not have. With
+    /// `exec_command_requires_explicit_approval` enabled, `ExecCommand` is
+    /// denied fail-closed (a background sub-agent cannot be prompted, and
+    /// inheriting auto-approval would let `Spawn` bypass the switch).
+    fn denied_subagent_tools(&self) -> Vec<&'static str> {
+        if self.base_config.tools.exec_command_requires_explicit_approval {
+            vec!["ExecCommand"]
+        } else {
+            Vec::new()
+        }
     }
 
     fn clone_for_spawn(&self) -> Self {
@@ -225,7 +238,8 @@ impl Spawner for AgentSpawner {
             config.model = model;
         }
 
-        let child_policy = effective_child_tool_policy(&self.tool_policy, &overrides.allowed_tools);
+        let child_policy = effective_child_tool_policy(&self.tool_policy, &overrides.allowed_tools)
+            .denying(self.denied_subagent_tools());
         let tools = build_tool_registry(
             &child_policy,
             &self.cwd,

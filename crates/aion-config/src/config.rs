@@ -223,6 +223,14 @@ pub struct ToolsConfig {
     /// workspace. Default empty. Only honoured from the user-level config.
     #[serde(default)]
     pub write_allow_paths: Vec<PathBuf>,
+    /// Require explicit per-call approval for `ExecCommand` even when
+    /// `auto_approve`, `allow_list`, session mode (AutoEdit/YOLO) or an
+    /// "always" approval would otherwise skip confirmation. Always approvals
+    /// for such a call do not persist auto-approval for the `exec` category.
+    /// Default false (unchanged behavior). Only honoured from the user-level
+    /// config.
+    #[serde(default)]
+    pub exec_command_requires_explicit_approval: bool,
     /// Skill-level deny/allow rules. Merged by concatenation across global + project configs.
     #[serde(default)]
     pub skills: SkillsPermissionConfig,
@@ -234,6 +242,7 @@ impl Default for ToolsConfig {
             auto_approve: false,
             allow_list: default_allow_list(),
             write_allow_paths: Vec::new(),
+            exec_command_requires_explicit_approval: false,
             skills: SkillsPermissionConfig::default(),
         }
     }
@@ -725,7 +734,10 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
     // (and the --auto-approve CLI flag) may set it. A repository's
     // `.aionrs.toml` must not be able to disable confirmations or widen the
     // auto-approved set for itself.
-    if project.tools.auto_approve || project.tools.allow_list != default_allow_list() {
+    if project.tools.auto_approve
+        || project.tools.allow_list != default_allow_list()
+        || project.tools.exec_command_requires_explicit_approval
+    {
         tracing::warn!(
             target: "aion_config",
             "[tools] settings in the project config are ignored; configure them in the user-level config"
@@ -735,6 +747,7 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
         auto_approve: global.tools.auto_approve,
         allow_list: global.tools.allow_list,
         write_allow_paths: global.tools.write_allow_paths,
+        exec_command_requires_explicit_approval: global.tools.exec_command_requires_explicit_approval,
         // Skill-level deny/allow rules are additive and do not gate tool
         // execution on their own; project entries are concatenated as before.
         skills: SkillsPermissionConfig {
@@ -1087,6 +1100,8 @@ auto_approve = false             # --auto-approve overrides
 allow_list = ["Read", "Grep", "Glob"]
 # Extra roots Write/Edit may touch outside the workspace (default: none)
 # write_allow_paths = []
+# Require explicit per-call approval for ExecCommand even under YOLO/AutoEdit/allow_list/always
+# exec_command_requires_explicit_approval = false
 
 # Hooks in a project's .aionrs.toml are ignored unless this user-level config
 # sets trust_project_hooks = true. A project file cannot enable this itself.

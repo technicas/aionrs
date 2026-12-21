@@ -35,6 +35,7 @@ fn openai_config(api_key: &str) -> Config {
             auto_approve: true,
             allow_list: vec![],
             write_allow_paths: vec![],
+            exec_command_requires_explicit_approval: false,
             skills: aion_config::config::SkillsPermissionConfig::default(),
         },
         session: SessionConfig {

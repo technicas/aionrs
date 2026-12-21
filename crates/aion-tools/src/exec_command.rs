@@ -22,6 +22,9 @@ pub struct ExecCommandTool {
     cwd: PathBuf,
     runtime_env: HashMap<String, String>,
     tasks: Option<Arc<BackgroundTaskManager>>,
+    /// When true, `ExecCommand` (foreground and background) always requires an
+    /// explicit per-call approval (see `Tool::requires_explicit_approval`).
+    explicit_approval_required: bool,
 }
 
 impl ExecCommandTool {
@@ -30,7 +33,16 @@ impl ExecCommandTool {
             cwd,
             runtime_env: HashMap::new(),
             tasks: None,
+            explicit_approval_required: false,
         }
+    }
+
+    /// Require explicit per-call approval for every ExecCommand invocation
+    /// (foreground and `run_in_background`). Wired from
+    /// `[tools] exec_command_requires_explicit_approval`.
+    pub fn with_explicit_approval(mut self, required: bool) -> Self {
+        self.explicit_approval_required = required;
+        self
     }
 
     pub fn new_with_env(cwd: PathBuf, runtime_env: Vec<(String, String)>) -> Self {
@@ -38,6 +50,7 @@ impl ExecCommandTool {
             cwd,
             runtime_env: runtime_env.into_iter().collect(),
             tasks: None,
+            explicit_approval_required: false,
         }
     }
 
@@ -51,6 +64,7 @@ impl ExecCommandTool {
             cwd,
             runtime_env: runtime_env.into_iter().collect(),
             tasks: Some(tasks),
+            explicit_approval_required: false,
         }
     }
 }
@@ -211,6 +225,10 @@ impl Tool for ExecCommandTool {
 
     fn category(&self) -> ToolCategory {
         ToolCategory::Exec
+    }
+
+    fn requires_explicit_approval(&self) -> bool {
+        self.explicit_approval_required
     }
 
     fn describe(&self, input: &Value) -> String {

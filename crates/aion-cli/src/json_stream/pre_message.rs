@@ -201,6 +201,7 @@ mod tests {
                 auto_approve: true,
                 allow_list: vec![],
                 write_allow_paths: vec![],
+                exec_command_requires_explicit_approval: false,
                 skills: SkillsPermissionConfig::default(),
             },
             session: SessionConfig {

@@ -1443,3 +1443,159 @@ mod explicit_approval_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod exec_command_approval_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use aion_protocol::ToolApprovalManager;
+    use aion_protocol::commands::{ApprovalScope, SessionMode};
+    use aion_protocol::events::ProtocolEvent;
+    use aion_protocol::writer::ProtocolEmitter;
+    use aion_tools::Tool;
+    use aion_tools::exec_command::ExecCommandTool;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::message::ContentBlock;
+    use serde_json::{Value, json};
+
+    use crate::orchestration::execute_tool_calls_with_approval;
+
+    #[derive(Default)]
+    struct RecordingEmitter {
+        events: Mutex<Vec<Value>>,
+    }
+
+    impl RecordingEmitter {
+        fn events(&self) -> Vec<Value> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl ProtocolEmitter for RecordingEmitter {
+        fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
+            self.events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+            Ok(())
+        }
+    }
+
+    fn exec_registry(forced: bool) -> (ToolRegistry, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = ExecCommandTool::new(dir.path().to_path_buf()).with_explicit_approval(forced);
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(tool));
+        (registry, dir)
+    }
+
+    fn exec_call(id: &str, cmd: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: "ExecCommand".to_string(),
+            input: json!({ "cmd": cmd }),
+            extra: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_exec_command_blocks_under_yolo_auto_approve_and_allow_list() {
+        let (registry, _dir) = exec_registry(true);
+        let approval = Arc::new(ToolApprovalManager::new());
+        approval.set_mode(SessionMode::Yolo);
+        let emitter = Arc::new(RecordingEmitter::default());
+        let emitter_trait: Arc<dyn ProtocolEmitter> = emitter.clone();
+        let allow = vec!["ExecCommand".to_string()];
+        let calls = [exec_call("call_exec", "echo p1070-forced")];
+
+        let fut = execute_tool_calls_with_approval(
+            &registry,
+            &calls,
+            &approval,
+            None,
+            None,
+            &emitter_trait,
+            "msg_1",
+            true,
+            &allow,
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        );
+        tokio::pin!(fut);
+        let blocked = tokio::select! {
+            _ = &mut fut => false,
+            _ = tokio::time::sleep(Duration::from_millis(80)) => true,
+        };
+        assert!(
+            blocked,
+            "forced ExecCommand must wait for approval despite YOLO + auto_approve + allow_list"
+        );
+        let pending: Vec<Value> = emitter
+            .events()
+            .into_iter()
+            .filter(|event| event["type"] == "tool_request")
+            .collect();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["tool"]["name"], "ExecCommand");
+        assert_eq!(pending[0]["tool"]["category"], "exec");
+
+        approval.approve("call_exec", ApprovalScope::Always);
+        let outcome = fut.await.unwrap();
+        // Switch back to Default so mode-based YOLO approval no longer masks
+        // whether the "always" grant persisted the exec category.
+        approval.set_mode(SessionMode::Default);
+        assert!(
+            !approval.is_auto_approved("exec"),
+            "Always on a forced ExecCommand must not persist exec auto-approval"
+        );
+        match &outcome.results[0] {
+            ContentBlock::ToolResult { content, is_error, .. } => {
+                assert!(!is_error, "{content}");
+                assert!(content.contains("p1070-forced"), "{content}");
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn default_exec_command_is_auto_approved_under_yolo() {
+        let (registry, _dir) = exec_registry(false);
+        let approval = Arc::new(ToolApprovalManager::new());
+        approval.set_mode(SessionMode::Yolo);
+        let emitter = Arc::new(RecordingEmitter::default());
+        let emitter_trait: Arc<dyn ProtocolEmitter> = emitter.clone();
+        let calls = [exec_call("call_exec", "echo p1070-default")];
+
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &calls,
+            &approval,
+            None,
+            None,
+            &emitter_trait,
+            "msg_1",
+            true,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &outcome.results[0],
+            ContentBlock::ToolResult { is_error: false, .. }
+        ));
+        assert!(
+            emitter.events().iter().all(|event| event["type"] != "tool_request"),
+            "default ExecCommand must not request approval under YOLO"
+        );
+    }
+
+    #[tokio::test]
+    async fn forced_exec_command_keeps_explicit_tool_trait_flag() {
+        let default = ExecCommandTool::new(std::env::temp_dir());
+        assert!(!default.requires_explicit_approval());
+        let forced = ExecCommandTool::new(std::env::temp_dir()).with_explicit_approval(true);
+        assert!(forced.requires_explicit_approval());
+    }
+}

@@ -69,7 +69,8 @@ CLI parameters / env vars        (highest priority)
 ```
 
 Security-sensitive trust settings are the exception: `[tools] auto_approve`,
-`[tools] allow_list`, `[tools] write_allow_paths` and `trust_project_hooks`
+`[tools] allow_list`, `[tools] write_allow_paths`,
+`[tools] exec_command_requires_explicit_approval` and `trust_project_hooks`
 are taken from the **user-level** config only. A project's `.aionrs.toml`
 cannot disable confirmations for itself.
 
@@ -149,6 +150,9 @@ max_tool_call_failure_turns = 2
 [tools]
 auto_approve = false
 allow_list = ["Read", "Grep", "Glob"]
+# Require explicit per-call confirmation for ExecCommand even under
+# --auto-approve / YOLO / AutoEdit / allow_list / "always" (default: false)
+# exec_command_requires_explicit_approval = false
 
 [session]
 enabled = true
@@ -343,6 +347,16 @@ Allow? [y]es / [n]o / [a]lways / [q]uit > y
 - Read-only tools (Read, Grep, Glob) are auto-approved by default
 - `--auto-approve` skips all confirmations
 - `tools.allow_list` in config customizes the whitelist
+- `tools.exec_command_requires_explicit_approval = true` (default `false`)
+  makes `ExecCommand` (foreground and `run_in_background`) always require an
+  explicit per-call confirmation, even under `--auto-approve`, `allow_list`,
+  `AutoEdit`/`YOLO` session modes, or an earlier "always" approval. An
+  "always" answer for such a call approves that single call and does not
+  persist auto-approval for the `exec` category. With the switch on,
+  sub-agents cannot use `ExecCommand` (they have no approval channel, so the
+  tool is denied there fail-closed instead of bypassing the switch via
+  `Spawn`). Only the user-level config is honored; a project `.aionrs.toml`
+  value is ignored.
 
 ---
 

@@ -202,3 +202,31 @@ mod tests {
         );
     }
 }
+
+#[tokio::test]
+async fn explicit_approval_flag_defaults_off_and_is_settable() {
+    let cwd = std::env::temp_dir();
+    let default_tool = ExecCommandTool::new(cwd.clone());
+    assert!(!default_tool.requires_explicit_approval());
+
+    let forced = ExecCommandTool::new(cwd.clone()).with_explicit_approval(true);
+    assert!(forced.requires_explicit_approval());
+
+    let background_tasks = Arc::new(BackgroundTaskManager::with_temp_dir());
+    let with_bg = ExecCommandTool::new_with_background_tasks(cwd.clone(), Vec::new(), background_tasks)
+        .with_explicit_approval(true);
+    assert!(with_explicit_approval_enabled(&with_bg));
+
+    // The flag does not change execution behavior on its own.
+    let result = ExecCommandTool::new(cwd)
+        .with_explicit_approval(true)
+        .execute(serde_json::json!({ "cmd": "echo p1070-flag-ok" }))
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(result.content.contains("p1070-flag-ok"), "{}", result.content);
+}
+
+fn with_explicit_approval_enabled(tool: &ExecCommandTool) -> bool {
+    use crate::Tool;
+    tool.requires_explicit_approval()
+}
