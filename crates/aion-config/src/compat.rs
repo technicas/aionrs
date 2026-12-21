@@ -1,6 +1,8 @@
 // Configuration-driven provider compatibility layer.
 // Each provider type has default presets; users can override any field via config.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -57,6 +59,18 @@ pub struct TransportCompat {
     /// Whether OpenAI-compatible requests include stream_options.
     /// Default: true for OpenAI-compatible providers.
     pub include_stream_options: Option<bool>,
+
+    /// Extra HTTP headers merged into outgoing provider requests
+    /// (`[providers.<name>.compat.extra_headers]` or
+    /// `[profiles.<name>.compat.extra_headers]`).
+    ///
+    /// Applied to the Anthropic and OpenAI-compatible HTTP transports. Header
+    /// names are case-insensitive; profile/alias overlays merge per header
+    /// (overlay wins). `None` or an empty map leaves requests unchanged.
+    /// Reserved transport headers (`host`, `content-length`, `content-type`,
+    /// `transfer-encoding`, `connection`, `te`, `trailer`, `upgrade`) are
+    /// ignored when applied. Values are never logged.
+    pub extra_headers: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
@@ -161,6 +175,28 @@ impl TransportCompat {
             api_path: user.api_path.or(defaults.api_path),
             max_request_body_bytes: user.max_request_body_bytes.or(defaults.max_request_body_bytes),
             include_stream_options: user.include_stream_options.or(defaults.include_stream_options),
+            extra_headers: merge_extra_headers(defaults.extra_headers, user.extra_headers),
+        }
+    }
+}
+
+/// Merge extra-header maps per header name. Names are compared
+/// case-insensitively and the overlay wins; the overlay's spelling is kept.
+fn merge_extra_headers(
+    base: Option<BTreeMap<String, String>>,
+    overlay: Option<BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    match (base, overlay) {
+        (None, None) => None,
+        (Some(base), None) => Some(base),
+        (None, Some(overlay)) => Some(overlay),
+        (Some(mut base), Some(overlay)) => {
+            for (name, value) in overlay {
+                let canonical = name.trim().to_ascii_lowercase();
+                base.retain(|existing, _| existing.trim().to_ascii_lowercase() != canonical);
+                base.insert(name, value);
+            }
+            Some(base)
         }
     }
 }

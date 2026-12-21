@@ -155,6 +155,54 @@ only `thinking.type`, so any configured budget is ignored by that provider path.
 
 ---
 
+## Extra HTTP Headers
+
+Custom or gateway Anthropic / OpenAI-compatible endpoints can attach extra HTTP
+headers through `compat.extra_headers` (per provider or per profile):
+
+```toml
+[providers.anthropic]
+api_key = "sk-xxx"
+base_url = "https://gateway.example.com/anthropic"
+
+[providers.anthropic.compat.extra_headers]
+"X-Tenant-Id" = "acme"
+"Authorization" = "Bearer gateway-token"
+"anthropic-version" = "2024-01-01"
+
+# OpenAI-compatible endpoints use the same field
+[providers.openai.compat.extra_headers]
+"X-Gateway-Route" = "team-a"
+
+# Profiles/aliases merge per header name (profile value wins)
+[profiles.internal-anthropic.compat.extra_headers]
+"anthropic-beta" = "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14"
+```
+
+Behavior and boundaries:
+
+- Supported by the Anthropic and OpenAI-compatible HTTP transports (Chat
+  Completions and Responses). Vertex and Bedrock keep their own
+  authentication/signing flow; `extra_headers` is ignored there.
+- Custom headers are applied after the provider defaults, so a custom entry
+  with the same name (case-insensitive) **replaces** the default — e.g.
+  `anthropic-version`, `anthropic-beta`, `x-api-key` or `Authorization` can be
+  overridden for gateways that need it. Other defaults (`content-type`, etc.)
+  stay unchanged.
+- Reserved framing headers are always ignored (with a warning):
+  `host`, `content-length`, `content-type`, `transfer-encoding`, `connection`,
+  `te`, `trailer`, `upgrade`.
+- Invalid header names or values (for example newlines) are skipped with a
+  warning; the request is still sent with the remaining headers.
+- One value per header name in the map (comma-join if the endpoint accepts
+  list values). Header names are matched case-insensitively when provider and
+  profile maps merge.
+- `None` or an empty map is a no-op: requests are byte-for-byte unchanged and
+  no header is added.
+- Header values are never logged and are marked sensitive on the request.
+
+---
+
 ## AWS Bedrock
 
 Access Claude models via AWS Bedrock with SigV4 authentication.

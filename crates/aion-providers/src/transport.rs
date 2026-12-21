@@ -2,7 +2,7 @@ use aion_config::compat::{OpenAiApiMode, ProviderCompat};
 use aion_types::llm::LlmRequest;
 use futures::StreamExt;
 use reqwest::ResponseBuilderExt;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 
 use crate::bedrock::BedrockTransportState;
@@ -18,6 +18,66 @@ use crate::stream_runner::RetryPolicy;
 use crate::vertex::VertexTransportState;
 
 const MAX_JSON_ERROR_INSPECTION_BYTES: usize = 64 * 1024;
+
+/// Headers the HTTP transport always owns. Custom `extra_headers` entries
+/// with these names are ignored (with a warning) so configuration cannot break
+/// request framing.
+const RESERVED_EXTRA_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+/// Merge `compat.transport.extra_headers` into `headers`.
+///
+/// Custom headers are applied after the provider defaults, so a custom entry
+/// with the same name (case-insensitive) replaces the default value (for
+/// example `anthropic-version` or `anthropic-beta`). Reserved framing headers
+/// and invalid names/values are skipped with a warning; header values are
+/// never logged and are marked sensitive.
+fn apply_extra_headers(headers: &mut HeaderMap, compat: &ProviderCompat) {
+    let Some(extra) = compat.transport.extra_headers.as_ref() else {
+        return;
+    };
+    for (raw_name, raw_value) in extra {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if RESERVED_EXTRA_HEADERS.contains(&lower.as_str()) {
+            tracing::warn!(
+                target: "aion_providers",
+                header = %name,
+                "ignoring reserved extra_headers entry"
+            );
+            continue;
+        }
+        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+            tracing::warn!(
+                target: "aion_providers",
+                header = %name,
+                "ignoring extra_headers entry with invalid header name"
+            );
+            continue;
+        };
+        let Ok(mut header_value) = HeaderValue::from_str(raw_value) else {
+            tracing::warn!(
+                target: "aion_providers",
+                header = %name,
+                "ignoring extra_headers entry with invalid header value"
+            );
+            continue;
+        };
+        header_value.set_sensitive(true);
+        headers.insert(header_name, header_value);
+    }
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +150,7 @@ impl OpenAiTransport {
             .map_err(|error| ProviderError::Connection(format!("Invalid authorization header: {error}")))?;
         headers.insert(AUTHORIZATION, auth);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        apply_extra_headers(&mut headers, compat);
 
         Ok(ProjectedHttpRequest {
             url: join_base_url_and_api_path(&self.base_url, compat.openai_api_path()),
@@ -118,6 +179,7 @@ impl AnthropicTransport {
     pub(crate) fn build_projected_request(
         &self,
         body: Value,
+        compat: &ProviderCompat,
         tool_wire_shape: ResolvedToolWireShape,
     ) -> Result<ProjectedHttpRequest, ProviderError> {
         let mut headers = HeaderMap::new();
@@ -129,6 +191,7 @@ impl AnthropicTransport {
         if self.cache_enabled {
             headers.insert("anthropic-beta", HeaderValue::from_static("prompt-caching-2024-07-31"));
         }
+        apply_extra_headers(&mut headers, compat);
 
         Ok(ProjectedHttpRequest {
             url: format!("{}/v1/messages", self.base_url),
@@ -232,7 +295,7 @@ impl ProviderTransport {
     ) -> Result<ProjectedHttpRequest, ProviderError> {
         match self {
             Self::OpenAi(transport) => transport.build_projected_request(body, compat, tool_wire_shape),
-            Self::Anthropic(transport) => transport.build_projected_request(body, tool_wire_shape),
+            Self::Anthropic(transport) => transport.build_projected_request(body, compat, tool_wire_shape),
             Self::Vertex(transport) => transport
                 .inner
                 .build_projected_request(model, body, compat, tool_wire_shape),

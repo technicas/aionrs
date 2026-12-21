@@ -1013,6 +1013,11 @@ default = "auto"                 # auto, powershell, pwsh, cmd, bash, zsh, sh, o
 # base_url = "https://my-service.example.com/api/openai"
 
 # Provider compatibility overrides (usually not needed — defaults work)
+# Extra HTTP headers for custom/gateway providers (Anthropic + OpenAI-compatible):
+# [providers.anthropic.compat.extra_headers]
+# "X-Tenant-Id" = "acme"
+# "anthropic-beta" = "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14"
+#
 # [providers.openai.compat]
 # openai_api_mode = "responses"               # default: "chat_completions"
 # max_tokens_field = "max_tokens"             # default: "max_completion_tokens" on api.openai.com, "max_tokens" elsewhere

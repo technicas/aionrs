@@ -89,6 +89,7 @@ max_tokens = 64000
                 api_path: Some("/chat/completions".to_string()),
                 max_request_body_bytes: Some(1_048_576),
                 include_stream_options: Some(false),
+                extra_headers: None,
             },
             messages: MessageCompat {
                 merge_assistant_messages: Some(true),
@@ -681,5 +682,110 @@ strip_patterns = ["__REASONING__"]
         };
         let merged = ProviderCompat::merge(ProviderCompat::openai_official_defaults(), user);
         assert_eq!(merged.max_tokens_field(), "max_tokens");
+    }
+}
+
+#[cfg(test)]
+mod extra_headers_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn extra_headers_default_is_none_and_empty_compat_parses() {
+        let compat = ProviderCompat::default();
+        assert!(compat.transport.extra_headers.is_none());
+
+        let parsed: ProviderCompat = toml::from_str("").unwrap();
+        assert!(parsed.transport.extra_headers.is_none());
+    }
+
+    #[test]
+    fn extra_headers_parse_from_provider_compat_toml() {
+        let file: crate::config::ConfigFile = toml::from_str(
+            r#"
+[providers.anthropic]
+api_key = "k"
+
+[providers.anthropic.compat.extra_headers]
+"X-Tenant-Id" = "acme"
+"anthropic-beta" = "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14"
+"#,
+        )
+        .unwrap();
+        let headers = file.providers["anthropic"]
+            .compat
+            .as_ref()
+            .unwrap()
+            .transport
+            .extra_headers
+            .as_ref()
+            .expect("extra_headers parsed");
+        assert_eq!(headers.get("X-Tenant-Id").map(String::as_str), Some("acme"));
+        assert_eq!(
+            headers.get("anthropic-beta").map(String::as_str),
+            Some("prompt-caching-2024-07-31,interleaved-thinking-2025-05-14")
+        );
+    }
+
+    #[test]
+    fn merge_merges_extra_headers_with_overlay_winning_case_insensitively() {
+        let base = ProviderCompat {
+            transport: TransportCompat {
+                extra_headers: Some(BTreeMap::from([
+                    ("X-Tenant".to_string(), "base".to_string()),
+                    ("X-Base".to_string(), "keep".to_string()),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let overlay = ProviderCompat {
+            transport: TransportCompat {
+                extra_headers: Some(BTreeMap::from([
+                    ("x-tenant".to_string(), "profile".to_string()),
+                    ("X-Extra".to_string(), "added".to_string()),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let merged = ProviderCompat::merge(base, overlay);
+        let headers = merged.transport.extra_headers.expect("headers present");
+        let lowercase: BTreeMap<String, String> = headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
+        assert_eq!(lowercase.get("x-tenant").map(String::as_str), Some("profile"));
+        assert_eq!(lowercase.get("x-base").map(String::as_str), Some("keep"));
+        assert_eq!(lowercase.get("x-extra").map(String::as_str), Some("added"));
+        assert_eq!(headers.len(), 3, "case-insensitive overlay must not duplicate keys");
+        assert!(!headers.contains_key("X-Tenant"), "overlay spelling wins");
+    }
+
+    #[test]
+    fn merge_keeps_extra_headers_when_only_one_side_sets_them() {
+        let headers = BTreeMap::from([("X-A".to_string(), "1".to_string())]);
+        let with_headers = ProviderCompat {
+            transport: TransportCompat {
+                extra_headers: Some(headers.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = ProviderCompat::merge(ProviderCompat::default(), with_headers);
+        assert_eq!(merged.transport.extra_headers, Some(headers.clone()));
+        let merged = ProviderCompat::merge(
+            ProviderCompat {
+                transport: TransportCompat {
+                    extra_headers: Some(headers.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ProviderCompat::default(),
+        );
+        assert_eq!(merged.transport.extra_headers, Some(headers));
     }
 }

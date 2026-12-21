@@ -704,3 +704,199 @@ mod tests {
             .expect("successful response should pass through");
     }
 }
+
+#[cfg(test)]
+mod extra_headers_tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn anthropic_request(compat: &ProviderCompat, cache_enabled: bool) -> ProjectedHttpRequest {
+        ProviderTransport::Anthropic(AnthropicTransport::new(
+            "test-key",
+            "https://example.test",
+            cache_enabled,
+        ))
+        .build_projected_request(
+            "test-model",
+            json!({"model": "test-model"}),
+            compat,
+            ResolvedToolWireShape::AnthropicInputSchema,
+        )
+        .expect("anthropic projected request should build")
+    }
+
+    fn openai_request(compat: &ProviderCompat) -> ProjectedHttpRequest {
+        ProviderTransport::OpenAi(OpenAiTransport::new("test-key", "https://example.test"))
+            .build_projected_request(
+                "test-model",
+                json!({"model": "test-model"}),
+                compat,
+                ResolvedToolWireShape::OpenAiFunction,
+            )
+            .expect("openai projected request should build")
+    }
+
+    fn header<'a>(request: &'a ProjectedHttpRequest, name: &str) -> Option<&'a str> {
+        request.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    #[test]
+    fn anthropic_extra_headers_are_added_and_override_provider_defaults() {
+        let mut compat = ProviderCompat::anthropic_defaults();
+        compat.transport.extra_headers = Some(BTreeMap::from([
+            ("X-Tenant-Id".to_string(), "acme".to_string()),
+            ("anthropic-version".to_string(), "2024-01-01".to_string()),
+            (
+                "anthropic-beta".to_string(),
+                "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14".to_string(),
+            ),
+            ("Authorization".to_string(), "Bearer gateway-token".to_string()),
+        ]));
+
+        let request = anthropic_request(&compat, true);
+        assert_eq!(header(&request, "x-tenant-id"), Some("acme"));
+        assert_eq!(header(&request, "anthropic-version"), Some("2024-01-01"));
+        assert_eq!(
+            header(&request, "anthropic-beta"),
+            Some("prompt-caching-2024-07-31,interleaved-thinking-2025-05-14")
+        );
+        assert_eq!(header(&request, "authorization"), Some("Bearer gateway-token"));
+        // Untouched provider defaults remain.
+        assert_eq!(header(&request, "x-api-key"), Some("test-key"));
+        assert_eq!(header(&request, "content-type"), Some("application/json"));
+        assert_eq!(request.url, "https://example.test/v1/messages");
+    }
+
+    #[test]
+    fn anthropic_extra_headers_apply_multiple_entries_and_cache_disabled() {
+        let mut compat = ProviderCompat::anthropic_defaults();
+        compat.transport.extra_headers = Some(BTreeMap::from([
+            ("X-One".to_string(), "1".to_string()),
+            ("X-Two".to_string(), "2".to_string()),
+            ("anthropic-beta".to_string(), "custom-beta".to_string()),
+        ]));
+
+        let request = anthropic_request(&compat, false);
+        assert_eq!(header(&request, "x-one"), Some("1"));
+        assert_eq!(header(&request, "x-two"), Some("2"));
+        assert_eq!(header(&request, "anthropic-beta"), Some("custom-beta"));
+    }
+
+    #[test]
+    fn anthropic_reserved_and_invalid_extra_headers_are_ignored() {
+        let mut compat = ProviderCompat::anthropic_defaults();
+        compat.transport.extra_headers = Some(BTreeMap::from([
+            ("Host".to_string(), "evil.example".to_string()),
+            ("content-length".to_string(), "0".to_string()),
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("Bad Header".to_string(), "x".to_string()),
+            ("X-Newline".to_string(), "line1\nline2".to_string()),
+            ("   ".to_string(), "ignored".to_string()),
+            ("X-Good".to_string(), "kept".to_string()),
+        ]));
+
+        let request = anthropic_request(&compat, true);
+        assert_eq!(header(&request, "content-type"), Some("application/json"));
+        assert!(request.headers.get("host").is_none(), "host must stay transport-owned");
+        assert!(
+            request.headers.get("content-length").is_none(),
+            "content-length must stay transport-owned"
+        );
+        assert!(request.headers.get("bad header").is_none());
+        assert!(request.headers.get("x-newline").is_none());
+        assert_eq!(header(&request, "x-good"), Some("kept"));
+    }
+
+    #[test]
+    fn anthropic_default_headers_unchanged_without_extra_headers() {
+        let none = anthropic_request(&ProviderCompat::anthropic_defaults(), true);
+
+        let mut empty_map = ProviderCompat::anthropic_defaults();
+        empty_map.transport.extra_headers = Some(BTreeMap::new());
+        let empty = anthropic_request(&empty_map, true);
+
+        assert_eq!(none.headers, empty.headers, "an empty map must be a no-op");
+        assert_eq!(
+            none.headers.len(),
+            4,
+            "default headers: x-api-key, anthropic-version, content-type, anthropic-beta"
+        );
+        assert_eq!(header(&none, "x-api-key"), Some("test-key"));
+        assert_eq!(header(&none, "anthropic-version"), Some("2023-06-01"));
+        assert_eq!(header(&none, "content-type"), Some("application/json"));
+        assert_eq!(header(&none, "anthropic-beta"), Some("prompt-caching-2024-07-31"));
+    }
+
+    #[test]
+    fn openai_extra_headers_are_added_without_overriding_reserved_headers() {
+        let mut compat = ProviderCompat::openai_defaults();
+        compat.transport.extra_headers = Some(BTreeMap::from([
+            ("X-Gateway-Tenant".to_string(), "acme".to_string()),
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("Authorization".to_string(), "Bearer custom-token".to_string()),
+        ]));
+
+        let request = openai_request(&compat);
+        assert_eq!(header(&request, "x-gateway-tenant"), Some("acme"));
+        assert_eq!(header(&request, "authorization"), Some("Bearer custom-token"));
+        assert_eq!(header(&request, "content-type"), Some("application/json"));
+    }
+
+    #[test]
+    fn openai_default_headers_unchanged_without_extra_headers() {
+        let request = openai_request(&ProviderCompat::openai_defaults());
+        assert_eq!(request.headers.len(), 2);
+        assert_eq!(header(&request, "authorization"), Some("Bearer test-key"));
+        assert_eq!(header(&request, "content-type"), Some("application/json"));
+    }
+}
+
+#[cfg(test)]
+mod extra_headers_wire_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn anthropic_extra_headers_are_sent_on_the_wire() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-tenant-id", "acme"))
+            .and(header("anthropic-version", "2024-01-01"))
+            .and(header("x-api-key", "test-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(""),
+            )
+            .mount(&server)
+            .await;
+
+        let mut compat = ProviderCompat::anthropic_defaults();
+        compat.transport.extra_headers = Some(BTreeMap::from([
+            ("X-Tenant-Id".to_string(), "acme".to_string()),
+            ("anthropic-version".to_string(), "2024-01-01".to_string()),
+        ]));
+        let transport = ProviderTransport::Anthropic(AnthropicTransport::new("test-key", &server.uri(), true));
+        let request = transport
+            .build_projected_request(
+                "test-model",
+                json!({"model": "test-model"}),
+                &compat,
+                ResolvedToolWireShape::AnthropicInputSchema,
+            )
+            .expect("projected request should build");
+
+        transport
+            .send(request)
+            .await
+            .expect("server matched the custom headers, so the request must succeed");
+    }
+}
