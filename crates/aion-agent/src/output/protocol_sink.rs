@@ -156,6 +156,8 @@ impl OutputSink for ProtocolSink {
                 tokens_out: event.tokens_out,
                 elapsed_ms: event.elapsed_ms,
                 steps_total: event.steps_total,
+                result_excerpt: event.result_excerpt.clone(),
+                error_excerpt: event.error_excerpt.clone(),
             })
             .is_err()
         {

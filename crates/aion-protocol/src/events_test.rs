@@ -258,6 +258,8 @@ mod tests {
             tokens_out: Some(45),
             elapsed_ms: Some(1500),
             steps_total: Some(7),
+            result_excerpt: None,
+            error_excerpt: None,
         };
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "subagent_update");
@@ -283,6 +285,8 @@ mod tests {
             tokens_out: None,
             elapsed_ms: None,
             steps_total: None,
+            result_excerpt: None,
+            error_excerpt: None,
         };
         let json = serde_json::to_value(&minimal).unwrap();
         assert_eq!(json["status"], "closed");
@@ -294,6 +298,8 @@ mod tests {
             "tokens_out",
             "elapsed_ms",
             "steps_total",
+            "result_excerpt",
+            "error_excerpt",
         ] {
             assert!(json.get(key).is_none(), "{key} omitted when absent: {json}");
         }
@@ -382,6 +388,8 @@ mod tests {
             tokens_out: None,
             elapsed_ms: Some(10),
             steps_total: Some(47),
+            result_excerpt: None,
+            error_excerpt: None,
         };
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["steps_total"], 47);
@@ -397,6 +405,8 @@ mod tests {
             tokens_out: None,
             elapsed_ms: None,
             steps_total: None,
+            result_excerpt: None,
+            error_excerpt: None,
         };
         let json = serde_json::to_value(&without).unwrap();
         assert!(
@@ -408,5 +418,65 @@ mod tests {
     #[test]
     fn json_stream_protocol_version_constant_is_0_3_0() {
         assert_eq!(crate::JSON_STREAM_PROTOCOL_VERSION, "0.3.0");
+    }
+    #[test]
+    fn test_subagent_update_excerpt_fields_are_optional() {
+        let completed = ProtocolEvent::SubagentUpdate {
+            subagent_id: "sa_1".to_string(),
+            name: "worker".to_string(),
+            status: SubagentStatus::Completed,
+            parent_call_id: None,
+            description: None,
+            turns: Some(1),
+            tokens_in: None,
+            tokens_out: None,
+            elapsed_ms: Some(10),
+            steps_total: Some(2),
+            result_excerpt: Some("Final plain-text summary".to_string()),
+            error_excerpt: None,
+        };
+        let json = serde_json::to_value(&completed).unwrap();
+        assert_eq!(json["result_excerpt"], "Final plain-text summary");
+        assert!(
+            json.get("error_excerpt").is_none(),
+            "absent excerpt omitted, not null: {json}"
+        );
+        assert!(!json.as_object().unwrap().values().any(serde_json::Value::is_null));
+
+        let failed = ProtocolEvent::SubagentUpdate {
+            subagent_id: "sa_2".to_string(),
+            name: "worker".to_string(),
+            status: SubagentStatus::Failed,
+            parent_call_id: None,
+            description: None,
+            turns: Some(1),
+            tokens_in: None,
+            tokens_out: None,
+            elapsed_ms: Some(10),
+            steps_total: None,
+            result_excerpt: None,
+            error_excerpt: Some("provider failed".to_string()),
+        };
+        let json = serde_json::to_value(&failed).unwrap();
+        assert_eq!(json["error_excerpt"], "provider failed");
+        assert!(json.get("result_excerpt").is_none(), "absent excerpt omitted: {json}");
+
+        let running = ProtocolEvent::SubagentUpdate {
+            subagent_id: "sa_3".to_string(),
+            name: "worker".to_string(),
+            status: SubagentStatus::Running,
+            parent_call_id: None,
+            description: None,
+            turns: None,
+            tokens_in: None,
+            tokens_out: None,
+            elapsed_ms: None,
+            steps_total: None,
+            result_excerpt: None,
+            error_excerpt: None,
+        };
+        let json = serde_json::to_value(&running).unwrap();
+        assert!(json.get("result_excerpt").is_none(), "{json}");
+        assert!(json.get("error_excerpt").is_none(), "{json}");
     }
 }

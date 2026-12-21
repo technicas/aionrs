@@ -266,6 +266,70 @@ fn make_entry_with_notifier() -> (
 }
 
 #[test]
+fn subagent_excerpt_collapses_whitespace_and_truncates_to_999_plus_ellipsis() {
+    assert_eq!(
+        super::super::state::subagent_excerpt("  hello\n\tworld\u{0007}  "),
+        Some("hello world".to_string())
+    );
+    assert_eq!(super::super::state::subagent_excerpt("   \n\t  "), None);
+    assert_eq!(super::super::state::subagent_excerpt(""), None);
+
+    let long = "é".repeat(1_500);
+    let excerpt = super::super::state::subagent_excerpt(&long).expect("long excerpt");
+    assert_eq!(excerpt.chars().count(), 1_000, "excerpt cap is 1000 chars");
+    assert!(excerpt.ends_with('…'));
+    assert_eq!(excerpt.chars().take(999).collect::<String>(), "é".repeat(999));
+}
+
+#[test]
+fn update_event_carries_result_excerpt_on_completion() {
+    let (entry, _rx, _notifier) = make_entry_with_notifier();
+    let running = entry.update_event();
+    assert_eq!(running.result_excerpt, None, "running omits result excerpt");
+    assert_eq!(running.error_excerpt, None, "running omits error excerpt");
+
+    assert!(!entry.finish_success(result("  final   answer\nline 2  ", 2)));
+    let completed = entry.update_event();
+    assert_eq!(completed.status, SubagentStatus::Completed);
+    assert_eq!(completed.result_excerpt.as_deref(), Some("final answer line 2"));
+    assert_eq!(completed.error_excerpt, None);
+
+    let (entry, _rx, _notifier) = make_entry_with_notifier();
+    let _ = entry.finish_success(result("   \n\t ", 1));
+    let blank = entry.update_event();
+    assert_eq!(blank.status, SubagentStatus::Completed);
+    assert_eq!(blank.result_excerpt, None, "whitespace-only result yields no excerpt");
+    assert_eq!(blank.error_excerpt, None);
+}
+
+#[test]
+fn update_event_carries_error_excerpt_on_failure_and_not_on_interrupted_or_closed() {
+    let (entry, _rx, _notifier) = make_entry_with_notifier();
+    entry.finish_failed("  provider\n exploded  ".to_string());
+    let failed = entry.update_event();
+    assert_eq!(failed.status, SubagentStatus::Failed);
+    assert_eq!(failed.result_excerpt, None);
+    assert_eq!(failed.error_excerpt.as_deref(), Some("provider exploded"));
+
+    let (entry, _rx, _notifier) = make_entry_with_notifier();
+    entry.finish_failed("   ".to_string());
+    let failed_blank = entry.update_event();
+    assert_eq!(failed_blank.error_excerpt, None, "blank error yields no excerpt");
+
+    let (entry, _rx, _notifier) = make_entry_with_notifier();
+    entry.finish_interrupted();
+    let interrupted = entry.update_event();
+    assert_eq!(interrupted.result_excerpt, None);
+    assert_eq!(interrupted.error_excerpt, None);
+
+    let (entry, _rx, _notifier) = make_entry_with_notifier();
+    assert!(entry.finish_closed());
+    let closed = entry.update_event();
+    assert_eq!(closed.result_excerpt, None);
+    assert_eq!(closed.error_excerpt, None);
+}
+
+#[test]
 fn terminal_completion_pushes_notice_with_current_run_seq() {
     let (entry, _rx, notifier) = make_entry_with_notifier();
     assert_eq!(entry.run_seq(), 1);

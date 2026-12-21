@@ -17,6 +17,10 @@ pub struct SubagentUpdateEvent {
     /// Total tool steps executed by the sub-agent across runs (including
     /// steps beyond the emitted `subagent_step` cap).
     pub steps_total: Option<u64>,
+    /// Plain-text result excerpt for a `completed` sub-agent (≤ 1000 chars).
+    pub result_excerpt: Option<String>,
+    /// Plain-text error excerpt for a `failed` sub-agent (≤ 1000 chars).
+    pub error_excerpt: Option<String>,
 }
 
 /// Lightweight tool-call lifecycle step inside a background sub-agent.

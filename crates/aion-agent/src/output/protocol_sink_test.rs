@@ -37,6 +37,8 @@ fn emit_subagent_update_maps_to_protocol_event() {
         tokens_out: Some(45),
         elapsed_ms: Some(1500),
         steps_total: Some(4),
+        result_excerpt: Some("done result".to_string()),
+        error_excerpt: None,
     });
 
     let events = emitter.events.lock().unwrap();
@@ -53,6 +55,58 @@ fn emit_subagent_update_maps_to_protocol_event() {
     assert_eq!(json["tokens_out"], 45);
     assert_eq!(json["elapsed_ms"], 1500);
     assert_eq!(json["steps_total"], 4);
+    assert_eq!(json["result_excerpt"], "done result");
+    assert!(
+        json.get("error_excerpt").is_none(),
+        "absent excerpt must be omitted, not null: {json}"
+    );
+}
+
+#[test]
+fn emit_subagent_update_omits_absent_excerpts_and_maps_error_excerpt() {
+    use super::ProtocolSink;
+
+    let emitter = std::sync::Arc::new(RecordingEmitter::default());
+    let sink = ProtocolSink::with_emitter(emitter.clone());
+
+    sink.emit_subagent_update(&SubagentUpdateEvent {
+        subagent_id: "sa_running".to_string(),
+        name: "explore".to_string(),
+        status: SubagentStatus::Running,
+        parent_call_id: None,
+        description: None,
+        turns: None,
+        tokens_in: None,
+        tokens_out: None,
+        elapsed_ms: None,
+        steps_total: None,
+        result_excerpt: None,
+        error_excerpt: None,
+    });
+    sink.emit_subagent_update(&SubagentUpdateEvent {
+        subagent_id: "sa_failed".to_string(),
+        name: "explore".to_string(),
+        status: SubagentStatus::Failed,
+        parent_call_id: None,
+        description: None,
+        turns: Some(1),
+        tokens_in: None,
+        tokens_out: None,
+        elapsed_ms: Some(50),
+        steps_total: None,
+        result_excerpt: None,
+        error_excerpt: Some("boom".to_string()),
+    });
+
+    let events = emitter.events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    let running: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert!(running.get("result_excerpt").is_none(), "{running}");
+    assert!(running.get("error_excerpt").is_none(), "{running}");
+    assert!(!running.as_object().unwrap().values().any(serde_json::Value::is_null));
+    let failed: serde_json::Value = serde_json::from_str(&events[1]).unwrap();
+    assert_eq!(failed["error_excerpt"], "boom");
+    assert!(failed.get("result_excerpt").is_none(), "{failed}");
 }
 
 #[test]

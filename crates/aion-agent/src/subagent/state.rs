@@ -208,6 +208,14 @@ impl SubagentEntry {
                 let total = self.step_tracker.steps_total();
                 (total > 0).then_some(total)
             },
+            result_excerpt: match snapshot.status {
+                SubagentStatus::Completed => subagent_excerpt(snapshot.result_text.as_deref().unwrap_or("")),
+                _ => None,
+            },
+            error_excerpt: match snapshot.status {
+                SubagentStatus::Failed => subagent_excerpt(snapshot.error.as_deref().unwrap_or("")),
+                _ => None,
+            },
         }
     }
 
@@ -404,6 +412,37 @@ impl SubagentEntry {
             inner.active_since = Some(Instant::now());
         }
     }
+}
+
+/// Maximum length in characters of a sub-agent result/error excerpt in
+/// lifecycle update events (aligned with AionCore's
+/// `SUBAGENT_EXCERPT_MAX_CHARS = 1000`).
+pub(crate) const SUBAGENT_EXCERPT_MAX_CHARS: usize = 1000;
+
+/// Build a plain-text excerpt for a sub-agent lifecycle update.
+///
+/// Control characters are removed, whitespace is collapsed to single spaces,
+/// and text longer than [`SUBAGENT_EXCERPT_MAX_CHARS`] is truncated to
+/// 999 characters plus `…` (exactly 1000 characters). Returns `None` when the
+/// cleaned text is empty.
+pub(crate) fn subagent_excerpt(text: &str) -> Option<String> {
+    // Drop non-whitespace control characters, but keep whitespace so it still
+    // acts as a separator when collapsed below.
+    let cleaned: String = text
+        .chars()
+        .filter(|ch| !ch.is_control() || ch.is_whitespace())
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.len() <= SUBAGENT_EXCERPT_MAX_CHARS {
+        return Some(collapsed);
+    }
+    let mut excerpt: String = chars.into_iter().take(SUBAGENT_EXCERPT_MAX_CHARS - 1).collect();
+    excerpt.push('…');
+    Some(excerpt)
 }
 
 fn settle_elapsed(inner: &mut SubagentInner) {

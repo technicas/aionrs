@@ -125,7 +125,11 @@ nothing (no queueing, no automatic eviction).
 - Background lifecycle updates are emitted through
   `OutputSink::emit_subagent_update` (`ProtocolEvent::SubagentUpdate` with
   `subagent_id`, `name`, `status`, optional `parent_call_id`, `description`,
-  `turns`, `tokens_in`, `tokens_out`, `elapsed_ms`)
+  `turns`, `tokens_in`, `tokens_out`, `elapsed_ms`, `steps_total`, and — on
+  terminal states — `result_excerpt` for `completed` / `error_excerpt` for
+  `failed`: plain text, whitespace-collapsed, capped at 1000 characters
+  (999 + `…`), omitted when empty or for `running`/`interrupted`/`closed`;
+  tool inputs and tool output bodies are never included)
 - Session shutdown (`close_all` / `close_all_and_wait`) cancels and closes all
   remaining background sub-agents
 

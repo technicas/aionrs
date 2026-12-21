@@ -1100,3 +1100,61 @@ async fn foreground_spawn_does_not_emit_step_events() {
         fx.sink.steps()
     );
 }
+
+#[tokio::test]
+async fn lifecycle_updates_carry_result_and_error_excerpts() {
+    let fx = fixture(
+        vec![Script::Text("final answer with details".to_string())],
+        test_config(),
+    );
+    let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
+    let done = fx
+        .manager
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(done[0].status, SubagentStatus::Completed);
+    let completed_update = fx
+        .sink
+        .updates()
+        .into_iter()
+        .rev()
+        .find(|update| update.status == SubagentStatus::Completed)
+        .expect("completed update");
+    assert_eq!(
+        completed_update.result_excerpt.as_deref(),
+        Some("final answer with details")
+    );
+    assert_eq!(completed_update.error_excerpt, None);
+    fx.manager.close_all_and_wait().await;
+
+    let fx = fixture(vec![Script::Error("provider exploded".to_string())], test_config());
+    fx.manager.start_background(task("worker", "do work"), None).unwrap();
+    for _ in 0..400 {
+        if fx
+            .sink
+            .updates()
+            .iter()
+            .any(|update| update.status == SubagentStatus::Failed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let failed_update = fx
+        .sink
+        .updates()
+        .into_iter()
+        .rev()
+        .find(|update| update.status == SubagentStatus::Failed)
+        .expect("failed update");
+    assert_eq!(failed_update.result_excerpt, None);
+    assert!(
+        failed_update
+            .error_excerpt
+            .as_deref()
+            .is_some_and(|excerpt| excerpt.contains("provider exploded")),
+        "failed update should carry error excerpt: {failed_update:?}"
+    );
+    fx.manager.close_all_and_wait().await;
+}

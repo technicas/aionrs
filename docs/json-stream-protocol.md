@@ -391,6 +391,14 @@ entry reaches a new state.
 | `tokens_in` / `tokens_out` | integer? | Cumulative usage reported by the sub-agent engine |
 | `elapsed_ms` | integer? | Active elapsed time in milliseconds |
 | `steps_total` | integer? | Cumulative background tool steps executed by this sub-agent, including steps beyond the 30-step emitted cap; omitted while 0 |
+| `result_excerpt` | string? | Plain-text result excerpt for a `completed` sub-agent (≤ 1000 characters; longer text is truncated to 999 + `…`); omitted for other states and when empty/whitespace-only |
+| `error_excerpt` | string? | Plain-text error excerpt for a `failed` sub-agent (≤ 1000 characters; longer text is truncated to 999 + `…`); omitted for other states and when empty/whitespace-only |
+
+Excerpts are plain text: non-whitespace control characters are dropped,
+whitespace is collapsed to single spaces, and only the final result/error text
+is summarized (tool inputs and tool output bodies are never included). They are
+omitted while the sub-agent is `running`, and for `interrupted`/`closed`
+entries.
 
 This event is informational only; lifecycle control is model-driven through the
 `ListAgents` / `SendMessage` / `WaitAgent` / `InterruptAgent` / `ResumeAgent` /
@@ -990,6 +998,7 @@ The `ready` event includes a `version` field. Clients should check version compa
 - **Major version bump**: Breaking changes to existing events/commands
 
 Current version: `0.3.0` (from `0.2.0`: added the optional `subagent_step` event
-and the optional `steps_total` field on `subagent_update`; clients that ignore
-unknown event types and optional fields remain compatible). The Rust constant
-is `aion_protocol::JSON_STREAM_PROTOCOL_VERSION`.
+and the optional `steps_total`, `result_excerpt`, and `error_excerpt` fields on
+`subagent_update`; clients that ignore unknown event types and optional fields
+remain compatible). The Rust constant is
+`aion_protocol::JSON_STREAM_PROTOCOL_VERSION`.

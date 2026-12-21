@@ -113,6 +113,16 @@ pub enum ProtocolEvent {
         /// including steps beyond the emitted cap.
         #[serde(skip_serializing_if = "Option::is_none")]
         steps_total: Option<u64>,
+        /// Plain-text result excerpt for a `completed` sub-agent (≤ 1000
+        /// characters; over-long text is truncated to 999 + `…`). Omitted for
+        /// other states and when empty.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result_excerpt: Option<String>,
+        /// Plain-text error excerpt for a `failed` sub-agent (≤ 1000
+        /// characters; over-long text is truncated to 999 + `…`). Omitted for
+        /// other states and when empty.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_excerpt: Option<String>,
     },
     /// One tool-call lifecycle step inside a background sub-agent.
     ///
