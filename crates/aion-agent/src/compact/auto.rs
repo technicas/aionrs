@@ -13,13 +13,46 @@ use aion_types::message::{ContentBlock, Message, Role, TokenUsage};
 use tokio::sync::mpsc;
 
 use super::prompt::{
-    COMPACT_MAX_OUTPUT_TOKENS, COMPACT_SYSTEM_PROMPT, build_compact_prompt, build_summary_content,
-    format_compact_summary,
+    COMPACT_MAX_OUTPUT_TOKENS, COMPACT_SYSTEM_PROMPT, build_compact_prompt, build_compact_quality_retry_prompt,
+    build_summary_content, format_compact_summary,
 };
 use super::state::CompactState;
 
 /// Maximum number of prompt-too-long retries.
 const MAX_PTL_RETRIES: u32 = 2;
+
+/// Minimum substantive summary length in characters (whitespace excluded).
+pub(crate) const MIN_SUMMARY_CHARS: usize = 6;
+
+/// Relative minimum: one summary character per this many summarized history
+/// characters (0.1%).
+const SUMMARY_HISTORY_RATIO_DIVISOR: usize = 1000;
+
+/// Upper bound on the relative minimum so very large histories do not demand
+/// unreasonably large summaries.
+const MAX_RELATIVE_MIN_SUMMARY_CHARS: usize = 200;
+
+/// A summary with at most this many distinct non-whitespace characters is
+/// considered repetitive at or above [`MIN_SUMMARY_CHARS`].
+const REPETITIVE_MAX_UNIQUE_CHARS_SHORT: usize = 3;
+
+/// A long summary with at most this many distinct non-whitespace characters is
+/// considered repetitive.
+const REPETITIVE_MIN_CHARS_FOR_UNIQUE_CAP: usize = 40;
+const REPETITIVE_MAX_UNIQUE_CHARS_LONG: usize = 5;
+
+/// Repeated-line check: at least this many non-empty lines, and fewer than half
+/// of them distinct.
+const REPETITIVE_MIN_LINES: usize = 6;
+
+/// Single-character-line check: at least this many non-empty lines, with at
+/// least half of them exactly one character long.
+const DEGENERATE_MIN_LINES: usize = 5;
+
+/// Periodic repetition check (`abcabc...` or a repeated sentence): minimum
+/// length and minimum repetitions of the repeating block.
+const REPEATED_PERIOD_MIN_CHARS: usize = 12;
+const REPEATED_PERIOD_MIN_REPEATS: usize = 3;
 
 /// Content prefix for the compact boundary marker message.
 pub const BOUNDARY_PREFIX: &str = "[Conversation compacted]";
@@ -51,6 +84,26 @@ pub enum CompactError {
     StreamError(String),
     #[error("Circuit breaker tripped after {failures} consecutive failures")]
     CircuitBroken { failures: u32 },
+    #[error("Summary rejected by quality check: {reason}")]
+    LowQualitySummary { reason: &'static str },
+}
+
+/// Why a generated summary failed the quality check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SummaryRejection {
+    TooShort { chars: usize, min_chars: usize },
+    Repetitive,
+    Degenerate,
+}
+
+impl SummaryRejection {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::TooShort { .. } => "too_short",
+            Self::Repetitive => "repetitive",
+            Self::Degenerate => "degenerate",
+        }
+    }
 }
 
 // ── Trigger check ───────────────────────────────────────────────────────────
@@ -100,71 +153,54 @@ pub async fn autocompact(
 
     let pre_compact_tokens = state.last_input_tokens;
     let messages_summarized = messages.len();
+    let history_chars = history_char_count(messages);
 
     // Build messages for the compact LLM call: conversation + summary prompt
     let prompt = build_compact_prompt();
     let mut conv_messages = messages.to_vec();
     conv_messages.push(Message::new(Role::User, vec![ContentBlock::Text { text: prompt }]));
 
-    let mut ptl_attempts = 0u32;
-
-    let summary_text = loop {
-        let request = LlmRequest {
-            model: model.to_string(),
-            system: COMPACT_SYSTEM_PROMPT.to_string(),
-            messages: conv_messages.clone(),
-            tools: vec![],
-            max_tokens: Some(COMPACT_MAX_OUTPUT_TOKENS),
-            thinking: Some(ThinkingConfig::Disabled),
-            reasoning_effort: None,
-        };
-
-        match provider.stream(&request).await {
-            Ok(rx) => match collect_stream_text(rx).await {
-                Ok((text, _usage)) => break text,
-                Err(e) => {
-                    state.record_failure();
-                    return Err(e);
+    let mut quality_retried = false;
+    let formatted = loop {
+        let summary_text = request_summary(provider, model, &mut conv_messages, state).await?;
+        if summary_text.trim().is_empty() {
+            state.record_failure();
+            return Err(CompactError::EmptyResponse);
+        }
+        let formatted = format_compact_summary(&summary_text);
+        match validate_summary_quality(&formatted, history_chars) {
+            Ok(()) => break formatted,
+            Err(rejection) if !quality_retried => {
+                tracing::warn!(
+                    target: "aion_agent",
+                    reason = rejection.code(),
+                    "autocompact summary rejected by quality check; retrying once"
+                );
+                let retry_prompt = build_compact_quality_retry_prompt(rejection.code());
+                if let Some(last) = conv_messages.last_mut() {
+                    *last = Message::new(Role::User, vec![ContentBlock::Text { text: retry_prompt }]);
+                } else {
+                    conv_messages.push(Message::new(
+                        Role::User,
+                        vec![ContentBlock::Text { text: retry_prompt }],
+                    ));
                 }
-            },
-            Err(ProviderError::PromptTooLong(_)) if ptl_attempts < MAX_PTL_RETRIES => {
-                ptl_attempts += 1;
-                // Remove the summary prompt (last msg), truncate, re-add prompt
-                let conversation_part = &conv_messages[..conv_messages.len() - 1];
-                match truncate_for_retry(conversation_part) {
-                    Some(mut truncated) => {
-                        truncated.push(Message::new(
-                            Role::User,
-                            vec![ContentBlock::Text {
-                                text: build_compact_prompt(),
-                            }],
-                        ));
-                        conv_messages = truncated;
-                    }
-                    None => {
-                        state.record_failure();
-                        return Err(CompactError::PromptTooLong { attempts: ptl_attempts });
-                    }
-                }
+                quality_retried = true;
             }
-            Err(ProviderError::PromptTooLong(_)) => {
+            Err(rejection) => {
+                tracing::warn!(
+                    target: "aion_agent",
+                    reason = rejection.code(),
+                    "autocompact summary rejected by quality check after retry; keeping original history"
+                );
                 state.record_failure();
-                return Err(CompactError::PromptTooLong { attempts: ptl_attempts });
-            }
-            Err(e) => {
-                state.record_failure();
-                return Err(CompactError::Provider(e));
+                return Err(CompactError::LowQualitySummary {
+                    reason: rejection.code(),
+                });
             }
         }
     };
 
-    if summary_text.trim().is_empty() {
-        state.record_failure();
-        return Err(CompactError::EmptyResponse);
-    }
-
-    // Format and build post-compact messages
-    let formatted = format_compact_summary(&summary_text);
     let summary_content = build_summary_content(&formatted, true);
 
     let metadata = CompactMetadata {
@@ -192,6 +228,147 @@ pub async fn autocompact(
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+/// Send the compact request (with prompt-too-long truncation retries) and
+/// return the raw summary text.
+async fn request_summary(
+    provider: &dyn LlmProvider,
+    model: &str,
+    conv_messages: &mut Vec<Message>,
+    state: &mut CompactState,
+) -> Result<String, CompactError> {
+    let mut ptl_attempts = 0u32;
+
+    loop {
+        let request = LlmRequest {
+            model: model.to_string(),
+            system: COMPACT_SYSTEM_PROMPT.to_string(),
+            messages: conv_messages.clone(),
+            tools: vec![],
+            max_tokens: Some(COMPACT_MAX_OUTPUT_TOKENS),
+            thinking: Some(ThinkingConfig::Disabled),
+            reasoning_effort: None,
+        };
+
+        match provider.stream(&request).await {
+            Ok(rx) => match collect_stream_text(rx).await {
+                Ok((text, _usage)) => return Ok(text),
+                Err(e) => {
+                    state.record_failure();
+                    return Err(e);
+                }
+            },
+            Err(ProviderError::PromptTooLong(_)) if ptl_attempts < MAX_PTL_RETRIES => {
+                ptl_attempts += 1;
+                // Remove the summary prompt (last msg), truncate, re-add prompt.
+                // Preserve the exact trailing prompt so a quality-retry
+                // instruction survives prompt-too-long truncation.
+                let prompt_text = conv_messages
+                    .last()
+                    .and_then(|message| {
+                        message.content.iter().find_map(|block| match block {
+                            ContentBlock::Text { text } => Some(text.clone()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_else(build_compact_prompt);
+                let conversation_part = &conv_messages[..conv_messages.len() - 1];
+                match truncate_for_retry(conversation_part) {
+                    Some(mut truncated) => {
+                        truncated.push(Message::new(Role::User, vec![ContentBlock::Text { text: prompt_text }]));
+                        *conv_messages = truncated;
+                    }
+                    None => {
+                        state.record_failure();
+                        return Err(CompactError::PromptTooLong { attempts: ptl_attempts });
+                    }
+                }
+            }
+            Err(ProviderError::PromptTooLong(_)) => {
+                state.record_failure();
+                return Err(CompactError::PromptTooLong { attempts: ptl_attempts });
+            }
+            Err(e) => {
+                state.record_failure();
+                return Err(CompactError::Provider(e));
+            }
+        }
+    }
+}
+
+/// Heuristic quality check for a generated summary.
+///
+/// Rejects summaries that are too short (absolute floor and 0.1% of the
+/// summarized history, capped), mostly one-character lines, repetitive lines,
+/// or low-diversity / periodically repeated content. A normal concise summary
+/// passes even when it is much shorter than the summarized history.
+pub(crate) fn validate_summary_quality(summary: &str, history_chars: usize) -> Result<(), SummaryRejection> {
+    let substantive = summary.strip_prefix("Summary:\n").unwrap_or(summary).trim();
+    let non_ws: Vec<char> = substantive.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let chars = non_ws.len();
+    let relative_min = (history_chars / SUMMARY_HISTORY_RATIO_DIVISOR).min(MAX_RELATIVE_MIN_SUMMARY_CHARS);
+    let min_chars = MIN_SUMMARY_CHARS.max(relative_min);
+    if chars < min_chars {
+        return Err(SummaryRejection::TooShort { chars, min_chars });
+    }
+
+    let lines: Vec<&str> = substantive
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let single_char_lines = lines.iter().filter(|line| line.chars().count() == 1).count();
+    if lines.len() >= DEGENERATE_MIN_LINES && single_char_lines * 2 >= lines.len() {
+        return Err(SummaryRejection::Degenerate);
+    }
+    if lines.len() >= REPETITIVE_MIN_LINES {
+        let unique_lines: std::collections::HashSet<&str> = lines.iter().copied().collect();
+        if unique_lines.len() * 2 < lines.len() {
+            return Err(SummaryRejection::Repetitive);
+        }
+    }
+
+    let unique_chars: std::collections::HashSet<char> = non_ws.iter().copied().collect();
+    let unique = unique_chars.len();
+    if chars >= MIN_SUMMARY_CHARS && unique <= REPETITIVE_MAX_UNIQUE_CHARS_SHORT {
+        return Err(SummaryRejection::Repetitive);
+    }
+    if chars >= REPETITIVE_MIN_CHARS_FOR_UNIQUE_CAP && unique <= REPETITIVE_MAX_UNIQUE_CHARS_LONG {
+        return Err(SummaryRejection::Repetitive);
+    }
+    if is_periodically_repeated(&non_ws) {
+        return Err(SummaryRejection::Repetitive);
+    }
+    Ok(())
+}
+
+fn is_periodically_repeated(chars: &[char]) -> bool {
+    if chars.len() < REPEATED_PERIOD_MIN_CHARS {
+        return false;
+    }
+    let max_period = chars.len() / REPEATED_PERIOD_MIN_REPEATS;
+    for period in 1..=max_period {
+        if chars.iter().enumerate().all(|(index, ch)| *ch == chars[index % period]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Count characters in the summarized history used for the relative length
+/// floor.
+fn history_char_count(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .map(|block| match block {
+            ContentBlock::Text { text } => text.chars().count(),
+            ContentBlock::ToolResult { content, .. } => content.chars().count(),
+            ContentBlock::Thinking { thinking, .. } => thinking.chars().count(),
+            _ => 0,
+        })
+        .sum()
+}
 
 /// Collect all text from a streaming LLM response.
 async fn collect_stream_text(mut rx: mpsc::Receiver<LlmEvent>) -> Result<(String, TokenUsage), CompactError> {

@@ -232,4 +232,252 @@ mod tests {
         );
         assert!(extract_compact_metadata(&msg).is_none());
     }
+    // ── Summary quality validation (REQ-020 plan B) ─────────────────────
+
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use aion_types::message::StopReason;
+
+    const GOOD_SUMMARY_BODY: &str = "Primary request: add summary quality validation for autocompact so degenerate model output is never persisted. \
+Key details: the validator checks minimum length relative to the summarized history, repeated lines, low character diversity, and one-character lines. \
+Files touched: crates/aion-agent/src/compact/auto.rs and crates/aion-agent/src/compact/prompt.rs. \
+Pending work: run targeted tests, clippy, and formatting checks before committing the change.";
+
+    struct ScriptedSummaryProvider {
+        responses: Mutex<VecDeque<String>>,
+        requests: Mutex<Vec<LlmRequest>>,
+    }
+
+    impl ScriptedSummaryProvider {
+        fn new(responses: Vec<String>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<LlmRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedSummaryProvider {
+        async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let text = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| format!("<summary>{GOOD_SUMMARY_BODY}</summary>"));
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(LlmEvent::TextDelta(text)).await.unwrap();
+            tx.send(LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            })
+            .await
+            .unwrap();
+            Ok(rx)
+        }
+    }
+
+    fn history_with_chars(total_chars: usize) -> Vec<Message> {
+        let unit = "work record ";
+        let repeat = (total_chars / unit.len()).max(1) + 1;
+        let text: String = unit.repeat(repeat).chars().take(total_chars.max(1)).collect();
+        vec![Message::new(Role::User, vec![ContentBlock::Text { text }])]
+    }
+
+    fn last_user_text(request: &LlmRequest) -> String {
+        request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .and_then(|message| {
+                message.content.iter().find_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn quality_validator_accepts_normal_and_short_valid_summaries() {
+        assert!(
+            validate_summary_quality(GOOD_SUMMARY_BODY, 50_000).is_ok(),
+            "normal detailed summary must pass"
+        );
+        assert!(
+            validate_summary_quality("condensed context", 200).is_ok(),
+            "short summary is valid when the history itself is short"
+        );
+        assert!(
+            validate_summary_quality("manual summary", 54).is_ok(),
+            "manual short summary must not be rejected"
+        );
+    }
+
+    #[test]
+    fn quality_validator_rejects_too_short_summaries() {
+        assert_eq!(
+            validate_summary_quality("x", 1_000),
+            Err(SummaryRejection::TooShort {
+                chars: 1,
+                min_chars: MIN_SUMMARY_CHARS
+            })
+        );
+        assert!(matches!(
+            validate_summary_quality("short", 1_000),
+            Err(SummaryRejection::TooShort { .. })
+        ));
+        let short = "Short summary only useful for tiny chats.";
+        assert!(
+            matches!(
+                validate_summary_quality(short, 100_000),
+                Err(SummaryRejection::TooShort { min_chars, .. }) if min_chars == 100
+            ),
+            "summary far shorter than 0.1% of a large history must be rejected"
+        );
+    }
+
+    #[test]
+    fn quality_validator_rejects_repetitive_summaries() {
+        let repeated_lines = "This repeated line keeps appearing.\n".repeat(8);
+        assert_eq!(
+            validate_summary_quality(&repeated_lines, 500),
+            Err(SummaryRejection::Repetitive)
+        );
+        assert_eq!(
+            validate_summary_quality("xxxxxxxxxxxx", 500),
+            Err(SummaryRejection::Repetitive)
+        );
+        assert_eq!(
+            validate_summary_quality("abcdabcdabcdabcdabcdabcd", 500),
+            Err(SummaryRejection::Repetitive)
+        );
+    }
+
+    #[test]
+    fn quality_validator_rejects_degenerate_single_character_lines() {
+        let degenerate = "a\nb\nc\nd\ne\nThis sentence contains enough distinct words to pass the length check easily.";
+        assert_eq!(
+            validate_summary_quality(degenerate, 500),
+            Err(SummaryRejection::Degenerate)
+        );
+    }
+
+    #[tokio::test]
+    async fn autocompact_normal_summary_makes_single_request() {
+        let provider = ScriptedSummaryProvider::new(vec![format!("<summary>{GOOD_SUMMARY_BODY}</summary>")]);
+        let messages = history_with_chars(400);
+        let mut state = CompactState::new();
+        let result = autocompact(
+            &provider,
+            &messages,
+            "test-model",
+            &CompactConfig::default(),
+            &mut state,
+        )
+        .await
+        .expect("normal summary should pass");
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(result.messages.len(), 2);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "good summary must not retry");
+        assert!(!last_user_text(&requests[0]).contains("QUALITY RETRY"));
+    }
+
+    #[tokio::test]
+    async fn autocompact_retries_once_on_single_char_summary_and_accepts_retry() {
+        let provider =
+            ScriptedSummaryProvider::new(vec!["x".to_string(), format!("<summary>{GOOD_SUMMARY_BODY}</summary>")]);
+        let messages = history_with_chars(400);
+        let mut state = CompactState::new();
+        let result = autocompact(
+            &provider,
+            &messages,
+            "test-model",
+            &CompactConfig::default(),
+            &mut state,
+        )
+        .await
+        .expect("retry with good summary should succeed");
+        assert_eq!(state.consecutive_failures, 0);
+        let summary_message = result.messages[1]
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("summary text");
+        assert!(
+            summary_message.contains("summary quality validation"),
+            "{summary_message}"
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "low-quality summary must trigger exactly one retry");
+        assert_eq!(requests[0].model, requests[1].model);
+        assert_eq!(requests[0].system, requests[1].system);
+        let first_prompt = last_user_text(&requests[0]);
+        let retry_prompt = last_user_text(&requests[1]);
+        assert!(!first_prompt.contains("QUALITY RETRY"));
+        assert!(retry_prompt.contains("QUALITY RETRY"), "{retry_prompt}");
+        assert!(retry_prompt.contains("too_short"), "{retry_prompt}");
+    }
+
+    #[tokio::test]
+    async fn autocompact_retries_once_on_repetitive_summary_and_accepts_retry() {
+        let repetitive = "Repeated sentence that carries no new information.\n".repeat(8);
+        let provider = ScriptedSummaryProvider::new(vec![
+            format!("<summary>{repetitive}</summary>"),
+            format!("<summary>{GOOD_SUMMARY_BODY}</summary>"),
+        ]);
+        let messages = history_with_chars(400);
+        let mut state = CompactState::new();
+        let result = autocompact(
+            &provider,
+            &messages,
+            "test-model",
+            &CompactConfig::default(),
+            &mut state,
+        )
+        .await
+        .expect("retry after repetitive summary should succeed");
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(result.messages.len(), 2);
+        let retry_prompt = last_user_text(&provider.requests()[1]);
+        assert!(retry_prompt.contains("repetitive"), "{retry_prompt}");
+    }
+
+    #[tokio::test]
+    async fn autocompact_low_quality_after_retry_records_one_failure() {
+        let provider = ScriptedSummaryProvider::new(vec!["x".to_string(), "y".to_string()]);
+        let messages = history_with_chars(400);
+        let mut state = CompactState::new();
+        let err = autocompact(
+            &provider,
+            &messages,
+            "test-model",
+            &CompactConfig::default(),
+            &mut state,
+        )
+        .await
+        .expect_err("two low-quality summaries must fail compaction");
+        assert!(
+            matches!(err, CompactError::LowQualitySummary { reason: "too_short" }),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            state.consecutive_failures, 1,
+            "one autocompact attempt records one failure"
+        );
+        assert_eq!(provider.requests().len(), 2, "must retry at most once");
+    }
 }

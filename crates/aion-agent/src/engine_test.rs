@@ -1312,6 +1312,74 @@ mod tests_compact {
         );
     }
 
+    struct LowQualitySummaryProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for LowQualitySummaryProvider {
+        async fn stream(&self, _: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(LlmEvent::TextDelta("<summary>x</summary>".into()))
+                .await
+                .unwrap();
+            tx.send(LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            })
+            .await
+            .unwrap();
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn low_quality_summary_keeps_original_history_and_records_failure() {
+        let config = CompactConfig {
+            context_window: 100,
+            autocompact_threshold_pct: Some(50),
+            emergency_buffer: 10,
+            ..Default::default()
+        };
+        let mut state = CompactState::new();
+        state.last_input_tokens = 60;
+        let messages = vec![
+            Message::new(Role::User, vec![ContentBlock::Text { text: "first".into() }]),
+            Message::new(Role::Assistant, vec![ContentBlock::Text { text: "second".into() }]),
+            Message::new(Role::User, vec![ContentBlock::Text { text: "third".into() }]),
+        ];
+        let output = Arc::new(RecordingOutput::default());
+        let mut engine = make_compact_engine_with_output(config, state, messages, output.clone());
+        engine.provider = Arc::new(LowQualitySummaryProvider);
+        engine.context_state.replace_with_provider_usage(60);
+        engine.sync_compact_watermark();
+
+        engine.run_compaction().await.unwrap();
+
+        assert_eq!(
+            engine.messages.len(),
+            3,
+            "failed compaction must keep the original history"
+        );
+        let texts: Vec<String> = engine
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["first", "second", "third"]);
+        assert_eq!(engine.context_state.compact_count, 0);
+        assert_eq!(engine.compact_state.consecutive_failures, 1);
+        let errors = output.errors.lock().unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("Autocompact failed") && error.contains("too_short")),
+            "expected low-quality failure error, got: {errors:?}"
+        );
+    }
+
     // -- Disabled config skips micro and auto but not emergency --
 
     #[tokio::test]

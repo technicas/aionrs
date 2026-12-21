@@ -16,6 +16,27 @@ pub fn build_compact_prompt() -> String {
     format!("{PREAMBLE}\n\n{BODY}\n\n{FORMAT_INSTRUCTIONS}\n\n{REMINDER}")
 }
 
+/// Build a strengthened compact prompt used for the single quality retry.
+///
+/// `reason` is the rejection category (`too_short`, `repetitive`, or
+/// `degenerate`) reported by the summary quality validator.
+pub fn build_compact_quality_retry_prompt(reason: &str) -> String {
+    let detail = match reason {
+        "too_short" => "the previous summary was too short and omitted essential details",
+        "repetitive" => "the previous summary repeated itself or had too little distinct content",
+        "degenerate" => "the previous summary contained degenerate one-character lines",
+        _ => "the previous summary did not pass the quality check",
+    };
+    format!(
+        "{}\n\nQUALITY RETRY: Your previous summary was rejected ({reason}) because {detail}. \
+         Produce a complete, substantive summary covering all 9 sections with concrete details \
+         (user requests, files and code sections, errors, decisions, pending work, current work, \
+         suggested next step). Write full sentences and avoid repetition, single-character output, \
+         or one-character lines. Respond with an <analysis> block followed by a <summary> block.",
+        build_compact_prompt()
+    )
+}
+
 const PREAMBLE: &str = "\
 CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.
 - Do NOT use Read, ExecCommand, Grep, Glob, Edit, Write, or ANY other tool.
