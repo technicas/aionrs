@@ -651,6 +651,17 @@ Dynamically inject an MCP server before the conversation starts. This command is
 Dynamic MCP servers use the default startup timeout of 30000ms. To customize
 startup timeout, define the server in config with `startup_timeout_ms`.
 
+Registration side effects (no new event or field):
+
+- `ListMcpResources` / `ReadMcpResource` (deferred `Info` tools) are registered
+  when the first dynamic server declares the MCP resources capability; if they
+  were already registered at startup they are refreshed to cover the new
+  server. A server added without the resources capability does not register
+  them (once registered, it is listed as `[<server>] resources not supported`).
+- `ToolSearch`'s deferred-tool catalog is refreshed after each dynamic server
+  connects so dynamically registered deferred tools are discoverable.
+- `mcp_ready.tools` still lists only the server's own MCP tool names.
+
 **Lifecycle:**
 
 ```

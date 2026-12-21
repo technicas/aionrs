@@ -260,3 +260,64 @@ async fn bootstrap_skips_lsp_tool_when_all_entries_disabled() {
         "disabled [lsp.*] entries must not register the LSP tool"
     );
 }
+
+#[tokio::test]
+async fn refresh_tool_search_defs_exposes_dynamically_registered_deferred_tools() {
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+
+    use aion_protocol::events::ToolCategory;
+    use aion_tools::Tool;
+    use aion_types::tool::{JsonSchema, ToolResult};
+
+    struct DeferredProbeTool;
+    #[async_trait]
+    impl Tool for DeferredProbeTool {
+        fn name(&self) -> &str {
+            "DynDeferredProbe"
+        }
+        fn description(&self) -> &str {
+            "dynamically registered deferred probe tool"
+        }
+        fn input_schema(&self) -> JsonSchema {
+            json!({"type": "object", "properties": {"x": {"type": "string"}}})
+        }
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            false
+        }
+        async fn execute(&self, _input: Value) -> ToolResult {
+            ToolResult {
+                content: "ok".into(),
+                is_error: false,
+            }
+        }
+        fn category(&self) -> ToolCategory {
+            ToolCategory::Info
+        }
+        fn is_deferred(&self) -> bool {
+            true
+        }
+    }
+
+    let config = minimal_config();
+    let mut result = AgentBootstrap::new(config, "/tmp/test-workspace", null_output())
+        .build()
+        .await
+        .unwrap();
+
+    result.engine.registry_mut().register(Box::new(DeferredProbeTool));
+    result.engine.refresh_tool_search_defs();
+
+    let search = result
+        .engine
+        .registry_mut()
+        .get("ToolSearch")
+        .expect("ToolSearch present");
+    let output = search.execute(json!({"query": "DynDeferredProbe"})).await;
+    assert!(!output.is_error, "{}", output.content);
+    assert!(
+        output.content.contains("DynDeferredProbe") && output.content.contains("\"x\""),
+        "ToolSearch must expose the dynamically registered deferred tool schema: {}",
+        output.content
+    );
+}

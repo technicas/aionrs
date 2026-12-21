@@ -84,17 +84,25 @@ pub(crate) async fn run(
 
     let mut cmd_rx = spawn_stdin_reader();
 
-    let (dynamic_managers, mut pending_cmd) =
-        match pre_message::run(&mut cmd_rx, &mut engine, &output, &writer, Some(elicitation_handler)).await {
-            PreMessageOutcome::Stop => {
-                result.subagent_manager.close_all_and_wait().await;
-                return Ok(());
-            }
-            PreMessageOutcome::Continue {
-                dynamic_managers,
-                next_command,
-            } => (dynamic_managers, next_command.map(|c| *c)),
-        };
+    let (dynamic_managers, mut pending_cmd) = match pre_message::run(
+        &mut cmd_rx,
+        &mut engine,
+        &output,
+        &writer,
+        &result.mcp_managers,
+        Some(elicitation_handler),
+    )
+    .await
+    {
+        PreMessageOutcome::Stop => {
+            result.subagent_manager.close_all_and_wait().await;
+            return Ok(());
+        }
+        PreMessageOutcome::Continue {
+            dynamic_managers,
+            next_command,
+        } => (dynamic_managers, next_command.map(|c| *c)),
+    };
 
     let has_mcp = initial_has_mcp || !dynamic_managers.is_empty();
 

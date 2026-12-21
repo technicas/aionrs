@@ -18,7 +18,7 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 | **TodoWrite** | Record the task list as a full-snapshot todo update | Yes |
 | **Memory** | Read, list, write, or delete persistent memory files (maintains `MEMORY.md`) | No (read/list yes) |
 | **AskUserQuestion** | Ask the user structured multiple-choice / free-text questions (host-injected only) | No |
-| **ListMcpResources** | List resources exposed by connected MCP servers (deferred, registered with MCP) | Yes |
+| **ListMcpResources** | List resources and resource templates exposed by connected MCP servers (deferred, registered with MCP) | Yes |
 | **ReadMcpResource** | Read one MCP resource by server + URI (deferred, registered with MCP) | Yes |
 | **Spawn** | Spawn sub-agents for parallel tasks (foreground or background) | No |
 | **ListAgents** | List session sub-agents, status, turns, token usage, prompt preview | Yes |
@@ -232,20 +232,31 @@ interactive terminals and hosts without a question channel never see it.
 
 ## ListMcpResources
 
-List resources exposed by connected MCP servers (`resources/list`). Registered
-only when at least one MCP server is configured; deferred and read-only.
+List resources (`resources/list`) and resource templates
+(`resources/templates/list`) exposed by connected MCP servers. Registered at
+startup when at least one MCP server is configured, and at runtime when a
+JSON-stream `AddMcpServer` server declares the resources capability (idempotent
+— existing tools are refreshed to cover dynamically added servers); deferred
+and read-only.
 
 - Optional `server` parameter filters to one server (unknown server is an error)
 - One line per resource: `server | uri | name | mime type | description`
   (missing fields shown as `-`; descriptions truncated to 120 chars)
+- One line per template: `server | template | uriTemplate | name | mime type | description`
+  (at most 50 templates per server; extra entries noted as
+  `[<server>] templates truncated: N more not shown`)
 - Per-server diagnostics: `[<server>] resources not supported`,
-  `[<server>] error: <McpError>`
-- Internal `skill://` resources are never listed; output is capped at 20,000 chars
+  `[<server>] error: <McpError>`, `[<server>] templates error: <McpError>`
+  (`-32601` method-not-found for templates means "no templates", not an error)
+- Internal `skill://` resources and templates are never listed; output is
+  capped at 20,000 chars
 - Returns `No MCP resources found` when nothing is available
 
 ## ReadMcpResource
 
-Read one resource from an MCP server (`resources/read`). Deferred and read-only.
+Read one resource from an MCP server (`resources/read`). A concrete instance of
+a template URI listed by `ListMcpResources` is read the same way. Deferred and
+read-only.
 
 - Parameters: `server` and `uri` (required), `max_chars` (optional, default
   20,000, clamped to 1,000–50,000)

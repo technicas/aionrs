@@ -10,8 +10,9 @@ use serde_json::json;
 use super::config::{McpServerConfig, TransportType};
 use super::elicitation::ElicitationHandler;
 use super::protocol::{
-    ClientCapabilities, ClientInfo, InitializeParams, InitializeResult, JsonRpcRequest, McpResource, McpToolDef,
-    McpToolResult, ResourcesListResult, ResourcesReadResult, ToolsListResult,
+    ClientCapabilities, ClientInfo, InitializeParams, InitializeResult, JsonRpcRequest, McpResource,
+    McpResourceTemplate, McpToolDef, McpToolResult, ResourceTemplatesListResult, ResourcesListResult,
+    ResourcesReadResult, ToolsListResult,
 };
 use super::transport::sse::SseTransport;
 use super::transport::stdio::StdioTransport;
@@ -354,6 +355,11 @@ impl McpManager {
             .unwrap_or(false)
     }
 
+    /// Whether any connected server declared the resources capability.
+    pub fn any_server_supports_resources(&self) -> bool {
+        self.servers.values().any(|server| server.supports_resources)
+    }
+
     /// List all resources from a server.
     pub async fn list_resources(&self, server_name: &str) -> Result<Vec<McpResource>, McpError> {
         let server = self
@@ -373,6 +379,37 @@ impl McpManager {
             .map_err(|e| McpError::Transport(format!("Failed to parse resources/list: {}", e)))?;
 
         Ok(list_result.resources)
+    }
+
+    /// List resource templates (`resources/templates/list`) from a server.
+    ///
+    /// Servers that do not implement the method answer JSON-RPC `-32601`
+    /// (surfaced as [`McpError::JsonRpc`]) — callers treat that as "no
+    /// templates".
+    pub async fn list_resource_templates(&self, server_name: &str) -> Result<Vec<McpResourceTemplate>, McpError> {
+        let server = self
+            .servers
+            .get(server_name)
+            .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?;
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = JsonRpcRequest::new(id, "resources/templates/list", None);
+        let response = server.transport.request(&request).await?;
+        if let Some(err) = &response.error {
+            return Err(McpError::JsonRpc {
+                code: err.code,
+                message: err.message.clone(),
+            });
+        }
+
+        let result_value = response
+            .result
+            .ok_or_else(|| McpError::Transport("No result in resources/templates/list response".into()))?;
+
+        let list_result: ResourceTemplatesListResult = serde_json::from_value(result_value)
+            .map_err(|e| McpError::Transport(format!("Failed to parse resources/templates/list: {}", e)))?;
+
+        Ok(list_result.resource_templates)
     }
 
     /// Read a single resource by URI from a server. Returns the text content.

@@ -9,6 +9,7 @@ use aion_mcp::elicitation::ElicitationHandler;
 use aion_mcp::manager::McpManager;
 use aion_mcp::resources_tools::{
     LIST_MCP_RESOURCES_TOOL_NAME, ListMcpResourcesTool, READ_MCP_RESOURCE_TOOL_NAME, ReadMcpResourceTool,
+    ResourceServerCatalog,
 };
 use aion_mcp::tool_proxy::register_mcp_tools;
 use aion_memory::paths::{ENTRYPOINT_NAME, auto_memory_dir, ensure_memory_dir};
@@ -605,6 +606,7 @@ mod bootstrap_test;
 /// Register the built-in MCP resource tools. Their names are reserved against
 /// MCP server tool collisions (same list passed to `register_mcp_tools`).
 fn register_mcp_resource_tools(registry: &mut ToolRegistry, manager: &Arc<McpManager>) {
-    registry.register(Box::new(ListMcpResourcesTool::new(Arc::clone(manager))));
-    registry.register(Box::new(ReadMcpResourceTool::new(Arc::clone(manager))));
+    let catalog = ResourceServerCatalog::new(Arc::clone(manager));
+    registry.register(Box::new(ListMcpResourcesTool::with_catalog(catalog.clone())));
+    registry.register(Box::new(ReadMcpResourceTool::with_catalog(catalog)));
 }

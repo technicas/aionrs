@@ -1,20 +1,28 @@
 //! MCP resource tools: `ListMcpResources` and `ReadMcpResource` (REQ-051).
 //!
-//! Read-only, deferred tools that expose MCP server `resources/list` and
-//! `resources/read` to the model. Internal `skill://` resources are never
-//! exposed. Binary blobs are summarized (never injected as base64); text is
-//! bounded; per-server errors are reported without failing the whole listing.
+//! Read-only, deferred tools that expose MCP server `resources/list`,
+//! `resources/templates/list` and `resources/read` to the model. Internal
+//! `skill://` resources are never exposed. Binary blobs are summarized (never
+//! injected as base64); text is bounded; per-server errors are reported
+//! without failing the whole listing.
+//!
+//! Both tools read from a shared [`ResourceServerCatalog`] so servers added
+//! dynamically via JSON-stream `AddMcpServer` are covered by the same tools
+//! that were registered at startup (or registered on first dynamic server
+//! that supports resources).
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use aion_protocol::events::ToolCategory;
 use aion_tools::Tool;
+use aion_tools::registry::ToolRegistry;
 use aion_types::tool::{JsonSchema, ToolResult};
 
 use crate::manager::{McpManager, ResourceRead};
+use crate::transport::McpError;
 
 pub const LIST_MCP_RESOURCES_TOOL_NAME: &str = "ListMcpResources";
 pub const READ_MCP_RESOURCE_TOOL_NAME: &str = "ReadMcpResource";
@@ -29,6 +37,8 @@ pub const READ_RESOURCE_MIN_MAX_CHARS: usize = 1_000;
 pub const READ_RESOURCE_MAX_MAX_CHARS: usize = 50_000;
 /// Maximum description length shown per resource in listings.
 const MAX_DESCRIPTION_CHARS: usize = 120;
+/// Maximum resource templates listed per server (extra entries are noted).
+pub const MAX_TEMPLATES_PER_SERVER: usize = 50;
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
@@ -52,14 +62,114 @@ fn is_internal_skill_uri(uri: &str) -> bool {
     uri.starts_with("skill://")
 }
 
-/// `ListMcpResources`: list resources across connected MCP servers.
+/// Shared view over every [`McpManager`] that can contribute MCP resources:
+/// the startup manager plus managers created by dynamic `AddMcpServer`.
+#[derive(Clone, Default)]
+pub struct ResourceServerCatalog {
+    managers: Arc<RwLock<Vec<Arc<McpManager>>>>,
+}
+
+impl ResourceServerCatalog {
+    pub fn new(manager: Arc<McpManager>) -> Self {
+        Self {
+            managers: Arc::new(RwLock::new(vec![manager])),
+        }
+    }
+
+    pub fn from_managers(managers: &[Arc<McpManager>]) -> Self {
+        let catalog = Self::default();
+        for manager in managers {
+            catalog.add(Arc::clone(manager));
+        }
+        catalog
+    }
+
+    /// Add a manager to the catalog (deduplicated by `Arc` identity).
+    pub fn add(&self, manager: Arc<McpManager>) {
+        let mut managers = self.managers.write().unwrap_or_else(PoisonError::into_inner);
+        if !managers.iter().any(|existing| Arc::ptr_eq(existing, &manager)) {
+            managers.push(manager);
+        }
+    }
+
+    fn managers(&self) -> Vec<Arc<McpManager>> {
+        self.managers.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// All connected server names across managers, sorted and deduplicated.
+    pub fn server_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .managers()
+            .iter()
+            .flat_map(|manager| manager.server_names())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn find_manager(&self, server: &str) -> Option<Arc<McpManager>> {
+        self.managers()
+            .into_iter()
+            .find(|manager| manager.server_names().iter().any(|name| name == server))
+    }
+
+    /// Whether any connected server declared the resources capability.
+    pub fn any_server_supports_resources(&self) -> bool {
+        self.managers()
+            .iter()
+            .any(|manager| manager.any_server_supports_resources())
+    }
+}
+
+/// Register `ListMcpResources` / `ReadMcpResource` with the shared `catalog`.
+///
+/// Used after connecting a dynamic `AddMcpServer` server: the manager is
+/// always added to the catalog; when the tools already exist they are replaced
+/// with catalog-backed instances (covering every manager added so far), and
+/// when they do not exist yet they are registered only if some server declares
+/// the resources capability. Returns `true` when the tools were registered or
+/// refreshed by this call.
+pub fn register_resource_tools_with_catalog(
+    registry: &mut ToolRegistry,
+    catalog: &ResourceServerCatalog,
+    manager: &Arc<McpManager>,
+) -> bool {
+    catalog.add(Arc::clone(manager));
+    let has_list = registry.get(LIST_MCP_RESOURCES_TOOL_NAME).is_some();
+    let has_read = registry.get(READ_MCP_RESOURCE_TOOL_NAME).is_some();
+    if has_list && has_read {
+        registry.insert_or_replace(Box::new(ListMcpResourcesTool::with_catalog(catalog.clone())));
+        registry.insert_or_replace(Box::new(ReadMcpResourceTool::with_catalog(catalog.clone())));
+        return true;
+    }
+    if !catalog.any_server_supports_resources() {
+        return false;
+    }
+    if !has_list {
+        registry.register(Box::new(ListMcpResourcesTool::with_catalog(catalog.clone())));
+    }
+    if !has_read {
+        registry.register(Box::new(ReadMcpResourceTool::with_catalog(catalog.clone())));
+    }
+    true
+}
+
+/// `ListMcpResources`: list resources and resource templates across connected
+/// MCP servers.
 pub struct ListMcpResourcesTool {
-    manager: Arc<McpManager>,
+    catalog: ResourceServerCatalog,
 }
 
 impl ListMcpResourcesTool {
     pub fn new(manager: Arc<McpManager>) -> Self {
-        Self { manager }
+        Self {
+            catalog: ResourceServerCatalog::new(manager),
+        }
+    }
+
+    pub fn with_catalog(catalog: ResourceServerCatalog) -> Self {
+        Self { catalog }
     }
 
     async fn run(&self, input: &Value) -> Result<String, String> {
@@ -76,8 +186,7 @@ impl ListMcpResourcesTool {
             Some(_) => return Err("`server` must be a string".to_owned()),
         };
 
-        let mut server_names = self.manager.server_names();
-        server_names.sort();
+        let server_names = self.catalog.server_names();
 
         let targets: Vec<String> = if let Some(server) = requested_server {
             if !server_names.contains(&server) {
@@ -97,11 +206,15 @@ impl ListMcpResourcesTool {
 
         let mut lines: Vec<String> = Vec::new();
         for server in targets {
-            if !self.manager.server_supports_resources(&server) {
+            let Some(manager) = self.catalog.find_manager(&server) else {
+                lines.push(format!("[{server}] resources not supported"));
+                continue;
+            };
+            if !manager.server_supports_resources(&server) {
                 lines.push(format!("[{server}] resources not supported"));
                 continue;
             }
-            match self.manager.list_resources(&server).await {
+            match manager.list_resources(&server).await {
                 Ok(resources) => {
                     for resource in resources {
                         if is_internal_skill_uri(&resource.uri) {
@@ -118,7 +231,47 @@ impl ListMcpResourcesTool {
                         lines.push(format!("{server} | {} | {name} | {mime} | {description}", resource.uri));
                     }
                 }
-                Err(error) => lines.push(format!("[{server}] error: {error}")),
+                Err(error) => {
+                    lines.push(format!("[{server}] error: {error}"));
+                    continue;
+                }
+            }
+            match manager.list_resource_templates(&server).await {
+                Ok(templates) => {
+                    let total = templates.len();
+                    let mut shown = 0usize;
+                    for template in templates {
+                        if is_internal_skill_uri(&template.uri_template) {
+                            continue;
+                        }
+                        if shown >= MAX_TEMPLATES_PER_SERVER {
+                            break;
+                        }
+                        shown += 1;
+                        let name = template.name.as_deref().unwrap_or("-");
+                        let mime = template.mime_type.as_deref().unwrap_or("-");
+                        let description = template
+                            .description
+                            .as_deref()
+                            .map(|text| truncate_chars(text.trim(), MAX_DESCRIPTION_CHARS))
+                            .filter(|text| !text.is_empty())
+                            .unwrap_or_else(|| "-".to_owned());
+                        lines.push(format!(
+                            "{server} | template | {} | {name} | {mime} | {description}",
+                            template.uri_template
+                        ));
+                    }
+                    if total > shown {
+                        lines.push(format!(
+                            "[{server}] templates truncated: {} more not shown",
+                            total - shown
+                        ));
+                    }
+                }
+                // Server does not implement resources/templates/list: treat as
+                // "no templates" (the resources capability does not require it).
+                Err(McpError::JsonRpc { code: -32601, .. }) => {}
+                Err(error) => lines.push(format!("[{server}] templates error: {error}")),
             }
         }
 
@@ -142,10 +295,11 @@ impl Tool for ListMcpResourcesTool {
     }
 
     fn description(&self) -> &str {
-        "List resources exposed by connected MCP servers (`resources/list`). \
-         Returns one line per resource: server | uri | name | mime type | description. \
+        "List resources and resource templates exposed by connected MCP servers (`resources/list`, `resources/templates/list`). \
+         Returns one line per resource: server | uri | name | mime type | description, and for servers that provide templates \
+         one line per template: server | template | uriTemplate | name | mime type | description. \
          Servers without the resources capability or with request errors are reported per server; \
-         internal skill:// resources are never listed. Optionally pass `server` to filter to one server."
+         internal skill:// URIs are never listed. Optionally pass `server` to filter to one server."
     }
 
     fn input_schema(&self) -> JsonSchema {
@@ -203,14 +357,20 @@ impl Tool for ListMcpResourcesTool {
     }
 }
 
-/// `ReadMcpResource`: read one MCP resource by URI.
+/// `ReadMcpResource`: read one MCP resource (or template instance) by URI.
 pub struct ReadMcpResourceTool {
-    manager: Arc<McpManager>,
+    catalog: ResourceServerCatalog,
 }
 
 impl ReadMcpResourceTool {
     pub fn new(manager: Arc<McpManager>) -> Self {
-        Self { manager }
+        Self {
+            catalog: ResourceServerCatalog::new(manager),
+        }
+    }
+
+    pub fn with_catalog(catalog: ResourceServerCatalog) -> Self {
+        Self { catalog }
     }
 
     async fn run(&self, input: &Value) -> Result<String, String> {
@@ -243,14 +403,14 @@ impl ReadMcpResourceTool {
             }
         };
 
-        if !self.manager.server_names().iter().any(|name| name == server) {
+        let Some(manager) = self.catalog.find_manager(server) else {
             return Err(format!("MCP server not found: {server}"));
-        }
-        if !self.manager.server_supports_resources(server) {
+        };
+        if !manager.server_supports_resources(server) {
             return Err(format!("[{server}] resources not supported"));
         }
 
-        match self.manager.read_resource_content(server, uri).await {
+        match manager.read_resource_content(server, uri).await {
             Ok(ResourceRead::Text(text)) => {
                 let total = text.chars().count();
                 if total <= max_chars {
@@ -279,6 +439,7 @@ impl Tool for ReadMcpResourceTool {
 
     fn description(&self) -> &str {
         "Read a resource from an MCP server (`resources/read`) by server name and URI. \
+         Template URIs listed by ListMcpResources can be instantiated with concrete values and read the same way. \
          Text resources are truncated to `max_chars` (default 20000, range 1000-50000) with a truncation note. \
          Binary (blob) resources return only a summary such as `[binary resource: image/png, 1234 bytes]`. \
          Internal skill:// resources cannot be read."
@@ -294,7 +455,7 @@ impl Tool for ReadMcpResourceTool {
                 },
                 "uri": {
                     "type": "string",
-                    "description": "Resource URI as returned by ListMcpResources"
+                    "description": "Resource URI as returned by ListMcpResources (or a concrete instance of a listed uriTemplate)"
                 },
                 "max_chars": {
                     "type": "integer",

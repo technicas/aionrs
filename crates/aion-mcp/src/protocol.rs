@@ -152,6 +152,24 @@ pub struct ResourcesListResult {
     pub resources: Vec<McpResource>,
 }
 
+/// MCP resource template returned by resources/templates/list.
+#[derive(Debug, Clone, Deserialize)]
+pub struct McpResourceTemplate {
+    #[serde(rename = "uriTemplate")]
+    pub uri_template: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    #[serde(rename = "mimeType", default)]
+    pub mime_type: Option<String>,
+}
+
+/// resources/templates/list response
+#[derive(Debug, Deserialize)]
+pub struct ResourceTemplatesListResult {
+    #[serde(rename = "resourceTemplates")]
+    pub resource_templates: Vec<McpResourceTemplate>,
+}
+
 /// resources/read response
 #[derive(Debug, Deserialize)]
 pub struct ResourcesReadResult {

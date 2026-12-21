@@ -304,6 +304,52 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn tc_2_4b_list_resource_templates_parses_entries() {
+        let response = json!({
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "doc://{id}",
+                    "name": "Doc Template",
+                    "description": "Templated docs",
+                    "mimeType": "text/markdown"
+                },
+                {"uriTemplate": "note://{slug}"}
+            ]
+        });
+        let manager = make_manager_with_servers(vec![(
+            "test-server",
+            true,
+            Box::new(MockTransport::new(vec![response])),
+        )]);
+
+        let templates = manager.list_resource_templates("test-server").await.unwrap();
+        assert_eq!(templates.len(), 2);
+        assert_eq!(templates[0].uri_template, "doc://{id}");
+        assert_eq!(templates[0].name.as_deref(), Some("Doc Template"));
+        assert_eq!(templates[0].description.as_deref(), Some("Templated docs"));
+        assert_eq!(templates[0].mime_type.as_deref(), Some("text/markdown"));
+        assert_eq!(templates[1].uri_template, "note://{slug}");
+        assert!(templates[1].name.is_none());
+    }
+
+    #[tokio::test]
+    async fn tc_2_4c_list_resource_templates_errors_and_capability() {
+        let manager = make_manager_with_servers(vec![(
+            "test-server",
+            true,
+            Box::new(MockTransport::new(vec![json!(null)])),
+        )]);
+        assert!(manager.list_resource_templates("test-server").await.is_err());
+
+        let missing = manager.list_resource_templates("nonexistent").await;
+        assert!(matches!(missing, Err(McpError::ServerNotFound(_))));
+
+        assert!(manager.any_server_supports_resources());
+        let plain = make_manager_with_servers(vec![("plain", false, Box::new(MockTransport::new(vec![])))]);
+        assert!(!plain.any_server_supports_resources());
+    }
+
     // -----------------------------------------------------------------------
     // TC-2.7/2.8/2.9: read_resource [黑盒 + 白盒]
     // -----------------------------------------------------------------------

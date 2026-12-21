@@ -20,6 +20,18 @@ impl ToolRegistry {
         self.tools.push(tool);
     }
 
+    /// Register `tool`, replacing an existing tool with the same name.
+    ///
+    /// Used to refresh catalog-backed tools (for example `ToolSearch` and the
+    /// MCP resource tools) when dynamic servers add tools at runtime.
+    pub fn insert_or_replace(&mut self, tool: Box<dyn Tool>) {
+        if let Some(slot) = self.tools.iter_mut().find(|existing| existing.name() == tool.name()) {
+            *slot = tool;
+        } else {
+            self.tools.push(tool);
+        }
+    }
+
     /// Find a tool by name
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {
         self.tools.iter().find(|t| t.name() == name).map(|t| t.as_ref())

@@ -243,6 +243,21 @@ mod tests {
     }
 
     #[test]
+    fn insert_or_replace_adds_new_and_replaces_existing_by_name() {
+        let mut registry = ToolRegistry::new();
+        registry.register(make_tool("alpha", "old alpha"));
+        registry.register(make_tool("beta", "beta"));
+
+        registry.insert_or_replace(make_tool("gamma", "new gamma"));
+        assert_eq!(registry.tool_names(), vec!["alpha", "beta", "gamma"]);
+
+        registry.insert_or_replace(make_tool("alpha", "new alpha"));
+        assert_eq!(registry.tool_names(), vec!["alpha", "beta", "gamma"]);
+        let replaced = registry.get("alpha").expect("alpha present");
+        assert_eq!(replaced.description(), "new alpha");
+    }
+
+    #[test]
     fn to_tool_defs_deferred_tool_flagged() {
         let mut registry = ToolRegistry::new();
         registry.register(Box::new(DeferredMockTool {

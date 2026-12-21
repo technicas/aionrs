@@ -543,6 +543,25 @@ impl AgentEngine {
         result
     }
 
+    /// Rebuild the `ToolSearch` deferred-tool catalog from the current
+    /// registry (respecting the engine tool policy). Called after dynamic
+    /// `AddMcpServer` connections register new (possibly deferred) tools such
+    /// as the MCP resource tools.
+    pub fn refresh_tool_search_defs(&mut self) {
+        let exists = self
+            .tools
+            .to_tool_defs_filtered(|tool| tool.name() == "ToolSearch")
+            .is_empty();
+        if exists {
+            return;
+        }
+        let defs = self
+            .tools
+            .to_tool_defs_filtered(|tool| tool.name() != "ToolSearch" && self.tool_policy.allows(tool.name()));
+        self.tools
+            .insert_or_replace(Box::new(aion_tools::tool_search::ToolSearchTool::new(defs)));
+    }
+
     /// Set the turn id for the NEXT run. Hosts that mint their own turn ids
     /// (e.g. AionCore) pass them in so the session-side anchor matches their
     /// message store; without a pending id the engine mints one per run.

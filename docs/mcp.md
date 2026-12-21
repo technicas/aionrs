@@ -86,19 +86,31 @@ Use `deferred = true` for MCP servers with many tools to keep the initial system
 ## MCP Resources
 
 When any MCP server is configured, two built-in deferred, read-only (`Info`)
-tools are registered so the model can inspect server resources:
+tools are registered so the model can inspect server resources. They are also
+registered at runtime when a JSON-stream `AddMcpServer` server declares the
+resources capability (if the tools already exist they are refreshed to cover
+the new server, and `ToolSearch` is refreshed so deferred schemas stay
+discoverable):
 
-- `ListMcpResources` — lists resources across connected servers (optional
+- `ListMcpResources` — lists resources (`resources/list`) and resource
+  templates (`resources/templates/list`) across connected servers (optional
   `server` filter), reports servers without the resources capability or with
-  request errors per server, and never lists internal `skill://` resources
-- `ReadMcpResource` — reads one resource by `server` + `uri`; text is truncated
+  request errors per server, and never lists internal `skill://` resources or
+  templates. A server that answers `-32601` to `resources/templates/list` is
+  treated as having no templates; other template errors are reported as
+  `[<server>] templates error: ...`. Template lines are
+  `server | template | uriTemplate | name | mime type | description`; at most
+  50 templates per server are shown (extra entries are noted)
+- `ReadMcpResource` — reads one resource by `server` + `uri` (a concrete
+  instance of a listed `uriTemplate` works the same way); text is truncated
   (default 20,000 chars, `max_chars` 1,000–50,000), binary `blob` content is
   summarized as `[binary resource: <mime>, <N> bytes]`, and `skill://` URIs are
   rejected
 
 The tool names are reserved: an MCP server tool with the same name is
-auto-prefixed. `resources/templates/list`, resource subscriptions, and
-per-server resource opt-out are not implemented.
+auto-prefixed. Resource subscriptions and per-server resource opt-out are not
+implemented. A server added dynamically without the resources capability is
+listed as `[<server>] resources not supported` once the tools exist.
 
 ## Startup Flow
 
