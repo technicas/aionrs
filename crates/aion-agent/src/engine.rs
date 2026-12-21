@@ -87,6 +87,20 @@ pub struct AgentResult {
     pub finalization_fallback: Option<FinalizationFallback>,
 }
 
+/// Result of a side-effect-free single-turn
+/// [`AgentEngine::run_ephemeral_prompt`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EphemeralReply {
+    /// Full visible assistant text produced by the provider.
+    pub text: String,
+    /// `true` when the turn did not end as a clean final text answer: the
+    /// model returned tool calls (which are never executed) or the stream
+    /// ended with a non-`EndTurn` stop reason (e.g. `MaxTokens`). An empty
+    /// clean `EndTurn` reply keeps `is_error == false`. Provider errors are
+    /// returned as `Err` instead of a reply.
+    pub is_error: bool,
+}
+
 /// Corrective prompt injected before the single tool-enabled retry that
 /// follows an empty final response. Some models put the intended tool call
 /// (or the whole answer) inside reasoning content; a normal turn with tools
@@ -605,6 +619,139 @@ impl AgentEngine {
         let result = self.run_inner(content_blocks, msg_id).instrument(span).await;
         self.emit_turn_end_hooks(&result).await;
         result
+    }
+
+    /// Run one tool-less provider turn over a copy of the current context plus
+    /// a temporary user `prompt`, without side effects.
+    ///
+    /// Intended for host-internal "invisible" consultations (for example
+    /// asking the model whether to compact context). This method:
+    ///
+    /// - sends the current system prompt and a clone of the current history
+    ///   with `prompt` appended as a temporary user message, and **no tools**;
+    /// - consumes a single provider stream without calling any [`OutputSink`]
+    ///   method (no Start/Text/Thinking/Tool/Info/Error/End callbacks);
+    /// - never mutates history, session state or session files,
+    ///   `total_usage`, `context_state`, turn ids, `msg_id` or cache
+    ///   diagnostics state;
+    /// - skips `run_compaction`, hooks (`user_prompt_submit`, `pre_compact`,
+    ///   `turn_end`, ...), sub-agent notices, finalization and retry paths;
+    /// - ignores tool calls instead of executing them.
+    ///
+    /// `prompt` is not parsed as a slash command. Provider and stream errors
+    /// are returned as `Err`; see [`EphemeralReply::is_error`] for non-final
+    /// model replies.
+    ///
+    /// Cancellation is independent of [`set_cancel_flag`](Self::set_cancel_flag):
+    /// this method uses a fresh private flag and is cancelled by dropping the
+    /// future. Use
+    /// [`run_ephemeral_prompt_with_cancel`](Self::run_ephemeral_prompt_with_cancel)
+    /// to cancel cooperatively from another task without touching the shared
+    /// engine cancel flag.
+    pub async fn run_ephemeral_prompt(&mut self, prompt: &str) -> Result<EphemeralReply, AgentError> {
+        let cancel = CancelFlag::new();
+        self.run_ephemeral_prompt_with_cancel(prompt, &cancel).await
+    }
+
+    /// Cancelable variant of
+    /// [`run_ephemeral_prompt`](Self::run_ephemeral_prompt).
+    ///
+    /// The supplied `cancel` flag is independent of the engine-wide cancel
+    /// flag. Setting it before the call returns [`AgentError::Interrupted`]
+    /// without contacting the provider; setting it while the provider stream
+    /// is open drops the stream and returns [`AgentError::Interrupted`].
+    pub async fn run_ephemeral_prompt_with_cancel(
+        &mut self,
+        prompt: &str,
+        cancel: &CancelFlag,
+    ) -> Result<EphemeralReply, AgentError> {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
+        let request = self.build_ephemeral_request(prompt);
+        let mut rx = self.start_ephemeral_stream(&request, cancel).await?;
+        let mut text = String::new();
+        let mut tool_call_count = 0usize;
+        let mut stop_reason = StopReason::EndTurn;
+        while let Some(event) = self.next_ephemeral_event(&mut rx, cancel).await? {
+            match event {
+                LlmEvent::TextDelta(delta) => text.push_str(&delta),
+                LlmEvent::ToolUse { .. } => tool_call_count += 1,
+                LlmEvent::ThinkingDelta(_) | LlmEvent::ThinkingSignature(_) | LlmEvent::ProviderItem { .. } => {}
+                LlmEvent::Done { stop_reason: sr, .. } => stop_reason = sr,
+                LlmEvent::Error(message) => return Err(AgentError::ApiError(message)),
+            }
+        }
+        let is_error = tool_call_count > 0 || stop_reason != StopReason::EndTurn;
+        debug!(
+            target: "aion_agent",
+            prompt_bytes = prompt.len(),
+            reply_bytes = text.len(),
+            stop_reason = ?stop_reason,
+            tool_call_count,
+            is_error,
+            "ephemeral prompt completed"
+        );
+        Ok(EphemeralReply { text, is_error })
+    }
+
+    /// Build the request for an ephemeral prompt: current system prompt and
+    /// history clone plus a temporary user message, with no tools. Does not
+    /// touch cache diagnostics or any engine state.
+    fn build_ephemeral_request(&self, prompt: &str) -> LlmRequest {
+        let image_input = self.compat.image_input();
+        let system = if self.plan_state.is_active {
+            format!("{}\n\n{}", self.system_prompt, plan_mode_instructions())
+        } else {
+            self.system_prompt.clone()
+        };
+        let mut messages = self.messages.clone();
+        messages.push(Message::now(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: prompt.to_string(),
+            }],
+        ));
+        project_image_input(&mut messages, image_input, &self.model);
+        LlmRequest {
+            model: self.model.clone(),
+            system,
+            messages,
+            tools: Vec::new(),
+            max_tokens: self.max_tokens,
+            thinking: self.thinking.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+        }
+    }
+
+    async fn start_ephemeral_stream(
+        &self,
+        request: &LlmRequest,
+        cancel: &CancelFlag,
+    ) -> Result<Receiver<LlmEvent>, AgentError> {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(AgentError::Interrupted),
+            result = self.provider.stream(request) => Ok(result?),
+        }
+    }
+
+    async fn next_ephemeral_event(
+        &self,
+        rx: &mut Receiver<LlmEvent>,
+        cancel: &CancelFlag,
+    ) -> Result<Option<LlmEvent>, AgentError> {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(AgentError::Interrupted),
+            event = rx.recv() => Ok(event),
+        }
     }
 
     /// Rebuild the `ToolSearch` deferred-tool catalog from the current

@@ -407,6 +407,46 @@ VCR_MODE=replay VCR_CASSETTE=tests/cassettes/my_test.json \
 
 ---
 
+## Ephemeral Prompt (Host Consultations)
+
+`AgentEngine::run_ephemeral_prompt` runs a single tool-less provider turn over a
+copy of the current context plus a temporary user prompt, for host-internal
+"invisible" consultations (for example asking the model whether to compact
+context) that must not surface to the user or disturb the session.
+
+```rust
+let reply: EphemeralReply = engine.run_ephemeral_prompt("Should we compact?").await?;
+```
+
+Behavior and guarantees:
+
+- **Request**: current system prompt + clone of the current history with the
+  prompt appended as a temporary user message; `tools` is always empty (no
+  tools are advertised and no tool calls are executed). The prompt is not
+  parsed as a slash command.
+- **Zero output**: no `OutputSink` method is called (no `stream_start`,
+  `text_delta`, `thinking`, `tool_call`, `info`, `error`, `stream_end`, hook
+  or observer events). Hosts receive zero frames.
+- **No state changes**: history (`messages`), session state and session files,
+  `total_usage`, `context_state`/`context_status`, turn ids, `msg_id` and cache
+  diagnostics are left untouched. The session file is not rewritten.
+- **No pipeline side effects**: `run_compaction` (microcompact/autocompact/
+  emergency), `user_prompt_submit` / `pre_compact` / `turn_end` hooks,
+  sub-agent notices, retries and finalization prompts are skipped.
+- **Result**: `EphemeralReply { text, is_error }`. `text` is the complete
+  visible assistant text. `is_error` is `true` when the model returned tool
+  calls (ignored) or the stream ended with a non-`EndTurn` stop reason (for
+  example `MaxTokens`); an empty clean `EndTurn` reply has `is_error == false`.
+  Provider and stream errors are returned as `Err(AgentError)`.
+- **Cancellation**: independent of the engine-wide cancel flag used by
+  sub-agents. `run_ephemeral_prompt` is cancelled by dropping the future;
+  `run_ephemeral_prompt_with_cancel(&mut self, prompt, &CancelFlag)` accepts a
+  caller-owned flag and returns `AgentError::Interrupted` when it is set
+  before or during the stream, without affecting normal runs.
+
+Existing `run` / `run_with_blocks` behavior and the JSON stream protocol are
+unchanged.
+
 ## Logging
 
 Structured JSON file logging with daily rotation, powered by the `tracing` crate. All internal events (LLM requests/responses, tool execution, MCP connections, compaction) are captured with structured fields.

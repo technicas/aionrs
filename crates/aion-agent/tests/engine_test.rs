@@ -1,20 +1,30 @@
 mod common;
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use aion_agent::cancel::CancelFlag;
 use aion_agent::engine::{AgentEngine, FinalizationFallback};
 use aion_agent::error::AgentError;
-use aion_agent::output::OutputSink;
 use aion_agent::output::terminal::TerminalSink;
+use aion_agent::output::{
+    BackgroundTaskUpdateEvent, HookEventInfo, InfoLevel, OutputSink, SubagentStepEvent, SubagentUpdateEvent,
+};
 use aion_agent::session::SessionManager;
+use aion_config::compact::CompactConfig;
+use aion_config::hooks::HookDef;
+use aion_protocol::events::ToolCategory;
 use aion_providers::{LlmProvider, ProviderError};
+use aion_tools::Tool;
 use aion_tools::registry::ToolRegistry;
 use aion_types::llm::{LlmEvent, LlmRequest};
 use aion_types::message::{ContentBlock, Message, Role, StopReason, TokenUsage};
+use aion_types::tool::ToolResult;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tempfile::tempdir;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use common::{MockLlmProvider, MockTool, test_config};
 
@@ -1877,4 +1887,715 @@ async fn test_engine_api_error_handling() {
         AgentError::ApiError(msg) => assert_eq!(msg, "test error"),
         other => panic!("expected ApiError(\"test error\"), got: {:?}", other),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ephemeral prompt (BUG-037 Phase 2): side-effect-free single-turn consult
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct EphemeralSink {
+    events: Mutex<Vec<String>>,
+}
+
+impl EphemeralSink {
+    fn clear(&self) {
+        self.events.lock().unwrap().clear();
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl OutputSink for EphemeralSink {
+    fn emit_text_delta(&self, text: &str, _msg_id: &str) {
+        self.events.lock().unwrap().push(format!("text_delta:{text}"));
+    }
+
+    fn emit_thinking(&self, _text: &str, _msg_id: &str) {
+        self.events.lock().unwrap().push("thinking".to_string());
+    }
+
+    fn emit_tool_call(&self, _tool_use_id: &str, name: &str, _input: &str) {
+        self.events.lock().unwrap().push(format!("tool_call:{name}"));
+    }
+
+    fn emit_tool_result(&self, _tool_use_id: &str, name: &str, _is_error: bool, _content: &str) {
+        self.events.lock().unwrap().push(format!("tool_result:{name}"));
+    }
+
+    fn emit_stream_start(&self, _msg_id: &str) {
+        self.events.lock().unwrap().push("stream_start".to_string());
+    }
+
+    fn emit_stream_end(&self, _msg_id: &str, _: usize, _: u64, _: u64, _: u64, _: u64) {
+        self.events.lock().unwrap().push("stream_end".to_string());
+    }
+
+    fn emit_error(&self, msg: &str) {
+        self.events.lock().unwrap().push(format!("error:{msg}"));
+    }
+
+    fn emit_info(&self, msg: &str) {
+        self.events.lock().unwrap().push(format!("info:{msg}"));
+    }
+
+    fn emit_info_level(&self, level: InfoLevel, msg: &str) {
+        self.events.lock().unwrap().push(format!("info_level:{level:?}:{msg}"));
+    }
+
+    fn emit_subagent_update(&self, _event: &SubagentUpdateEvent) {
+        self.events.lock().unwrap().push("subagent_update".to_string());
+    }
+
+    fn emit_subagent_step(&self, _event: &SubagentStepEvent) {
+        self.events.lock().unwrap().push("subagent_step".to_string());
+    }
+
+    fn emit_background_task_update(&self, _event: &BackgroundTaskUpdateEvent) {
+        self.events.lock().unwrap().push("background_task_update".to_string());
+    }
+
+    fn emit_hook_event(&self, _event: &HookEventInfo) {
+        self.events.lock().unwrap().push("hook_event".to_string());
+    }
+}
+
+struct CountingTool {
+    executions: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for CountingTool {
+    fn name(&self) -> &str {
+        "count_tool"
+    }
+
+    fn description(&self) -> &str {
+        "Counting mock tool"
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Info
+    }
+
+    fn is_concurrency_safe(&self, _input: &Value) -> bool {
+        true
+    }
+
+    async fn execute(&self, _input: Value) -> ToolResult {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        ToolResult {
+            content: "tool ran".to_string(),
+            is_error: false,
+        }
+    }
+}
+
+struct StreamErrorProvider {
+    calls: AtomicUsize,
+    api_error: Option<&'static str>,
+}
+
+#[async_trait]
+impl LlmProvider for StreamErrorProvider {
+    async fn stream(&self, _request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(message) = self.api_error {
+            let (tx, rx) = mpsc::channel(4);
+            let _ = tx.send(LlmEvent::Error(message.to_string())).await;
+            return Ok(rx);
+        }
+        Err(ProviderError::Connection("stream down".to_string()))
+    }
+}
+
+struct BlockingStreamProvider {
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl LlmProvider for BlockingStreamProvider {
+    async fn stream(&self, _request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+        let (tx, rx) = mpsc::channel(4);
+        self.started.notify_one();
+        tokio::spawn(async move {
+            let _ = tx.send(LlmEvent::TextDelta("partial".to_string())).await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        Ok(rx)
+    }
+}
+
+fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("directory should be readable") {
+        let path = entry.expect("directory entry should be readable").path();
+        if path.is_dir() {
+            collect_files(&path, files);
+        } else if path.is_file() {
+            files.push(path);
+        }
+    }
+}
+
+fn session_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    collect_files(dir, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::read(&path).expect("session file should be readable");
+            (path, bytes)
+        })
+        .collect()
+}
+
+fn context_status_tuple(
+    status: &aion_agent::context_usage::ContextStatus,
+) -> (u32, String, u64, u64, String, u64, u64) {
+    (
+        status.schema_version,
+        status.model.clone(),
+        status.context_window,
+        status.context_usage,
+        format!("{:?}", status.source),
+        status.compact_count,
+        status.microcompact_count,
+    )
+}
+
+#[tokio::test]
+async fn ephemeral_prompt_has_no_side_effects_and_returns_text() {
+    let dir = tempdir().expect("tempdir should be created");
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![
+        vec![
+            LlmEvent::TextDelta("first answer".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    ..Default::default()
+                },
+            },
+        ],
+        vec![
+            LlmEvent::ThinkingDelta("hidden reasoning".to_string()),
+            LlmEvent::TextDelta("CONSULT_".to_string()),
+            LlmEvent::TextDelta("REPLY".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: 999,
+                    output_tokens: 888,
+                    ..Default::default()
+                },
+            },
+        ],
+        vec![
+            LlmEvent::TextDelta("second answer".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: 7,
+                    output_tokens: 3,
+                    ..Default::default()
+                },
+            },
+        ],
+    ]));
+    let requests = provider.requests();
+
+    let mut config = test_config();
+    config.session.enabled = true;
+    config.session.directory = dir.path().to_string_lossy().into_owned();
+    config.hooks.turn_end = vec![HookDef {
+        name: "trace-turn-end".to_string(),
+        tool_match: vec![],
+        file_match: vec![],
+        matcher: None,
+        command: "exit 0".to_string(),
+        timeout_ms: 5_000,
+    }];
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(MockTool::new("mock_tool", "tool output", false)));
+    let sink = Arc::new(EphemeralSink::default());
+
+    let mut engine = AgentEngine::new_with_provider(provider, config, registry, sink.clone(), dir.path().to_path_buf());
+    engine
+        .init_session("test-provider", "/tmp", None)
+        .expect("init_session should succeed");
+    let first = engine
+        .run("seed the history", "m1")
+        .await
+        .expect("seed run should succeed");
+    assert_eq!(first.text, "first answer");
+
+    let turn_id_before = engine.current_turn_id().map(str::to_string);
+    let status_before = context_status_tuple(&engine.context_status());
+    let files_before = session_files(dir.path());
+    assert!(!files_before.is_empty(), "seed run should persist a session file");
+    sink.clear();
+
+    let reply = engine
+        .run_ephemeral_prompt("consult prompt")
+        .await
+        .expect("ephemeral prompt should succeed");
+
+    assert_eq!(reply.text, "CONSULT_REPLY");
+    assert!(!reply.is_error);
+    assert!(
+        sink.snapshot().is_empty(),
+        "ephemeral prompt must not call any sink method: {:?}",
+        sink.snapshot()
+    );
+    assert_eq!(
+        engine.current_turn_id().map(str::to_string),
+        turn_id_before,
+        "ephemeral prompt must not change the current turn id"
+    );
+    assert_eq!(
+        context_status_tuple(&engine.context_status()),
+        status_before,
+        "ephemeral prompt must not change context/usage state"
+    );
+    assert_eq!(
+        session_files(dir.path()),
+        files_before,
+        "ephemeral prompt must not rewrite the session file"
+    );
+
+    {
+        let recorded = requests.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "ephemeral prompt must issue exactly one provider request (no compaction or retry)"
+        );
+        assert_eq!(recorded[0].tool_count, 1, "normal turn advertises registered tools");
+        assert_eq!(recorded[1].tool_count, 0, "ephemeral request must advertise no tools");
+        assert_eq!(
+            recorded[1].messages.len(),
+            3,
+            "ephemeral request must be the seeded history (user + assistant) plus one prompt message"
+        );
+        assert_eq!(recorded[1].messages[0].role, Role::User);
+        assert_eq!(recorded[1].messages[1].role, Role::Assistant);
+        let last = recorded[1].messages.last().expect("ephemeral prompt message");
+        assert_eq!(last.role, Role::User);
+        assert!(
+            matches!(&last.content[..], [ContentBlock::Text { text }] if text == "consult prompt"),
+            "ephemeral request must append the prompt as a user message"
+        );
+    }
+
+    let second = engine
+        .run("next prompt", "m2")
+        .await
+        .expect("second run should succeed");
+    assert_eq!(second.text, "second answer");
+    assert_eq!(
+        second.usage.input_tokens, 107,
+        "ephemeral usage must not be added to total_usage"
+    );
+    assert_eq!(
+        second.usage.output_tokens, 53,
+        "ephemeral usage must not be added to total_usage"
+    );
+
+    {
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(
+            recorded[2].messages.iter().all(|message| {
+                message.content.iter().all(|block| {
+                    !matches!(
+                        block,
+                        ContentBlock::Text { text }
+                            if text.contains("consult prompt") || text.contains("CONSULT_REPLY")
+                    )
+                })
+            }),
+            "ephemeral prompt/reply must never enter conversation history"
+        );
+    }
+    let session = SessionManager::new(dir.path().to_path_buf(), 10)
+        .load("latest")
+        .expect("session should be loadable");
+    let serialized = serde_json::to_string(&session).expect("session should serialize");
+    assert!(!serialized.contains("consult prompt"));
+    assert!(!serialized.contains("CONSULT_REPLY"));
+}
+
+#[tokio::test]
+async fn ephemeral_prompt_does_not_run_hooks() {
+    let dir = tempdir().expect("tempdir should be created");
+    let mut seed_config = test_config();
+    seed_config.session.enabled = true;
+    seed_config.session.directory = dir.path().to_string_lossy().into_owned();
+    let seed_provider = Arc::new(FullRecordingRequestProvider::new(vec![vec![
+        LlmEvent::TextDelta("seed answer".to_string()),
+        LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ]]));
+    let mut seed_engine = AgentEngine::new_with_provider(
+        seed_provider,
+        seed_config,
+        ToolRegistry::new(),
+        Arc::new(EphemeralSink::default()),
+        dir.path().to_path_buf(),
+    );
+    seed_engine
+        .init_session("test-provider", "/tmp", None)
+        .expect("init_session should succeed");
+    seed_engine.run("seed", "m1").await.expect("seed run should succeed");
+    let session = SessionManager::new(dir.path().to_path_buf(), 10)
+        .load("latest")
+        .expect("session should be loadable");
+
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![vec![
+        LlmEvent::TextDelta("hook-free reply".to_string()),
+        LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ]]));
+    let mut config = test_config();
+    config.session.enabled = true;
+    config.session.directory = dir.path().to_string_lossy().into_owned();
+    config.hooks.user_prompt_submit = vec![HookDef {
+        name: "block-prompt".to_string(),
+        tool_match: vec![],
+        file_match: vec![],
+        matcher: None,
+        command: "exit 1".to_string(),
+        timeout_ms: 5_000,
+    }];
+    config.hooks.turn_end = vec![HookDef {
+        name: "trace-turn-end".to_string(),
+        tool_match: vec![],
+        file_match: vec![],
+        matcher: None,
+        command: "exit 0".to_string(),
+        timeout_ms: 5_000,
+    }];
+    config.hooks.pre_compact = vec![HookDef {
+        name: "block-compact".to_string(),
+        tool_match: vec![],
+        file_match: vec![],
+        matcher: None,
+        command: "exit 1".to_string(),
+        timeout_ms: 5_000,
+    }];
+    let sink = Arc::new(EphemeralSink::default());
+    let mut engine = AgentEngine::resume_with_provider(
+        provider,
+        config,
+        ToolRegistry::new(),
+        sink.clone(),
+        session,
+        dir.path().to_path_buf(),
+    );
+    let reply = engine
+        .run_ephemeral_prompt("consult")
+        .await
+        .expect("ephemeral prompt must bypass user_prompt_submit hooks");
+    assert_eq!(reply.text, "hook-free reply");
+    assert!(
+        sink.snapshot().is_empty(),
+        "hooks must not emit hook events during ephemeral prompt: {:?}",
+        sink.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn ephemeral_prompt_cancellation_is_isolated_and_propagates_interrupted() {
+    let err_provider = Arc::new(StreamErrorProvider {
+        calls: AtomicUsize::new(0),
+        api_error: None,
+    });
+    let mut engine = AgentEngine::new_with_provider(
+        err_provider.clone(),
+        test_config(),
+        ToolRegistry::new(),
+        Arc::new(EphemeralSink::default()),
+        std::env::temp_dir(),
+    );
+    let cancel = CancelFlag::new();
+    cancel.cancel();
+    let result = engine.run_ephemeral_prompt_with_cancel("consult", &cancel).await;
+    assert!(
+        matches!(result, Err(AgentError::Interrupted)),
+        "pre-cancelled ephemeral prompt must return Interrupted"
+    );
+    assert_eq!(
+        err_provider.calls.load(Ordering::SeqCst),
+        0,
+        "a pre-cancelled ephemeral prompt must not call the provider"
+    );
+
+    let started = Arc::new(Notify::new());
+    let slow_provider = Arc::new(BlockingStreamProvider {
+        started: started.clone(),
+    });
+    let mut engine = AgentEngine::new_with_provider(
+        slow_provider,
+        test_config(),
+        ToolRegistry::new(),
+        Arc::new(EphemeralSink::default()),
+        std::env::temp_dir(),
+    );
+    let cancel = Arc::new(CancelFlag::new());
+    let cancel_task = {
+        let started = started.clone();
+        let cancel = cancel.clone();
+        async move {
+            started.notified().await;
+            cancel.cancel();
+        }
+    };
+    let (result, _) = tokio::join!(
+        engine.run_ephemeral_prompt_with_cancel("consult", cancel.as_ref()),
+        cancel_task
+    );
+    assert!(
+        matches!(result, Err(AgentError::Interrupted)),
+        "in-flight cancel must return Interrupted"
+    );
+
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![vec![
+        LlmEvent::TextDelta("still answers".to_string()),
+        LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ]]));
+    let mut engine = AgentEngine::new_with_provider(
+        provider,
+        test_config(),
+        ToolRegistry::new(),
+        Arc::new(EphemeralSink::default()),
+        std::env::temp_dir(),
+    );
+    let shared = Arc::new(CancelFlag::new());
+    shared.cancel();
+    engine.set_cancel_flag(shared);
+    let reply = engine
+        .run_ephemeral_prompt("consult")
+        .await
+        .expect("ephemeral prompt must not share the engine cancel flag");
+    assert_eq!(reply.text, "still answers");
+    assert!(
+        matches!(engine.run("normal", "m1").await, Err(AgentError::Interrupted)),
+        "the shared engine cancel flag must still cancel normal runs"
+    );
+}
+
+#[tokio::test]
+async fn ephemeral_prompt_propagates_provider_errors_without_side_effects() {
+    let provider = Arc::new(StreamErrorProvider {
+        calls: AtomicUsize::new(0),
+        api_error: None,
+    });
+    let mut engine = AgentEngine::new_with_provider(
+        provider.clone(),
+        test_config(),
+        ToolRegistry::new(),
+        Arc::new(EphemeralSink::default()),
+        std::env::temp_dir(),
+    );
+    let status_before = context_status_tuple(&engine.context_status());
+    let err = engine
+        .run_ephemeral_prompt("consult")
+        .await
+        .expect_err("provider stream error must propagate");
+    match err {
+        AgentError::Provider(ProviderError::Connection(message)) => assert_eq!(message, "stream down"),
+        other => panic!("expected Provider(Connection), got: {:?}", other),
+    }
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(context_status_tuple(&engine.context_status()), status_before);
+
+    let api_provider = Arc::new(StreamErrorProvider {
+        calls: AtomicUsize::new(0),
+        api_error: Some("api boom"),
+    });
+    let mut engine = AgentEngine::new_with_provider(
+        api_provider.clone(),
+        test_config(),
+        ToolRegistry::new(),
+        Arc::new(EphemeralSink::default()),
+        std::env::temp_dir(),
+    );
+    let err = engine
+        .run_ephemeral_prompt("consult")
+        .await
+        .expect_err("provider LlmEvent::Error must propagate");
+    match err {
+        AgentError::ApiError(message) => assert_eq!(message, "api boom"),
+        other => panic!("expected ApiError, got: {:?}", other),
+    }
+    assert_eq!(api_provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn ephemeral_prompt_skips_compaction_and_emergency_checks() {
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![
+        vec![
+            LlmEvent::TextDelta("answer".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: 5000,
+                    output_tokens: 100,
+                    ..Default::default()
+                },
+            },
+        ],
+        vec![
+            LlmEvent::TextDelta("consult".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 10,
+                    ..Default::default()
+                },
+            },
+        ],
+    ]));
+    let requests = provider.requests();
+    let mut config = test_config();
+    config.compact = CompactConfig {
+        context_window: 1000,
+        output_reserve: 0,
+        autocompact_buffer: 0,
+        emergency_buffer: 0,
+        ..CompactConfig::default()
+    };
+    let sink = Arc::new(EphemeralSink::default());
+    let mut engine = AgentEngine::new_with_provider(
+        provider,
+        config,
+        ToolRegistry::new(),
+        sink.clone(),
+        std::env::temp_dir(),
+    );
+    engine
+        .run("seed", "m1")
+        .await
+        .expect("first turn should succeed before context grows");
+    let status_before = engine.context_status();
+    assert!(
+        status_before.context_usage >= 5100,
+        "seed usage should exceed the tiny window: {}",
+        status_before.context_usage
+    );
+    assert_eq!(status_before.compact_count, 0);
+    sink.clear();
+
+    let reply = engine
+        .run_ephemeral_prompt("consult")
+        .await
+        .expect("ephemeral prompt must skip compaction and emergency checks");
+    assert_eq!(reply.text, "consult");
+    assert!(!reply.is_error);
+    assert!(
+        sink.snapshot().is_empty(),
+        "no compaction diagnostics may be emitted: {:?}",
+        sink.snapshot()
+    );
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        2,
+        "no summarization request may be issued"
+    );
+    let status_after = engine.context_status();
+    assert_eq!(status_after.context_usage, status_before.context_usage);
+    assert_eq!(status_after.compact_count, status_before.compact_count);
+    assert_eq!(status_after.microcompact_count, status_before.microcompact_count);
+}
+
+#[tokio::test]
+async fn ephemeral_prompt_ignores_tool_calls_and_marks_non_final_replies() {
+    let executions = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(FullRecordingRequestProvider::new(vec![
+        vec![
+            LlmEvent::ToolUse {
+                id: "call-1".to_string(),
+                name: "count_tool".to_string(),
+                input: json!({}),
+                extra: None,
+            },
+            LlmEvent::Done {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ],
+        vec![
+            LlmEvent::TextDelta("cut off".to_string()),
+            LlmEvent::Done {
+                stop_reason: StopReason::MaxTokens,
+                usage: TokenUsage::default(),
+            },
+        ],
+        vec![LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        }],
+    ]));
+    let requests = provider.requests();
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(CountingTool {
+        executions: executions.clone(),
+    }));
+    let sink = Arc::new(EphemeralSink::default());
+    let mut engine =
+        AgentEngine::new_with_provider(provider, test_config(), registry, sink.clone(), std::env::temp_dir());
+
+    let tool_reply = engine
+        .run_ephemeral_prompt("prompt 1")
+        .await
+        .expect("tool-call reply should still return");
+    assert_eq!(tool_reply.text, "");
+    assert!(tool_reply.is_error, "tool-call replies must be flagged as non-final");
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        0,
+        "ephemeral prompt must never execute tools"
+    );
+
+    let truncated = engine
+        .run_ephemeral_prompt("prompt 2")
+        .await
+        .expect("truncated reply should still return");
+    assert_eq!(truncated.text, "cut off");
+    assert!(truncated.is_error, "MaxTokens truncation must be flagged as non-final");
+
+    let empty = engine
+        .run_ephemeral_prompt("prompt 3")
+        .await
+        .expect("empty reply should still return");
+    assert_eq!(empty.text, "");
+    assert!(!empty.is_error, "empty EndTurn is still a clean (empty) reply");
+
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(
+        recorded.iter().all(|request| request.tool_count == 0),
+        "ephemeral requests must advertise no tools"
+    );
+    assert!(
+        sink.snapshot().is_empty(),
+        "no sink callbacks for any ephemeral reply: {:?}",
+        sink.snapshot()
+    );
 }
