@@ -47,6 +47,23 @@ cargo fmt --all        # Format (CI enforces this)
 It runs fmt → clippy → test before pushing, preventing CI failures.
 Supports the same arguments as `git push` (e.g. `just push -u origin branch`).
 
+## Proprietary Source Red Line
+
+Unpacked, leaked, or otherwise non-open-source-licensed source code (for
+example, unpacked Claude Code source) may be studied for mechanisms and
+trade-offs only. Never copy the following into any file in this repository,
+design drafts, or doc-center documents:
+
+- source code fragments or verbatim prompt text
+- upstream internal identifiers, function names, constant expressions, or
+  constant values
+- upstream internal file paths or line numbers
+
+Cite only the repository URL, version, and high-level mechanism, and rewrite
+everything in your own wording. Evidence must cite this repository's
+`file:line` references and our own logs. Any violation requires rework and a
+full cleanup audit.
+
 ## Code Standards
 
 After implementation and before staging or committing, perform a self-check
