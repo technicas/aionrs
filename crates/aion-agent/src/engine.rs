@@ -17,7 +17,7 @@ use crate::context_usage::{
     estimate_tool_definitions_tokens,
 };
 use crate::error::AgentError;
-use crate::orchestration::{ExecutionControl, execute_tool_calls, execute_tool_calls_with_approval};
+use crate::orchestration::{ExecutionControl, execute_tool_calls_with_approval_cancel, execute_tool_calls_with_cancel};
 use crate::output::{InfoLevel, OutputSink, OutputSinkHookObserver};
 use crate::plan::approval::PlanSubmitContext;
 use crate::plan::prompt::plan_mode_instructions;
@@ -1165,6 +1165,10 @@ impl AgentEngine {
             _ => None,
         };
 
+        let cancel_flag = self.cancel_flag.clone();
+        let cancel_view: Option<&dyn aion_tools::CancelWait> =
+            cancel_flag.as_deref().map(|flag| flag as &dyn aion_tools::CancelWait);
+
         let (executable_results, executable_modifiers, follow_up_blocks, plan_submitted_ids) =
             if executable_tool_calls.is_empty() {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new())
@@ -1175,7 +1179,7 @@ impl AgentEngine {
                     .as_ref()
                     .expect("protocol writer required for approval");
                 let auto_approve = self.confirmer.lock().unwrap().is_auto_approve();
-                match execute_tool_calls_with_approval(
+                match execute_tool_calls_with_approval_cancel(
                     &self.tools,
                     &executable_tool_calls,
                     approval_mgr,
@@ -1188,6 +1192,7 @@ impl AgentEngine {
                     self.hooks.as_mut(),
                     self.compact_level,
                     self.toon_enabled,
+                    cancel_view,
                 )
                 .await
                 {
@@ -1199,13 +1204,14 @@ impl AgentEngine {
                 }
             } else {
                 // Terminal mode: use interactive confirmation
-                match execute_tool_calls(
+                match execute_tool_calls_with_cancel(
                     &self.tools,
                     &executable_tool_calls,
                     &self.confirmer,
                     self.hooks.as_mut(),
                     self.compact_level,
                     self.toon_enabled,
+                    cancel_view,
                 )
                 .await
                 {

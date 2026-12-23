@@ -39,6 +39,17 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Cooperative cancellation view passed to tools that can wait for a long time.
+///
+/// Implemented by the agent engine's cancel flag; tools such as `BashOutput`
+/// race their wait loop against [`CancelWait::cancelled`] so a cancelled turn
+/// does not stay blocked until the requested wait elapses.
+#[async_trait]
+pub trait CancelWait: Send + Sync {
+    fn is_cancelled(&self) -> bool;
+    async fn cancelled(&self);
+}
+
 /// A tool that the agent can invoke
 #[async_trait]
 pub trait Tool: Send + Sync {
@@ -73,6 +84,19 @@ pub trait Tool: Send + Sync {
     /// delegates to [`Tool::execute_with_follow_up`].
     async fn execute_with_call_id(&self, input: Value, _call_id: &str) -> ToolExecutionOutput {
         self.execute_with_follow_up(input).await
+    }
+
+    /// Execute the tool with the call id and an optional cooperative
+    /// cancellation view. Tools with long waits override this so they can stop
+    /// waiting promptly when the turn is cancelled; the default delegates to
+    /// [`Tool::execute_with_call_id`].
+    async fn execute_with_call_id_and_cancel(
+        &self,
+        input: Value,
+        call_id: &str,
+        _cancel: Option<&dyn CancelWait>,
+    ) -> ToolExecutionOutput {
+        self.execute_with_call_id(input, call_id).await
     }
 
     /// Whether advertising and executing this tool requires image-input

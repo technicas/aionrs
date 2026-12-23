@@ -23,7 +23,7 @@ pub use aion_protocol::events::BackgroundTaskStatus;
 /// Maximum number of tasks (running + finished) retained per session.
 pub const MAX_BACKGROUND_TASKS: usize = 64;
 /// Maximum wait requested via `BashOutput`'s `wait` parameter.
-pub const MAX_WAIT_MS: u64 = 30_000;
+pub const MAX_WAIT_MS: u64 = 600_000;
 /// Maximum bytes returned by one `BashOutput` call.
 pub const MAX_READ_BYTES: usize = 50_000;
 const KILL_WAIT: Duration = Duration::from_secs(2);
@@ -349,6 +349,20 @@ impl BackgroundTaskManager {
 
     /// Read new output for `id`, optionally waiting for new output or exit.
     pub async fn read(&self, id: &str, filter: Option<&str>, wait_ms: u64) -> Result<ReadOutput, String> {
+        self.read_with_cancel(id, filter, wait_ms, None).await
+    }
+
+    /// Like [`Self::read`], but also stops waiting as soon as `cancel` reports
+    /// cancellation and returns the current snapshot/output. The wait never
+    /// runs past the requested timeout, and returns earlier when output
+    /// arrives, the task reaches a terminal state, or cancellation fires.
+    pub async fn read_with_cancel(
+        &self,
+        id: &str,
+        filter: Option<&str>,
+        wait_ms: u64,
+        cancel: Option<&dyn crate::tool::CancelWait>,
+    ) -> Result<ReadOutput, String> {
         let entry = self.lookup(id)?;
         let wait = Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
         let deadline = Instant::now() + wait;
@@ -362,6 +376,9 @@ impl BackgroundTaskManager {
             if pending_update.is_none() {
                 pending_update = update;
             }
+            if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                break;
+            }
             let log_len = std::fs::metadata(self.log_path(&entry)?)
                 .map(|metadata| metadata.len())
                 .unwrap_or(0);
@@ -369,7 +386,7 @@ impl BackgroundTaskManager {
             if has_new || status != BackgroundTaskStatus::Running || wait.is_zero() || Instant::now() >= deadline {
                 break;
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
+            wait_poll_interval(cancel).await;
         }
 
         let mut state = entry.lock();
@@ -508,6 +525,21 @@ impl Drop for BackgroundTaskManager {
         if let Some(dir) = &self.owned_dir {
             let _remove_result = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+/// Sleep one poll interval, waking early when the optional cancellation view
+/// fires so a wait loop never runs past its cancellation.
+async fn wait_poll_interval(cancel: Option<&dyn crate::tool::CancelWait>) {
+    let sleep = tokio::time::sleep(POLL_INTERVAL);
+    match cancel {
+        Some(cancel) if !cancel.is_cancelled() => {
+            tokio::select! {
+                _ = sleep => {}
+                _ = cancel.cancelled() => {}
+            }
+        }
+        _ => sleep.await,
     }
 }
 

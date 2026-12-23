@@ -50,6 +50,17 @@ impl CancelFlag {
     }
 }
 
+#[async_trait::async_trait]
+impl aion_tools::CancelWait for CancelFlag {
+    fn is_cancelled(&self) -> bool {
+        CancelFlag::is_cancelled(self)
+    }
+
+    async fn cancelled(&self) {
+        CancelFlag::cancelled(self).await
+    }
+}
+
 #[cfg(test)]
 #[path = "cancel_test.rs"]
 mod cancel_test;

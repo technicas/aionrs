@@ -4241,7 +4241,15 @@ mod subagent_notification_tests {
     }
 
     enum Step {
-        ToolUse { id: &'static str, name: &'static str },
+        ToolUse {
+            id: &'static str,
+            name: &'static str,
+        },
+        ToolUseWithInput {
+            id: &'static str,
+            name: &'static str,
+            input: Value,
+        },
         Text(&'static str),
     }
 
@@ -4280,6 +4288,20 @@ mod subagent_notification_tests {
                         id: (*id).to_string(),
                         name: (*name).to_string(),
                         input: json!({}),
+                        extra: None,
+                    })
+                    .unwrap();
+                    tx.try_send(LlmEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: TokenUsage::default(),
+                    })
+                    .unwrap();
+                }
+                Step::ToolUseWithInput { id, name, input } => {
+                    tx.try_send(LlmEvent::ToolUse {
+                        id: (*id).to_string(),
+                        name: (*name).to_string(),
+                        input: input.clone(),
                         extra: None,
                     })
                     .unwrap();
@@ -4872,5 +4894,66 @@ mod subagent_notification_tests {
         engine.set_protocol_writer(writer);
         let channel = handle.current().expect("manager + writer must publish the channel");
         assert!(Arc::ptr_eq(&channel.approval_manager, &manager));
+    }
+
+    #[tokio::test]
+    async fn engine_returns_promptly_when_bash_output_wait_is_cancelled() {
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        use aion_config::shell::resolve_shell;
+        use aion_tools::background::BackgroundTaskManager;
+        use aion_tools::background_tools::BashOutputTool;
+
+        use crate::cancel::CancelFlag;
+        use crate::error::AgentError;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let shell = resolve_shell(Some(if cfg!(windows) { "powershell" } else { "sh" })).unwrap();
+        let cmd = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let task = manager.spawn(cmd, &shell, workspace.path(), &HashMap::new()).unwrap();
+
+        let provider = SequenceProvider::new(vec![
+            Step::ToolUseWithInput {
+                id: "call_bash",
+                name: "BashOutput",
+                input: json!({"bash_id": task.id.clone(), "wait": 600_000}),
+            },
+            Step::Text("should not reach"),
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(BashOutputTool::new(Arc::clone(&manager))));
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider,
+            test_config(None),
+            registry,
+            Arc::new(NullOutput),
+            workspace.path().to_path_buf(),
+            Vec::new(),
+        );
+        let cancel = Arc::new(CancelFlag::new());
+        engine.set_cancel_flag(Arc::clone(&cancel));
+
+        let run = tokio::spawn(async move { engine.run("wait on background task", "msg-cancel").await });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let cancel_sent = Instant::now();
+        cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("engine must return promptly after cancellation")
+            .unwrap();
+        let elapsed = cancel_sent.elapsed();
+        assert!(
+            matches!(outcome, Err(AgentError::Interrupted)),
+            "expected Interrupted, got {:?}",
+            outcome.map(|result| result.text)
+        );
+        assert!(elapsed < Duration::from_secs(3), "engine took {elapsed:?} to stop");
+        let _ = manager.kill(&task.id).await;
     }
 }

@@ -14,6 +14,7 @@ use aion_types::message::ContentBlock;
 use aion_types::skill_types::{ContextModifier, PlanModeTransition};
 use aion_types::tool::ToolResult;
 
+use aion_tools::CancelWait;
 use aion_tools::ask_user_question::{ASK_USER_QUESTION_TOOL_NAME, validate_questions};
 use aion_tools::registry::ToolRegistry;
 
@@ -46,9 +47,32 @@ pub async fn execute_tool_calls(
     registry: &ToolRegistry,
     tool_calls: &[ContentBlock],
     confirmer: &Arc<Mutex<ToolConfirmer>>,
+    hooks: Option<&mut HookEngine>,
+    compaction_level: aion_compact::CompactLevel,
+    toon_enabled: bool,
+) -> Result<ToolCallOutcome, ExecutionControl> {
+    execute_tool_calls_with_cancel(
+        registry,
+        tool_calls,
+        confirmer,
+        hooks,
+        compaction_level,
+        toon_enabled,
+        None,
+    )
+    .await
+}
+
+/// Like [`execute_tool_calls`], but forwards an optional cooperative
+/// cancellation view so waiting tools can stop early.
+pub async fn execute_tool_calls_with_cancel(
+    registry: &ToolRegistry,
+    tool_calls: &[ContentBlock],
+    confirmer: &Arc<Mutex<ToolConfirmer>>,
     mut hooks: Option<&mut HookEngine>,
     compaction_level: aion_compact::CompactLevel,
     toon_enabled: bool,
+    cancel: Option<&dyn CancelWait>,
 ) -> Result<ToolCallOutcome, ExecutionControl> {
     let mut results = Vec::new();
     let mut modifiers = Vec::new();
@@ -72,7 +96,9 @@ pub async fn execute_tool_calls(
             }
             let futures: Vec<_> = approved
                 .iter()
-                .map(|call| execute_single(registry, call, hooks_shared, compaction_level, toon_enabled))
+                .map(|call| {
+                    execute_single_with_cancel(registry, call, hooks_shared, compaction_level, toon_enabled, cancel)
+                })
                 .collect();
             let batch_results = futures::future::join_all(futures).await;
             for (block, modifier, blocks) in batch_results {
@@ -94,8 +120,15 @@ pub async fn execute_tool_calls(
                         let blocks;
                         {
                             let hooks_shared: Option<&HookEngine> = hooks.as_deref();
-                            (block, modifier, blocks) =
-                                execute_single(registry, call, hooks_shared, compaction_level, toon_enabled).await;
+                            (block, modifier, blocks) = execute_single_with_cancel(
+                                registry,
+                                call,
+                                hooks_shared,
+                                compaction_level,
+                                toon_enabled,
+                                cancel,
+                            )
+                            .await;
                         }
                         // Merge skill hooks after a successful sequential execution.
                         if !block_is_error(&block) {
@@ -189,12 +222,24 @@ fn denied_tool_result(tool_use_id: &str, reason: &str) -> ContentBlock {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn execute_single(
     registry: &ToolRegistry,
     call: &ContentBlock,
     hooks: Option<&HookEngine>,
     compaction_level: aion_compact::CompactLevel,
     toon_enabled: bool,
+) -> (ContentBlock, Option<ContextModifier>, Vec<ContentBlock>) {
+    execute_single_with_cancel(registry, call, hooks, compaction_level, toon_enabled, None).await
+}
+
+async fn execute_single_with_cancel(
+    registry: &ToolRegistry,
+    call: &ContentBlock,
+    hooks: Option<&HookEngine>,
+    compaction_level: aion_compact::CompactLevel,
+    toon_enabled: bool,
+    cancel: Option<&dyn CancelWait>,
 ) -> (ContentBlock, Option<ContextModifier>, Vec<ContentBlock>) {
     let ContentBlock::ToolUse { id, name, input, .. } = call else {
         unreachable!("execute_single called with non-ToolUse block")
@@ -221,7 +266,7 @@ async fn execute_single(
     let (result, modifier, mut follow_up_blocks) = match registry.get(name) {
         Some(tool) => {
             let max_size = tool.max_result_size();
-            let execution = tool.execute_with_call_id(input.clone(), id).await;
+            let execution = tool.execute_with_call_id_and_cancel(input.clone(), id, cancel).await;
             let r = execution.result;
             let modifier = if r.is_error {
                 None
@@ -338,8 +383,44 @@ impl Drop for ApprovalWaitGuard<'_> {
 }
 
 /// Execute tool calls with JSON stream protocol approval flow
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_tool_calls_with_approval(
+    registry: &ToolRegistry,
+    tool_calls: &[ContentBlock],
+    approval_manager: &Arc<ToolApprovalManager>,
+    ask_manager: Option<&Arc<QuestionManager>>,
+    plan_ctx: Option<&PlanSubmitContext>,
+    writer: &Arc<dyn ProtocolEmitter>,
+    msg_id: &str,
+    auto_approve: bool,
+    allow_list: &[String],
+    hooks: Option<&mut HookEngine>,
+    compaction_level: aion_compact::CompactLevel,
+    toon_enabled: bool,
+) -> Result<ToolCallOutcome, ExecutionControl> {
+    execute_tool_calls_with_approval_cancel(
+        registry,
+        tool_calls,
+        approval_manager,
+        ask_manager,
+        plan_ctx,
+        writer,
+        msg_id,
+        auto_approve,
+        allow_list,
+        hooks,
+        compaction_level,
+        toon_enabled,
+        None,
+    )
+    .await
+}
+
+/// Like [`execute_tool_calls_with_approval`], but forwards an optional
+/// cooperative cancellation view so waiting tools can stop early.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_tool_calls_with_approval_cancel(
     registry: &ToolRegistry,
     tool_calls: &[ContentBlock],
     approval_manager: &Arc<ToolApprovalManager>,
@@ -352,6 +433,7 @@ pub(crate) async fn execute_tool_calls_with_approval(
     mut hooks: Option<&mut HookEngine>,
     compaction_level: aion_compact::CompactLevel,
     toon_enabled: bool,
+    cancel: Option<&dyn CancelWait>,
 ) -> Result<ToolCallOutcome, ExecutionControl> {
     let mut results = Vec::new();
     let mut modifiers = Vec::new();
@@ -498,7 +580,7 @@ pub(crate) async fn execute_tool_calls_with_approval(
         {
             let hooks_shared: Option<&HookEngine> = hooks.as_deref();
             (result, modifier, blocks) =
-                execute_single(registry, call, hooks_shared, compaction_level, toon_enabled).await;
+                execute_single_with_cancel(registry, call, hooks_shared, compaction_level, toon_enabled, cancel).await;
         }
 
         // Emit tool_result event

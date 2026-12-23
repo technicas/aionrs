@@ -12,6 +12,7 @@ use aion_types::tool::{JsonSchema, ToolResult};
 
 use crate::Tool;
 use crate::background::{BackgroundTaskManager, BackgroundTaskSnapshot, BackgroundTaskStatus, MAX_WAIT_MS, ReadOutput};
+use crate::tool::{CancelWait, ToolExecutionOutput};
 use crate::truncate_utf8;
 
 const DESCRIPTION_MAX_CHARS: usize = 80;
@@ -55,51 +56,8 @@ impl BashOutputTool {
     pub fn new(tasks: Arc<BackgroundTaskManager>) -> Self {
         Self { tasks }
     }
-}
 
-#[async_trait]
-impl Tool for BashOutputTool {
-    fn name(&self) -> &str {
-        "BashOutput"
-    }
-
-    fn description(&self) -> &str {
-        "Read new output from a background command started by ExecCommand with run_in_background=true.\n\n\
-         - Each call returns the output produced since the previous BashOutput call for that task.\n\
-         - Set wait to a millisecond timeout (0-30000) to wait for new output or for the task to exit; \
-         without wait the call returns immediately.\n\
-         - Set filter to return only lines containing that substring.\n\
-         - The result also reports the task status and exit code once finished.\n\
-         - Terminal states are reported automatically in the conversation; do not poll in a loop. \
-         Reading a terminal state here acknowledges it and suppresses that automatic notification."
-    }
-
-    fn input_schema(&self) -> JsonSchema {
-        json!({
-            "type": "object",
-            "properties": {
-                "bash_id": {
-                    "type": "string",
-                    "description": "Background task ID returned by ExecCommand"
-                },
-                "filter": {
-                    "type": "string",
-                    "description": "Optional substring; only lines containing it are returned"
-                },
-                "wait": {
-                    "type": "integer",
-                    "description": "Milliseconds to wait for new output or exit (0-30000, default 0)"
-                }
-            },
-            "required": ["bash_id"]
-        })
-    }
-
-    fn is_concurrency_safe(&self, _input: &Value) -> bool {
-        false
-    }
-
-    async fn execute(&self, input: Value) -> ToolResult {
+    async fn execute_inner(&self, input: Value, cancel: Option<&dyn CancelWait>) -> ToolResult {
         let Some(id) = input
             .get("bash_id")
             .and_then(Value::as_str)
@@ -133,7 +91,7 @@ impl Tool for BashOutputTool {
                 }
             },
         };
-        match self.tasks.read(id, filter, wait_ms).await {
+        match self.tasks.read_with_cancel(id, filter, wait_ms, cancel).await {
             Ok(result) => ToolResult {
                 content: render_read_output(&result),
                 is_error: false,
@@ -143,6 +101,63 @@ impl Tool for BashOutputTool {
                 is_error: true,
             },
         }
+    }
+}
+
+#[async_trait]
+impl Tool for BashOutputTool {
+    fn name(&self) -> &str {
+        "BashOutput"
+    }
+
+    fn description(&self) -> &str {
+        "Read new output from a background command started by ExecCommand with run_in_background=true.\n\n\
+         - Each call returns the output produced since the previous BashOutput call for that task.\n\
+         - Set wait to a millisecond timeout (0-600000) to wait for new output or for the task to exit; \
+         without wait the call returns immediately. The wait ends early when the task finishes, new output \
+         arrives, or the turn is cancelled.\n\
+         - Set filter to return only lines containing that substring.\n\
+         - The result also reports the task status and exit code once finished.\n\
+         - Terminal states are reported automatically in the conversation; do not poll in a loop. \
+         Reading a terminal state here acknowledges it and suppresses that automatic notification."
+    }
+
+    fn input_schema(&self) -> JsonSchema {
+        json!({
+            "type": "object",
+            "properties": {
+                "bash_id": {
+                    "type": "string",
+                    "description": "Background task ID returned by ExecCommand"
+                },
+                "filter": {
+                    "type": "string",
+                    "description": "Optional substring; only lines containing it are returned"
+                },
+                "wait": {
+                    "type": "integer",
+                    "description": "Milliseconds to wait for new output or exit (0-600000, default 0)"
+                }
+            },
+            "required": ["bash_id"]
+        })
+    }
+
+    fn is_concurrency_safe(&self, _input: &Value) -> bool {
+        false
+    }
+
+    async fn execute(&self, input: Value) -> ToolResult {
+        self.execute_inner(input, None).await
+    }
+
+    async fn execute_with_call_id_and_cancel(
+        &self,
+        input: Value,
+        _call_id: &str,
+        cancel: Option<&dyn CancelWait>,
+    ) -> ToolExecutionOutput {
+        self.execute_inner(input, cancel).await.into()
     }
 
     fn category(&self) -> ToolCategory {

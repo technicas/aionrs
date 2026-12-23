@@ -772,3 +772,220 @@ mod observer_tests {
         let _ = manager.kill(&running.id).await;
     }
 }
+
+#[cfg(test)]
+mod cancel_wait_tests {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use serde_json::json;
+    use tokio::sync::watch;
+
+    use aion_config::shell::resolve_shell;
+
+    use super::*;
+    use crate::Tool;
+    use crate::background_tools::BashOutputTool;
+    use crate::tool::CancelWait;
+
+    struct TestCancel {
+        tx: watch::Sender<bool>,
+    }
+
+    impl TestCancel {
+        fn new() -> Self {
+            let (tx, _rx) = watch::channel(false);
+            Self { tx }
+        }
+
+        fn cancel(&self) {
+            self.tx.send_replace(true);
+        }
+    }
+
+    #[async_trait]
+    impl CancelWait for TestCancel {
+        fn is_cancelled(&self) -> bool {
+            *self.tx.borrow()
+        }
+
+        async fn cancelled(&self) {
+            let mut rx = self.tx.subscribe();
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn test_shell() -> &'static str {
+        if cfg!(windows) { "powershell" } else { "sh" }
+    }
+
+    fn long_cmd() -> &'static str {
+        if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        }
+    }
+
+    fn quiet_exit_cmd() -> &'static str {
+        if cfg!(windows) {
+            "Start-Sleep -Milliseconds 300"
+        } else {
+            "sleep 0.3"
+        }
+    }
+
+    #[test]
+    fn bash_output_wait_limit_is_ten_minutes() {
+        assert_eq!(MAX_WAIT_MS, 600_000);
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let tool = BashOutputTool::new(manager);
+        assert!(tool.description().contains("0-600000"), "{}", tool.description());
+        let schema = tool.input_schema();
+        let wait_description = schema["properties"]["wait"]["description"].as_str().unwrap_or_default();
+        assert!(wait_description.contains("0-600000"), "{wait_description}");
+    }
+
+    #[tokio::test]
+    async fn cancellable_wait_returns_promptly_with_running_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let snapshot = manager.spawn(long_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+        let cancel = Arc::new(TestCancel::new());
+
+        let reader = {
+            let manager = Arc::clone(&manager);
+            let cancel = Arc::clone(&cancel);
+            let id = snapshot.id.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let read = manager
+                    .read_with_cancel(&id, None, 600_000, Some(cancel.as_ref() as &dyn CancelWait))
+                    .await
+                    .unwrap();
+                (read, started.elapsed())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let (read, elapsed) = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("cancelled wait must return promptly")
+            .unwrap();
+        assert_eq!(read.snapshot.status, BackgroundTaskStatus::Running);
+        assert!(elapsed < Duration::from_secs(2), "wait took {elapsed:?}");
+        let _ = manager.kill(&snapshot.id).await;
+    }
+
+    #[tokio::test]
+    async fn already_cancelled_wait_returns_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BackgroundTaskManager::with_temp_dir();
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let snapshot = manager.spawn(long_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+        let cancel = TestCancel::new();
+        cancel.cancel();
+
+        let started = Instant::now();
+        let read = manager
+            .read_with_cancel(&snapshot.id, None, 600_000, Some(&cancel))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(read.snapshot.status, BackgroundTaskStatus::Running);
+        assert!(elapsed < Duration::from_millis(500), "wait took {elapsed:?}");
+        let _ = manager.kill(&snapshot.id).await;
+    }
+
+    #[tokio::test]
+    async fn wait_still_returns_on_timeout_without_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BackgroundTaskManager::with_temp_dir();
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let snapshot = manager.spawn(long_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+
+        let started = Instant::now();
+        let read = manager.read_with_cancel(&snapshot.id, None, 150, None).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(read.snapshot.status, BackgroundTaskStatus::Running);
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "returned before timeout: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "timeout wait took {elapsed:?}");
+        let _ = manager.kill(&snapshot.id).await;
+    }
+
+    #[tokio::test]
+    async fn long_wait_returns_early_when_task_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BackgroundTaskManager::with_temp_dir();
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        // Quiet command: no output arrives, so only the exit ends the wait.
+        let snapshot = manager
+            .spawn(quiet_exit_cmd(), &shell, dir.path(), &HashMap::new())
+            .unwrap();
+
+        let started = Instant::now();
+        let read = manager
+            .read_with_cancel(&snapshot.id, None, 600_000, None)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(read.snapshot.status, BackgroundTaskStatus::Completed);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "wait did not end on completion: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_output_tool_stops_waiting_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let snapshot = manager.spawn(long_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+        let tool = Arc::new(BashOutputTool::new(Arc::clone(&manager)));
+        let cancel = Arc::new(TestCancel::new());
+
+        let reader = {
+            let tool = Arc::clone(&tool);
+            let cancel = Arc::clone(&cancel);
+            let id = snapshot.id.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let output = tool
+                    .execute_with_call_id_and_cancel(
+                        json!({"bash_id": id, "wait": 9_999_999}),
+                        "call_cancel",
+                        Some(cancel.as_ref() as &dyn CancelWait),
+                    )
+                    .await;
+                (output, started.elapsed())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let (output, elapsed) = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("BashOutput must return promptly on cancel")
+            .unwrap();
+        assert!(!output.result.is_error, "{}", output.result.content);
+        assert!(
+            output.result.content.contains("Status: running"),
+            "{}",
+            output.result.content
+        );
+        assert!(elapsed < Duration::from_secs(2), "wait took {elapsed:?}");
+        let _ = manager.kill(&snapshot.id).await;
+    }
+}

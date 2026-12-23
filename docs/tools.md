@@ -109,8 +109,9 @@ Execute a shell command and return the result.
 Read new output from a background task started by `ExecCommand`.
 
 - Parameters: `bash_id` (required), `filter` (optional substring — only lines
-  containing it are returned), `wait` (optional milliseconds, 0–30000 — wait
-  for new output or for the task to exit)
+  containing it are returned), `wait` (optional milliseconds, 0–600000 — wait
+  for new output or for the task to exit; ends early on output, exit, or
+  turn cancellation)
 - Each call returns output produced since the previous read for that task
 - The result includes task status and exit code once finished; output is
   truncated at 50 KB per call and reports when more remains
