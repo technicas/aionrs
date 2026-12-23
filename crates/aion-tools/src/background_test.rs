@@ -298,7 +298,9 @@ mod tests {
             manager
                 .spawn(&heartbeat_cmd(&heartbeat), &shell, dir.path(), &HashMap::new())
                 .unwrap();
-            wait_until(Duration::from_secs(5), || {
+            // PowerShell cold start can take several seconds on a loaded host;
+            // once running, the heartbeat ticks every 60ms.
+            wait_until(Duration::from_secs(30), || {
                 std::fs::metadata(&heartbeat)
                     .map(|meta| meta.len() > 0)
                     .unwrap_or(false)

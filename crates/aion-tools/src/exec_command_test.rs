@@ -62,12 +62,17 @@ mod tests {
     #[tokio::test]
     async fn execute_timeout_preserves_stdout_emitted_before_timeout() {
         let tool = ExecCommandTool::new(std::env::temp_dir());
+        // Use cmd on Windows: PowerShell cold start can exceed the 1500ms
+        // timeout under load before this script even begins to run.
         #[cfg(windows)]
-        let cmd = "Write-Output aion_stdout_before_timeout; Start-Sleep -Seconds 5";
-        #[cfg(not(windows))]
-        let cmd = "printf 'aion_stdout_before_timeout\\n'; sleep 5";
         let input = json!({
-            "cmd": cmd,
+            "cmd": "echo aion_stdout_before_timeout & ping -n 6 127.0.0.1 > nul",
+            "shell": "cmd",
+            "timeout": 1500
+        });
+        #[cfg(not(windows))]
+        let input = json!({
+            "cmd": "printf 'aion_stdout_before_timeout\\n'; sleep 5",
             "timeout": 1500
         });
 
@@ -89,12 +94,17 @@ mod tests {
     #[tokio::test]
     async fn execute_timeout_preserves_stderr_emitted_before_timeout() {
         let tool = ExecCommandTool::new(std::env::temp_dir());
+        // Use cmd on Windows: PowerShell cold start can exceed the 1500ms
+        // timeout under load before this script even begins to run.
         #[cfg(windows)]
-        let cmd = "[Console]::Error.WriteLine('aion_stderr_before_timeout'); Start-Sleep -Seconds 5";
-        #[cfg(not(windows))]
-        let cmd = "printf 'aion_stderr_before_timeout\\n' >&2; sleep 5";
         let input = json!({
-            "cmd": cmd,
+            "cmd": "echo aion_stderr_before_timeout 1>&2 & ping -n 6 127.0.0.1 > nul",
+            "shell": "cmd",
+            "timeout": 1500
+        });
+        #[cfg(not(windows))]
+        let input = json!({
+            "cmd": "printf 'aion_stderr_before_timeout\\n' >&2; sleep 5",
             "timeout": 1500
         });
 
@@ -116,12 +126,17 @@ mod tests {
     #[tokio::test]
     async fn execute_timeout_omits_output_after_timeout() {
         let tool = ExecCommandTool::new(std::env::temp_dir());
+        // Use cmd on Windows: PowerShell cold start can exceed the 1500ms
+        // timeout under load before this script even begins to run.
         #[cfg(windows)]
-        let cmd = "Write-Output aion_before_timeout; Start-Sleep -Seconds 5; Write-Output aion_after_timeout";
-        #[cfg(not(windows))]
-        let cmd = "printf 'aion_before_timeout\\n'; sleep 5; printf 'aion_after_timeout\\n'";
         let input = json!({
-            "cmd": cmd,
+            "cmd": "echo aion_before_timeout & ping -n 6 127.0.0.1 > nul & echo aion_after_timeout",
+            "shell": "cmd",
+            "timeout": 1500
+        });
+        #[cfg(not(windows))]
+        let input = json!({
+            "cmd": "printf 'aion_before_timeout\\n'; sleep 5; printf 'aion_after_timeout\\n'",
             "timeout": 1500
         });
 

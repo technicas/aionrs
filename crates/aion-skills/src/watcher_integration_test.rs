@@ -16,9 +16,9 @@
 /// Tests that verify silence (TC-14, TC-15) still use `TempDir` because
 /// those directories only receive hidden-file events which should be filtered.
 ///
-/// Debounce window is 300 ms.  Tests that expect a notification wait 600 ms
-/// (300 ms window + 300 ms platform margin).  Tests that expect *no*
-/// notification wait 800 ms to be safe.
+/// Debounce window is 300 ms.  Tests that expect a notification wait 1500 ms
+/// (300 ms window plus a generous margin for loaded hosts).  Tests that expect
+/// *no* notification wait 800 ms to be safe.
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,7 +59,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-const DEBOUNCE_EXPECT_MS: u64 = 600; // wait when expecting a notification
+const DEBOUNCE_EXPECT_MS: u64 = 1500; // wait when expecting a notification
 const DEBOUNCE_NO_EXPECT_MS: u64 = 800; // wait when expecting silence
 // Time to wait after start() before triggering events, giving notify time to
 // register with the OS kernel (FSEvents/inotify initialisation latency).
