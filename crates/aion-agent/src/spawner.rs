@@ -119,10 +119,9 @@ impl AgentSpawner {
     /// `Write`/`Edit`/`ExecCommand` out of the registry and out of the policy.
     pub(crate) fn resolve_child_spec(&self, sub: &SubAgentConfig) -> Result<ChildSpec, String> {
         let profile = self.agents.resolve_selection(sub.agent_type.as_deref())?.cloned();
-        let allow = profile
-            .as_ref()
-            .and_then(|profile| profile.tools.clone())
-            .unwrap_or_default();
+        // `None` = inherit the parent policy; `Some` (including an explicit
+        // empty list) = strict intersection with the profile allow-list.
+        let allow = profile.as_ref().and_then(|profile| profile.tools.as_deref());
         let mut deny: Vec<String> = self.denied_subagent_tools().into_iter().map(str::to_string).collect();
         if let Some(profile) = &profile {
             for tool in &profile.deny_tools {
@@ -131,7 +130,7 @@ impl AgentSpawner {
                 }
             }
         }
-        let tool_policy = effective_child_tool_policy(&self.tool_policy, &allow).denying(deny);
+        let tool_policy = effective_child_tool_policy(&self.tool_policy, allow).denying(deny);
         let role_section = profile.as_ref().and_then(|profile| profile.prompt_section.as_deref());
         let system_prompt = match role_section {
             Some(section) => {
@@ -422,8 +421,10 @@ impl Spawner for AgentSpawner {
             config.model = model;
         }
 
-        let child_policy = effective_child_tool_policy(&self.tool_policy, &overrides.allowed_tools)
-            .denying(self.denied_subagent_tools());
+        // Fork overrides treat an empty allowed_tools list as "inherit".
+        let fork_allowed = (!overrides.allowed_tools.is_empty()).then_some(overrides.allowed_tools.as_slice());
+        let child_policy =
+            effective_child_tool_policy(&self.tool_policy, fork_allowed).denying(self.denied_subagent_tools());
         let tools = build_tool_registry(
             &child_policy,
             &self.cwd,
@@ -474,10 +475,13 @@ impl Spawner for AgentSpawner {
     }
 }
 
-fn effective_child_tool_policy(parent: &ToolPolicy, allowed_tools: &[String]) -> ToolPolicy {
-    if allowed_tools.is_empty() {
+fn effective_child_tool_policy(parent: &ToolPolicy, allowed_tools: Option<&[String]>) -> ToolPolicy {
+    // `None` inherits the parent policy. `Some(list)` is a strict allow-list
+    // intersection: an explicit empty list yields an empty policy (no tools)
+    // and never falls back to the parent.
+    let Some(allowed_tools) = allowed_tools else {
         return parent.clone();
-    }
+    };
 
     match parent {
         // A deny-list parent grants everything except the denied names, so an

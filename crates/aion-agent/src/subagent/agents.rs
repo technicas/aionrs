@@ -59,8 +59,9 @@ pub struct AgentProfile {
     pub name: String,
     pub description: String,
     pub read_only: bool,
-    /// Tool allow-list within the six-tool pool; `None` inherits the parent
-    /// policy.
+    /// Tool allow-list within the six-tool pool. `None` inherits the parent
+    /// policy; `Some(vec![])` is an explicit empty allow-list that grants no
+    /// tools.
     pub tools: Option<Vec<String>>,
     /// Effective deny list (configured denies plus read-only forced denies).
     pub deny_tools: Vec<String>,

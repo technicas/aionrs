@@ -34,7 +34,7 @@ mod phase7_tests {
         let parent = ToolPolicy::allow_only(["Read", "Grep", "Spawn"]);
         let allowed_tools = vec!["Read".to_string(), "ExecCommand".to_string()];
 
-        let child = effective_child_tool_policy(&parent, &allowed_tools);
+        let child = effective_child_tool_policy(&parent, Some(&allowed_tools));
 
         assert!(child.allows("Read"));
         assert!(!child.allows("Grep"));
@@ -46,16 +46,31 @@ mod phase7_tests {
     fn empty_fork_override_inherits_parent_policy() {
         let parent = ToolPolicy::allow_only(["Read", "Grep", "Spawn"]);
 
-        let child = effective_child_tool_policy(&parent, &[]);
+        let child = effective_child_tool_policy(&parent, None);
 
         assert_eq!(child, parent);
+    }
+
+    #[test]
+    fn explicit_empty_allow_list_yields_empty_policy() {
+        for parent in [
+            ToolPolicy::Unrestricted,
+            ToolPolicy::deny(["Skill"]),
+            ToolPolicy::allow_only(["Read", "Grep"]),
+        ] {
+            let child = effective_child_tool_policy(&parent, Some(&[]));
+            assert_eq!(child, ToolPolicy::allow_only(Vec::<String>::new()));
+            for tool in ["Read", "Write", "Edit", "ExecCommand", "Grep", "Glob"] {
+                assert!(!child.allows(tool), "empty allow-list must not allow {tool}");
+            }
+        }
     }
 
     #[test]
     fn empty_fork_override_inherits_parent_deny_policy() {
         let parent = ToolPolicy::deny(["Skill"]);
 
-        let child = effective_child_tool_policy(&parent, &[]);
+        let child = effective_child_tool_policy(&parent, None);
 
         assert_eq!(child, parent);
         assert!(!child.allows("Skill"));
@@ -67,7 +82,7 @@ mod phase7_tests {
         let parent = ToolPolicy::deny(["Skill"]);
         let allowed_tools = vec!["Read".to_string(), "Skill".to_string(), "team_send_message".to_string()];
 
-        let child = effective_child_tool_policy(&parent, &allowed_tools);
+        let child = effective_child_tool_policy(&parent, Some(&allowed_tools));
 
         assert_eq!(child, ToolPolicy::allow_only(["Read", "team_send_message"]));
         assert!(child.allows("Read"));
@@ -843,7 +858,7 @@ mod agent_profile_tests {
             assert_eq!(spec.max_tokens, 1024);
             assert_eq!(
                 spec.tool_policy,
-                effective_child_tool_policy(&ToolPolicy::Unrestricted, &[])
+                effective_child_tool_policy(&ToolPolicy::Unrestricted, None)
             );
             assert_eq!(
                 tool_names(&spec.tool_policy),
@@ -921,5 +936,100 @@ mod agent_profile_tests {
         let fixer = registry.resolve("fixer").unwrap();
         assert_eq!(fixer.default_max_turns(&limits()), 80);
         assert_eq!(fixer.default_max_output_tokens(&limits()), 2048);
+    }
+
+    #[test]
+    fn custom_agent_explicit_empty_tools_registers_no_tools() {
+        for parent in [
+            ToolPolicy::Unrestricted,
+            ToolPolicy::deny(["Skill"]),
+            ToolPolicy::allow_only(["Read", "Grep"]),
+        ] {
+            let config = config_with_agent(
+                "empty",
+                AgentConfig {
+                    tools: Some(Vec::new()),
+                    ..Default::default()
+                },
+            );
+            let agents = Arc::new(AgentRegistry::from_config(&config).unwrap());
+            let spawner = make_spawner(config, parent).with_agents(agents);
+            let spec = spawner.resolve_child_spec(&typed_task(Some("empty"))).unwrap();
+            let names = tool_names(&spec.tool_policy);
+            assert!(names.is_empty(), "tools=[] must allow no tools, got {names:?}");
+            for tool in ["Read", "Write", "Edit", "ExecCommand", "Grep", "Glob", "Spawn"] {
+                assert!(!spec.tool_policy.allows(tool), "tools=[] must not allow {tool}");
+            }
+            assert_eq!(spec.agent_type.as_deref(), Some("empty"));
+        }
+
+        // read_only with tools=[] stays an empty tool set as well.
+        let config = config_with_agent(
+            "empty-readonly",
+            AgentConfig {
+                tools: Some(Vec::new()),
+                read_only: Some(true),
+                ..Default::default()
+            },
+        );
+        let agents = Arc::new(AgentRegistry::from_config(&config).unwrap());
+        let spawner = make_spawner(config, ToolPolicy::Unrestricted).with_agents(agents);
+        let spec = spawner.resolve_child_spec(&typed_task(Some("empty-readonly"))).unwrap();
+        assert!(tool_names(&spec.tool_policy).is_empty());
+    }
+
+    #[test]
+    fn custom_agent_without_tools_inherits_parent() {
+        let config = config_with_agent(
+            "inherits",
+            AgentConfig {
+                description: Some("Inherits the parent tool policy".to_string()),
+                ..Default::default()
+            },
+        );
+        let agents = Arc::new(AgentRegistry::from_config(&config).unwrap());
+        let parent = ToolPolicy::allow_only(["Read", "Grep", "Write"]);
+        let spawner = make_spawner(config, parent.clone()).with_agents(agents);
+        let spec = spawner.resolve_child_spec(&typed_task(Some("inherits"))).unwrap();
+        assert_eq!(tool_names(&spec.tool_policy), vec!["Grep", "Read", "Write"]);
+        assert_eq!(spec.tool_policy, parent);
+
+        // deny_tools still narrows an inherited policy.
+        let config = config_with_agent(
+            "inherits-denied",
+            AgentConfig {
+                deny_tools: Some(vec!["Write".to_string()]),
+                ..Default::default()
+            },
+        );
+        let agents = Arc::new(AgentRegistry::from_config(&config).unwrap());
+        let spawner = make_spawner(config, ToolPolicy::Unrestricted).with_agents(agents);
+        let spec = spawner
+            .resolve_child_spec(&typed_task(Some("inherits-denied")))
+            .unwrap();
+        assert!(!spec.tool_policy.allows("Write"));
+        assert!(spec.tool_policy.allows("Read"));
+    }
+
+    #[test]
+    fn custom_tools_cannot_widen_parent() {
+        let config = config_with_agent(
+            "fixer",
+            AgentConfig {
+                tools: Some(vec![
+                    "Read".to_string(),
+                    "Write".to_string(),
+                    "Edit".to_string(),
+                    "ExecCommand".to_string(),
+                ]),
+                ..Default::default()
+            },
+        );
+        let agents = Arc::new(AgentRegistry::from_config(&config).unwrap());
+        let spawner = make_spawner(config, ToolPolicy::allow_only(["Read", "Edit"])).with_agents(agents);
+        let spec = spawner.resolve_child_spec(&typed_task(Some("fixer"))).unwrap();
+        assert_eq!(tool_names(&spec.tool_policy), vec!["Edit", "Read"]);
+        assert!(!spec.tool_policy.allows("Write"));
+        assert!(!spec.tool_policy.allows("ExecCommand"));
     }
 }

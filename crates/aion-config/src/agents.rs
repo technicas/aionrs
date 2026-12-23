@@ -36,6 +36,8 @@ pub struct AgentConfig {
     pub max_turns: Option<usize>,
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    /// Optional allow-list within the six-tool sub-agent pool. Omit it to
+    /// inherit the parent policy; an explicit empty list grants no tools.
     #[serde(default)]
     pub tools: Option<Vec<String>>,
     #[serde(default)]
