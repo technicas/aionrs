@@ -16,7 +16,7 @@ use crate::subagent::SubagentConfig;
 pub const BASE_SUBAGENT_TOOLS: &[&str] = &["Read", "Write", "Edit", "ExecCommand", "Grep", "Glob"];
 
 /// Built-in agent names that cannot be redefined through `[agents]`.
-pub const RESERVED_AGENT_NAMES: &[&str] = &["general", "explore", "verifier"];
+pub const RESERVED_AGENT_NAMES: &[&str] = &["general", "explore", "verifier", "fork"];
 
 /// Maximum accepted size of a custom agent `system_prompt` in bytes.
 pub const MAX_AGENT_SYSTEM_PROMPT_BYTES: usize = 8 * 1024;

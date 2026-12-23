@@ -20,10 +20,12 @@ use aion_types::message::TokenUsage;
 use crate::engine::AgentEngine;
 use crate::output::OutputSink;
 use crate::output::null_sink::NullSink;
+use crate::spawn_tool::SpawnTool;
 use crate::subagent::agents::{AgentProfile, AgentRegistry};
 use crate::subagent::approval::{
     DiscardProtocolEmitter, SubagentApprovalChannel, SubagentApprovalHandle, SubagentOriginEmitter,
 };
+use crate::subagent::fork::{ForkSnapshot, fork_denied_tools};
 use crate::tool_policy::ToolPolicy;
 
 // Re-export from aion-types — single source of truth
@@ -119,6 +121,9 @@ impl AgentSpawner {
     /// `Write`/`Edit`/`ExecCommand` out of the registry and out of the policy.
     pub(crate) fn resolve_child_spec(&self, sub: &SubAgentConfig) -> Result<ChildSpec, String> {
         let profile = self.agents.resolve_selection(sub.agent_type.as_deref())?.cloned();
+        if profile.as_ref().is_some_and(|profile| profile.is_fork) {
+            return Err("fork agents require the fork path".to_string());
+        }
         // `None` = inherit the parent policy; `Some` (including an explicit
         // empty list) = strict intersection with the profile allow-list.
         let allow = profile.as_ref().and_then(|profile| profile.tools.as_deref());
@@ -375,6 +380,65 @@ impl AgentSpawner {
         );
         self.attach_child_approval(&approval, &mut engine, &sub_config.name);
         engine.set_tool_policy(child_policy);
+        engine.set_cancel_flag(cancel);
+        engine
+    }
+
+    /// Build a long-lived engine for a context-fork background sub-agent.
+    ///
+    /// Inherits the parent's rendered system prompt, completed history, tool
+    /// set (shared instances, with `ExecCommand` replaced by a no-background
+    /// instance), tool policy and model. Fork-denied tools stay advertised but
+    /// are rejected at execution time by the engine.
+    pub(crate) fn build_fork_engine(
+        &self,
+        sub_config: &SubAgentConfig,
+        snapshot: &ForkSnapshot,
+        cancel: Arc<crate::cancel::CancelFlag>,
+        output: Arc<dyn OutputSink>,
+    ) -> AgentEngine {
+        let mut config = self.base_config.clone();
+        config.system_prompt = Some(snapshot.system_prompt.clone());
+        config.model = snapshot.model.clone();
+        config.max_turns = Some(sub_config.max_turns);
+        config.max_tokens = Some(sub_config.max_tokens);
+        config.session.enabled = false;
+        let approval = self.resolve_child_approval(&sub_config.name);
+        self.apply_child_approval_to_config(&approval, &mut config);
+
+        let mut tools = snapshot.tools.clone();
+        // The parent's ExecCommand instance is bound to the parent background
+        // task manager; replace it with a foreground-only instance that keeps
+        // the same schema/description. If the parent registry has no
+        // ExecCommand, the fork must not gain one either.
+        if tools.get("ExecCommand").is_some() {
+            tools.insert_or_replace(Box::new(ExecCommandTool::new_with_env(
+                self.cwd.clone(),
+                self.runtime_env.clone(),
+            )));
+        }
+        // The shared SpawnTool holds the parent SubagentManager and fork slot.
+        // Replace it with a restricted guard instance: identical definition
+        // (keeps the cached tool prefix intact) but no manager/slot, and every
+        // call fails without touching the parent manager.
+        if tools.get("Spawn").is_some() {
+            let fork_spawner = Arc::new(self.clone_for_spawn());
+            tools.insert_or_replace(Box::new(SpawnTool::new(fork_spawner).fork_restricted()));
+        }
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            self.provider.clone(),
+            config,
+            tools,
+            output,
+            self.cwd.clone(),
+            self.runtime_env.clone(),
+        );
+        engine.set_tool_policy(snapshot.tool_policy.clone());
+        engine.set_fork_denied_tools(fork_denied_tools(
+            self.base_config.tools.exec_command_requires_explicit_approval,
+        ));
+        engine.seed_fork_context(snapshot.messages.clone());
+        self.attach_child_approval(&approval, &mut engine, &sub_config.name);
         engine.set_cancel_flag(cancel);
         engine
     }

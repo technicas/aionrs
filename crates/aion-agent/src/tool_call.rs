@@ -175,6 +175,10 @@ pub(crate) enum ToolCallDenialReason {
     /// The tool needs image input for this call, but the selected model does
     /// not support vision.
     ImageUnsupported,
+    /// Denied by the forked sub-agent execute-time restriction set. The tool
+    /// definition is still advertised (to keep the parent request prefix
+    /// identical), but the call must not run.
+    ForkRestricted,
 }
 
 /// A tool call rejected before execution.
@@ -253,6 +257,16 @@ pub(crate) fn merge_tool_results(
                         "Image input is not supported by the selected model; '{denied_name}' was not run. \
                          Read text files with Read or use another tool for non-image work."
                     )
+                }
+                ToolCallDenialReason::ForkRestricted => {
+                    tracing::warn!(
+                        target: "aion_agent",
+                        event = "agent.tool_call.fork_restricted",
+                        tool_call_id = %id,
+                        tool = %denied_name,
+                        "rejected tool call for forked sub-agent"
+                    );
+                    fork_restricted_message(denied_name)
                 }
             };
 
@@ -435,3 +449,41 @@ impl ToolCallCycleTracker {
 #[cfg(test)]
 #[path = "tool_call_test.rs"]
 mod tool_call_test;
+
+/// Error text returned to a forked sub-agent when it calls a tool outside its
+/// runtime restriction set.
+fn fork_restricted_message(tool_name: &str) -> String {
+    match tool_name {
+        "Spawn" | "ListAgents" | "SendMessage" | "WaitAgent" | "InterruptAgent" | "ResumeAgent" | "CloseAgent" => {
+            format!(
+                "Tool '{tool_name}' is not available to forked sub-agents; forked sub-agents cannot spawn or \
+                 manage other sub-agents. Complete the task directly and return your result."
+            )
+        }
+        "TaskOutput" | "TaskStop" | "BashOutput" | "KillShell" | "ListBackgroundTasks" => {
+            format!(
+                "Tool '{tool_name}' is not available to forked sub-agents; forked sub-agents cannot manage \
+                 background tasks. Complete the task directly and return your result."
+            )
+        }
+        "AskUserQuestion" => {
+            format!(
+                "Tool '{tool_name}' is not available to forked sub-agents; work with the inherited context \
+                 or report what the parent needs to decide."
+            )
+        }
+        "EnterPlanMode" | "ExitPlanMode" => {
+            format!("Tool '{tool_name}' is not available to forked sub-agents; plan mode is disabled for forks.")
+        }
+        "ExecCommand" => {
+            format!(
+                "Tool '{tool_name}' is not available to forked sub-agents in this runtime; do not run shell \
+                 commands and return your result."
+            )
+        }
+        _ => format!(
+            "Tool '{tool_name}' is not available to forked sub-agents; complete the task directly and return \
+             your result."
+        ),
+    }
+}

@@ -1498,4 +1498,39 @@ mod tests {
             "{verification}"
         );
     }
+
+    #[test]
+    fn delegation_guidance_mentions_fork_type() {
+        let result = build_with_policy(&ToolPolicy::Unrestricted);
+        let delegation = result
+            .split("# Delegating to sub-agents")
+            .nth(1)
+            .and_then(|tail| tail.split("# Verifying your work").next())
+            .expect("delegation section");
+        assert!(delegation.contains("\"fork\""), "{delegation}");
+        assert!(
+            delegation.contains("inherits this conversation's context"),
+            "{delegation}"
+        );
+        assert!(delegation.contains("rendered system prompt"), "{delegation}");
+        assert!(delegation.contains("always runs in the background"), "{delegation}");
+        assert!(
+            delegation.contains("cannot spawn or manage other sub-agents or background tasks"),
+            "{delegation}"
+        );
+        assert!(
+            delegation.contains("genuinely needs the existing conversation context"),
+            "{delegation}"
+        );
+    }
+
+    #[test]
+    fn guidance_omits_fork_when_spawn_denied() {
+        let denied = build_with_policy(&ToolPolicy::deny(["Spawn"]));
+        assert!(!denied.contains("# Delegating to sub-agents"));
+        assert!(!denied.contains("subagent_type \"fork\""), "{denied}");
+
+        let allow_without_spawn = build_with_policy(&ToolPolicy::allow_only(["Read", "Grep", "Glob"]));
+        assert!(!allow_without_spawn.contains("subagent_type \"fork\""));
+    }
 }

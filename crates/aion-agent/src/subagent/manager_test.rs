@@ -380,14 +380,14 @@ async fn batch_start_validates_limits_before_creating_entries() {
 
     let error = fx
         .manager
-        .start_background_batch(vec![task("a", "p"), task("b", "p"), task("c", "p")], None)
+        .start_background_batch(vec![task("a", "p"), task("b", "p"), task("c", "p")], None, None)
         .unwrap_err();
     assert_eq!(error, "Too many sub-agents: 3 (max 2)");
     assert!(fx.manager.list(true).is_empty(), "failed batch must not create entries");
 
     let started = fx
         .manager
-        .start_background_batch(vec![task("a", "p"), task("b", "p")], None)
+        .start_background_batch(vec![task("a", "p"), task("b", "p")], None, None)
         .unwrap();
     assert_eq!(started.len(), 2);
     wait_for_requests(&fx.provider, 2).await;
@@ -1177,7 +1177,7 @@ async fn background_batch_rejects_unknown_type_without_starting_any() {
 
     let error = fx
         .manager
-        .start_background_batch(vec![typed, unknown], None)
+        .start_background_batch(vec![typed, unknown], None, None)
         .unwrap_err();
     assert!(error.contains("Unknown subagent_type 'researcher'"), "{error}");
     assert!(
@@ -1240,4 +1240,432 @@ async fn entry_and_snapshot_keep_agent_type() {
     assert_eq!(waited[0].agent_type.as_deref(), Some("explore"));
 
     fx.manager.close_all_and_wait().await;
+}
+
+#[cfg(test)]
+mod fork_manager_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+
+    use aion_config::compat::ProviderCompat;
+    use aion_protocol::events::{SubagentStatus, ToolCategory};
+    use aion_tools::Tool;
+    use aion_tools::background::BackgroundTaskManager;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::message::{ContentBlock, Message, Role};
+    use aion_types::tool::ToolResult;
+
+    use super::*;
+    use crate::subagent::fork::{FORK_PREAMBLE, ForkSnapshot};
+    use crate::subagent::test_support::{Script, fixture, task, test_config, wait_for_requests};
+    use crate::task_tools::{TaskOutputTool, TaskStopTool};
+    use crate::tool_policy::ToolPolicy;
+
+    struct StubTool {
+        name: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for StubTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "stub tool"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            true
+        }
+
+        async fn execute(&self, _input: Value) -> ToolResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ToolResult {
+                content: format!("{} ok", self.name),
+                is_error: false,
+            }
+        }
+
+        fn category(&self) -> ToolCategory {
+            ToolCategory::Info
+        }
+    }
+
+    fn stub(name: &'static str) -> (Box<StubTool>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Box::new(StubTool {
+                name,
+                calls: Arc::clone(&calls),
+            }),
+            calls,
+        )
+    }
+
+    fn fork_config(name: &str) -> SubAgentConfig {
+        let mut config = task(name, "do fork work");
+        config.agent_type = Some("fork".to_string());
+        config.max_turns = 20;
+        config
+    }
+
+    fn inherited_history() -> Vec<Message> {
+        vec![Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "inherited unique marker".to_string(),
+            }],
+        )]
+    }
+
+    fn fork_snapshot(tools: ToolRegistry, messages: Vec<Message>) -> Arc<ForkSnapshot> {
+        Arc::new(ForkSnapshot {
+            system_prompt: "PARENT SYSTEM PROMPT".to_string(),
+            messages,
+            model: "parent-model".to_string(),
+            tool_policy: ToolPolicy::Unrestricted,
+            tools,
+            max_tokens: Some(4096),
+            thinking: None,
+            compat: ProviderCompat::anthropic_defaults(),
+            parent_context_usage: 42,
+        })
+    }
+
+    #[test]
+    fn start_background_batch_fork_requires_context() {
+        let fx = fixture(vec![], test_config());
+        let error = fx
+            .manager
+            .start_background_batch(vec![task("plain", "p"), fork_config("forker")], None, None)
+            .unwrap_err();
+        assert_eq!(error, "Fork sub-agents require a parent context snapshot");
+        assert!(
+            fx.manager.list(true).is_empty(),
+            "no entry may start for a rejected batch"
+        );
+        assert_eq!(fx.provider.request_count(), 0);
+
+        let error = fx.manager.start_background(fork_config("forker"), None).unwrap_err();
+        assert_eq!(error, "Fork sub-agents require a parent context snapshot");
+    }
+
+    #[tokio::test]
+    async fn fork_entry_snapshot_has_agent_type_fork_and_parent_call_id() {
+        let fx = fixture(vec![Script::Text("fork result".to_string())], test_config());
+        let snapshot = fork_snapshot(ToolRegistry::new(), inherited_history());
+        let snapshots = fx
+            .manager
+            .start_background_batch(
+                vec![fork_config("forker")],
+                Some("call_parent_1".to_string()),
+                Some(snapshot),
+            )
+            .unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].agent_type.as_deref(), Some("fork"));
+        assert_eq!(snapshots[0].name, "forker");
+
+        let waited = fx
+            .manager
+            .wait(Some(vec![snapshots[0].id.clone()]), false, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(waited[0].agent_type.as_deref(), Some("fork"));
+        assert_eq!(waited[0].status, SubagentStatus::Completed);
+        assert_eq!(waited[0].result_text.as_deref(), Some("fork result"));
+
+        let updates = fx.sink.updates();
+        assert!(
+            updates.iter().any(|update| update.subagent_id == snapshots[0].id
+                && update.parent_call_id.as_deref() == Some("call_parent_1")),
+            "parent call id must be recorded on fork entries"
+        );
+        fx.manager.close_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn fork_child_cannot_spawn_or_manage() {
+        let mut config = test_config();
+        config.max_tool_call_failure_turns = Some(20);
+        let fx = fixture(
+            vec![
+                Script::ToolUse {
+                    id: "c_spawn".to_string(),
+                    name: "Spawn".to_string(),
+                    input: json!({}),
+                },
+                Script::ToolUse {
+                    id: "c_list".to_string(),
+                    name: "ListAgents".to_string(),
+                    input: json!({}),
+                },
+                Script::ToolUse {
+                    id: "c_send".to_string(),
+                    name: "SendMessage".to_string(),
+                    input: json!({}),
+                },
+                Script::ToolUse {
+                    id: "c_stop".to_string(),
+                    name: "TaskStop".to_string(),
+                    input: json!({}),
+                },
+                Script::ToolUse {
+                    id: "c_ask".to_string(),
+                    name: "AskUserQuestion".to_string(),
+                    input: json!({}),
+                },
+                Script::ToolUse {
+                    id: "c_plan".to_string(),
+                    name: "EnterPlanMode".to_string(),
+                    input: json!({}),
+                },
+                Script::Text("done".to_string()),
+            ],
+            config,
+        );
+        let mut tools = ToolRegistry::new();
+        let mut counters = Vec::new();
+        for name in [
+            "Spawn",
+            "ListAgents",
+            "SendMessage",
+            "TaskStop",
+            "AskUserQuestion",
+            "EnterPlanMode",
+        ] {
+            let (tool, calls) = stub(name);
+            tools.register(tool);
+            counters.push((name, calls));
+        }
+        let snapshot = fork_snapshot(tools, inherited_history());
+        let snapshots = fx
+            .manager
+            .start_background_batch(vec![fork_config("forker")], None, Some(snapshot))
+            .unwrap();
+        let waited = fx
+            .manager
+            .wait(Some(vec![snapshots[0].id.clone()]), false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(waited[0].status, SubagentStatus::Completed);
+        assert_eq!(waited[0].result_text.as_deref(), Some("done"));
+        for (name, counter) in &counters {
+            assert_eq!(counter.load(Ordering::SeqCst), 0, "{name} must not execute in a fork");
+        }
+        assert_eq!(fx.manager.list(true).len(), 1, "a fork cannot spawn another sub-agent");
+        let text = fx
+            .provider
+            .requests()
+            .last()
+            .map(|request| request.all_text())
+            .unwrap_or_default();
+        assert!(text.contains("not available to forked sub-agents"), "{text}");
+        fx.manager.close_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn fork_child_allowed_work_tools_execute() {
+        let fx = fixture(
+            vec![
+                Script::ToolUse {
+                    id: "c_edit".to_string(),
+                    name: "Edit".to_string(),
+                    input: json!({}),
+                },
+                Script::ToolUse {
+                    id: "c_write".to_string(),
+                    name: "Write".to_string(),
+                    input: json!({}),
+                },
+                Script::Text("work done".to_string()),
+            ],
+            test_config(),
+        );
+        let mut tools = ToolRegistry::new();
+        let (edit, edit_calls) = stub("Edit");
+        let (write, write_calls) = stub("Write");
+        tools.register(edit);
+        tools.register(write);
+        let snapshot = fork_snapshot(tools, inherited_history());
+        let snapshots = fx
+            .manager
+            .start_background_batch(vec![fork_config("forker")], None, Some(snapshot))
+            .unwrap();
+        let waited = fx
+            .manager
+            .wait(Some(vec![snapshots[0].id.clone()]), false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(waited[0].status, SubagentStatus::Completed);
+        assert_eq!(waited[0].result_text.as_deref(), Some("work done"));
+        assert_eq!(edit_calls.load(Ordering::SeqCst), 1, "Edit executes in a fork");
+        assert_eq!(write_calls.load(Ordering::SeqCst), 1, "Write executes in a fork");
+        fx.manager.close_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn fork_send_message_and_resume_keep_inherited_history() {
+        let fx = fixture(
+            vec![
+                Script::Block,
+                Script::Text("resumed".to_string()),
+                Script::Text("again".to_string()),
+            ],
+            test_config(),
+        );
+        let snapshot = fork_snapshot(ToolRegistry::new(), inherited_history());
+        let snapshots = fx
+            .manager
+            .start_background_batch(vec![fork_config("forker")], None, Some(snapshot))
+            .unwrap();
+        let id = snapshots[0].id.clone();
+        wait_for_requests(&fx.provider, 1).await;
+        let first = fx.provider.requests()[0].all_text();
+        assert!(first.contains("inherited unique marker"), "{first}");
+        assert!(first.contains(FORK_PREAMBLE), "{first}");
+
+        assert_eq!(fx.manager.interrupt(&id).await.unwrap(), InterruptOutcome::Interrupted);
+        assert_eq!(
+            fx.manager.send_message(&id, "continue work").unwrap(),
+            SendOutcome::Resumed
+        );
+        wait_for_requests(&fx.provider, 2).await;
+        let second = fx.provider.requests()[1].all_text();
+        assert!(second.contains("inherited unique marker"), "{second}");
+        assert!(second.contains("continue work"), "{second}");
+        let waited = fx
+            .manager
+            .wait(Some(vec![id.clone()]), false, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(waited[0].agent_type.as_deref(), Some("fork"));
+        assert_eq!(waited[0].result_text.as_deref(), Some("resumed"));
+
+        assert_eq!(fx.manager.resume(&id, None).unwrap(), ResumeOutcome::Resumed);
+        wait_for_requests(&fx.provider, 3).await;
+        let third = fx.provider.requests()[2].all_text();
+        assert!(third.contains("inherited unique marker"), "{third}");
+        let waited = fx
+            .manager
+            .wait(Some(vec![id.clone()]), false, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(waited[0].agent_type.as_deref(), Some("fork"));
+        fx.manager.close_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn fork_task_output_and_stop_work() {
+        let fx = fixture(
+            vec![Script::Text("fork output result".to_string()), Script::Block],
+            test_config(),
+        );
+        let bg = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let output = TaskOutputTool::new(Arc::clone(&bg), Arc::clone(&fx.manager));
+        let stop = TaskStopTool::new(bg, Arc::clone(&fx.manager));
+
+        let snapshot = fork_snapshot(ToolRegistry::new(), inherited_history());
+        let first = fx
+            .manager
+            .start_background_batch(vec![fork_config("forker")], None, Some(snapshot.clone()))
+            .unwrap();
+        let read = output.execute(json!({"task_id": first[0].id, "wait_ms": 3000})).await;
+        assert!(!read.is_error, "{}", read.content);
+        assert!(
+            read.content.starts_with(&format!(
+                "Task ID: {}\nType: subagent\nName: forker\nAgent: fork\nStatus: completed\n",
+                first[0].id
+            )),
+            "{}",
+            read.content
+        );
+        assert!(read.content.contains("Result:\nfork output result"), "{}", read.content);
+
+        let second = fx
+            .manager
+            .start_background_batch(vec![fork_config("forker-2")], None, Some(snapshot))
+            .unwrap();
+        wait_for_requests(&fx.provider, 2).await;
+        let stopped = stop.execute(json!({"task_id": second[0].id})).await;
+        assert!(!stopped.is_error, "{}", stopped.content);
+        assert_eq!(stopped.content, "interrupted");
+        fx.manager.close_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn fork_counts_against_parallel_and_total_limits() {
+        let mut parallel_config = test_config();
+        parallel_config.subagent.max_parallel = 2;
+        let fx = fixture(vec![Script::Block, Script::Block, Script::Block], parallel_config);
+        let snapshot = fork_snapshot(ToolRegistry::new(), inherited_history());
+        let first = fx
+            .manager
+            .start_background_batch(vec![fork_config("forker")], None, Some(snapshot.clone()))
+            .unwrap();
+        let error = fx
+            .manager
+            .start_background_batch(vec![fork_config("a"), fork_config("b")], None, Some(snapshot.clone()))
+            .unwrap_err();
+        assert_eq!(error, "Too many sub-agents: 3 (max 2)");
+        assert_eq!(fx.manager.list(false).len(), 1);
+        fx.manager.close(&first[0].id).await.unwrap();
+        fx.manager.close_all_and_wait().await;
+
+        let mut total_config = test_config();
+        total_config.subagent.max_total = 1;
+        let fx = fixture(vec![Script::Text("done".to_string())], total_config);
+        let snapshot = fork_snapshot(ToolRegistry::new(), inherited_history());
+        let first = fx
+            .manager
+            .start_background_batch(vec![fork_config("forker")], None, Some(snapshot.clone()))
+            .unwrap();
+        fx.manager
+            .wait(Some(vec![first[0].id.clone()]), false, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let error = fx
+            .manager
+            .start_background_batch(vec![fork_config("second")], None, Some(snapshot))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "Too many retained sub-agents: 2 (max_total 1); close unused sub-agents with CloseAgent"
+        );
+        fx.manager.close_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn fork_close_emits_update_and_cancels() {
+        let fx = fixture(vec![Script::Block], test_config());
+        let snapshot = fork_snapshot(ToolRegistry::new(), inherited_history());
+        let snapshots = fx
+            .manager
+            .start_background_batch(vec![fork_config("forker")], None, Some(snapshot))
+            .unwrap();
+        let id = snapshots[0].id.clone();
+        wait_for_requests(&fx.provider, 1).await;
+        fx.manager.close(&id).await.unwrap();
+        let closed = fx.manager.list(true);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].status, SubagentStatus::Closed);
+        assert_eq!(closed[0].agent_type.as_deref(), Some("fork"));
+        assert!(
+            fx.sink
+                .updates()
+                .iter()
+                .any(|update| update.subagent_id == id && update.status == SubagentStatus::Closed),
+            "closing a fork must emit a closed update"
+        );
+    }
 }

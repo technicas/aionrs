@@ -13,9 +13,14 @@ use aion_config::subagent::SubagentLimits;
 
 use crate::spawner::SubAgentConfig;
 
+use super::fork::FORK_DEFAULT_MAX_TURNS;
+
 pub const AGENT_TYPE_GENERAL: &str = "general";
 pub const AGENT_TYPE_EXPLORE: &str = "explore";
 pub const AGENT_TYPE_VERIFIER: &str = "verifier";
+/// Context-fork sub-agent type; handled by the fork path, not by the
+/// six-tool child setup.
+pub const AGENT_TYPE_FORK: &str = "fork";
 
 /// Tools permanently denied to read-only agents.
 pub const READ_ONLY_DENIED_TOOLS: &[&str] = &["Write", "Edit", "ExecCommand"];
@@ -71,6 +76,9 @@ pub struct AgentProfile {
     pub memory: MemoryScope,
     /// Role section appended to the child system prompt, if any.
     pub prompt_section: Option<String>,
+    /// True for the context-fork type, which inherits the parent engine
+    /// instead of using the six-tool child setup.
+    pub is_fork: bool,
 }
 
 impl AgentProfile {
@@ -126,6 +134,24 @@ impl AgentRegistry {
                     max_output_tokens: None,
                     memory: MemoryScope::None,
                     prompt_section: None,
+                    is_fork: false,
+                },
+            ),
+            (
+                AGENT_TYPE_FORK.to_string(),
+                AgentProfile {
+                    name: AGENT_TYPE_FORK.to_string(),
+                    description: "Forked background sub-agent (inherits the parent context, prompt, tools and model)."
+                        .to_string(),
+                    read_only: false,
+                    tools: None,
+                    deny_tools: Vec::new(),
+                    model: None,
+                    max_turns: Some(FORK_DEFAULT_MAX_TURNS),
+                    max_output_tokens: None,
+                    memory: MemoryScope::None,
+                    prompt_section: None,
+                    is_fork: true,
                 },
             ),
         ]);
@@ -135,6 +161,7 @@ impl AgentRegistry {
                 AGENT_TYPE_EXPLORE.to_string(),
                 AGENT_TYPE_VERIFIER.to_string(),
                 AGENT_TYPE_GENERAL.to_string(),
+                AGENT_TYPE_FORK.to_string(),
             ],
         }
     }
@@ -205,6 +232,7 @@ fn builtin_read_only(name: &str, prompt: &str) -> AgentProfile {
         max_output_tokens: None,
         memory: MemoryScope::None,
         prompt_section: Some(prompt.to_string()),
+        is_fork: false,
     }
 }
 
@@ -251,6 +279,7 @@ fn profile_from_config(name: &str, config: &AgentConfig) -> AgentProfile {
         max_output_tokens: config.max_output_tokens,
         memory: MemoryScope::None,
         prompt_section,
+        is_fork: false,
     }
 }
 

@@ -1,9 +1,19 @@
+use std::sync::Arc;
+
 use aion_types::tool::ToolDef;
 
 use crate::Tool;
 
+/// Registry of tools available to an engine.
+///
+/// Tools are stored behind `Arc` so a registry can be cloned cheaply: a clone
+/// shares the same tool instances, while `insert_or_replace` on the clone
+/// only swaps the clone's slot. Forked sub-agents rely on this to expose the
+/// parent's exact tool definitions while replacing individual instances (for
+/// example `ExecCommand` without background support).
+#[derive(Clone)]
 pub struct ToolRegistry {
-    tools: Vec<Box<dyn Tool>>,
+    tools: Vec<Arc<dyn Tool>>,
 }
 
 impl Default for ToolRegistry {
@@ -17,7 +27,7 @@ impl ToolRegistry {
     }
 
     pub fn register(&mut self, tool: Box<dyn Tool>) {
-        self.tools.push(tool);
+        self.tools.push(Arc::from(tool));
     }
 
     /// Register `tool`, replacing an existing tool with the same name.
@@ -25,6 +35,7 @@ impl ToolRegistry {
     /// Used to refresh catalog-backed tools (for example `ToolSearch` and the
     /// MCP resource tools) when dynamic servers add tools at runtime.
     pub fn insert_or_replace(&mut self, tool: Box<dyn Tool>) {
+        let tool: Arc<dyn Tool> = Arc::from(tool);
         if let Some(slot) = self.tools.iter_mut().find(|existing| existing.name() == tool.name()) {
             *slot = tool;
         } else {

@@ -74,6 +74,8 @@ mod tests_set_config {
             protocol_writer: None,
             cancel_flag: None,
             subagent_notifier: None,
+            fork_snapshot_slot: None,
+            fork_denied_tools: Default::default(),
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: super::CompactState::new(),
             context_state: Default::default(),
@@ -459,6 +461,8 @@ mod tests_phase6 {
             protocol_writer: None,
             cancel_flag: None,
             subagent_notifier: None,
+            fork_snapshot_slot: None,
+            fork_denied_tools: Default::default(),
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: super::CompactState::new(),
             context_state: Default::default(),
@@ -754,6 +758,8 @@ mod tests_compact {
             protocol_writer: None,
             cancel_flag: None,
             subagent_notifier: None,
+            fork_snapshot_slot: None,
+            fork_denied_tools: Default::default(),
             compact_config,
             compact_state,
             context_state: Default::default(),
@@ -1847,6 +1853,8 @@ mod tests_plan_mode {
             protocol_writer: None,
             cancel_flag: None,
             subagent_notifier: None,
+            fork_snapshot_slot: None,
+            fork_denied_tools: Default::default(),
             compact_config: aion_config::compact::CompactConfig::default(),
             compact_state: CompactState::new(),
             context_state: Default::default(),
@@ -2076,6 +2084,8 @@ mod tests_handle_command {
             protocol_writer: None,
             cancel_flag: None,
             subagent_notifier: None,
+            fork_snapshot_slot: None,
+            fork_denied_tools: Default::default(),
             compact_config: CompactConfig::default(),
             compact_state: CompactState::new(),
             context_state: Default::default(),
@@ -3127,6 +3137,8 @@ mod tests_tool_policy_enforcement {
             protocol_writer: None,
             cancel_flag: None,
             subagent_notifier: None,
+            fork_snapshot_slot: None,
+            fork_denied_tools: Default::default(),
             compact_config: Default::default(),
             compact_state: CompactState::new(),
             context_state: Default::default(),
@@ -4955,5 +4967,552 @@ mod subagent_notification_tests {
         );
         assert!(elapsed < Duration::from_secs(3), "engine took {elapsed:?} to stop");
         let _ = manager.kill(&task.id).await;
+    }
+}
+
+#[cfg(test)]
+mod fork_engine_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, RwLock};
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    use aion_config::config::{CliArgs, Config};
+    use aion_protocol::events::ToolCategory;
+    use aion_providers::{LlmProvider, ProviderError};
+    use aion_tools::Tool;
+    use aion_tools::background::BackgroundTaskManager;
+    use aion_tools::exec_command::ExecCommandTool;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::llm::{LlmEvent, LlmRequest};
+    use aion_types::message::{ContentBlock, Message, Role, StopReason};
+    use aion_types::tool::ToolResult;
+
+    use super::super::AgentEngine;
+    use crate::cancel::CancelFlag;
+    use crate::output::null_sink::NullSink;
+    use crate::spawn_tool::SpawnTool;
+    use crate::spawner::{AgentSpawner, SubAgentConfig};
+    use crate::subagent::fork::{FORK_PREAMBLE, ForkSnapshot, fork_denied_tools};
+    use crate::tool_policy::ToolPolicy;
+    use crate::turn::TurnKind;
+
+    struct StubTool {
+        name: &'static str,
+        description: &'static str,
+        deferred: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for StubTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            self.description
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "properties": {"x": {"type": "string"}}})
+        }
+
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            true
+        }
+
+        async fn execute(&self, _input: Value) -> ToolResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ToolResult {
+                content: format!("{} ok", self.name),
+                is_error: false,
+            }
+        }
+
+        fn category(&self) -> ToolCategory {
+            ToolCategory::Info
+        }
+
+        fn is_deferred(&self) -> bool {
+            self.deferred
+        }
+    }
+
+    fn stub(name: &'static str, description: &'static str, deferred: bool) -> (Box<StubTool>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Box::new(StubTool {
+                name,
+                description,
+                deferred,
+                calls: Arc::clone(&calls),
+            }),
+            calls,
+        )
+    }
+
+    struct CapturingProvider {
+        requests: Mutex<Vec<LlmRequest>>,
+    }
+
+    impl CapturingProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<LlmRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for CapturingProvider {
+        async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let (tx, rx) = mpsc::channel(4);
+            tx.try_send(LlmEvent::TextDelta("ok".to_string())).unwrap();
+            tx.try_send(LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: Default::default(),
+            })
+            .unwrap();
+            Ok(rx)
+        }
+    }
+
+    fn test_config() -> Config {
+        let mut config = Config::resolve(&CliArgs {
+            provider: Some("anthropic".to_string()),
+            api_key: Some("sk-test".to_string()),
+            base_url: None,
+            model: Some("parent-model".to_string()),
+            max_tokens: Some(4096),
+            thinking: None,
+            thinking_budget: None,
+            max_turns: Some(10),
+            max_tool_call_malformed_turns: Some(3),
+            max_tool_call_failure_turns: Some(3),
+            system_prompt: Some("PARENT SYSTEM PROMPT".to_string()),
+            profile: None,
+            auto_approve: true,
+            project_dir: None,
+        })
+        .expect("config");
+        config.session.enabled = false;
+        config.tools.auto_approve = true;
+        config
+    }
+
+    fn build_engine(
+        provider: Arc<dyn LlmProvider>,
+        config: Config,
+        tools: ToolRegistry,
+        workspace: &std::path::Path,
+    ) -> AgentEngine {
+        AgentEngine::new_with_provider_and_env(
+            provider,
+            config,
+            tools,
+            Arc::new(NullSink),
+            workspace.to_path_buf(),
+            Vec::new(),
+        )
+    }
+
+    fn real_parent_tools(workspace: &std::path::Path) -> ToolRegistry {
+        let mut tools = ToolRegistry::new();
+        tools.register(stub("Read", "read a file", false).0);
+        let spawner = AgentSpawner::new(
+            CapturingProvider::new(),
+            test_config(),
+            workspace.to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        tools.register(Box::new(SpawnTool::new(Arc::new(spawner))));
+        tools.register(stub("ListAgents", "list sub-agents", true).0);
+        tools.register(Box::new(ExecCommandTool::new_with_background_tasks(
+            workspace.to_path_buf(),
+            Vec::new(),
+            Arc::new(BackgroundTaskManager::with_temp_dir()),
+        )));
+        tools
+    }
+
+    fn fork_task() -> SubAgentConfig {
+        SubAgentConfig {
+            name: "forker".to_string(),
+            prompt: "do fork work".to_string(),
+            max_turns: 5,
+            max_tokens: 1024,
+            system_prompt: None,
+            agent_type: Some("fork".to_string()),
+        }
+    }
+
+    fn def_signature(defs: &[aion_types::tool::ToolDef]) -> Vec<(String, String, String, bool)> {
+        defs.iter()
+            .map(|def| {
+                (
+                    def.name.clone(),
+                    def.description.clone(),
+                    serde_json::to_string(&def.input_schema).unwrap(),
+                    def.deferred,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn publish_fork_snapshot_sets_system_model_policy_tools_and_stripped_messages() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (read, _) = stub("Read", "read a file", false);
+        let mut tools = ToolRegistry::new();
+        tools.register(read);
+        let provider = CapturingProvider::new();
+        let mut engine = build_engine(provider, test_config(), tools, workspace.path());
+        engine.set_tool_policy(ToolPolicy::deny(["Spawn"]));
+        engine.messages = vec![
+            Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "parent question".to_string(),
+                }],
+            ),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "call_spawn".to_string(),
+                    name: "Spawn".to_string(),
+                    input: json!({}),
+                    extra: None,
+                }],
+            ),
+        ];
+        engine.refresh_local_context_estimate();
+        let parent_usage = engine.context_state.context_usage;
+        let slot: Arc<RwLock<Option<ForkSnapshot>>> = Arc::new(RwLock::new(None));
+        engine.set_fork_snapshot_slot(Arc::clone(&slot));
+        engine.publish_fork_snapshot();
+
+        let snapshot = slot.read().unwrap().clone().expect("snapshot published");
+        assert_eq!(snapshot.system_prompt, "PARENT SYSTEM PROMPT");
+        assert_eq!(snapshot.model, "parent-model");
+        assert_eq!(snapshot.tool_policy, ToolPolicy::deny(["Spawn"]));
+        assert_eq!(snapshot.tools.tool_names(), vec!["Read"]);
+        assert_eq!(
+            snapshot.messages.len(),
+            1,
+            "trailing assistant tool-use batch is stripped"
+        );
+        assert_eq!(snapshot.messages[0].role, Role::User);
+        assert_eq!(snapshot.max_tokens, Some(4096));
+        assert_eq!(snapshot.parent_context_usage, parent_usage);
+        assert!(snapshot.parent_context_usage > 0);
+    }
+
+    #[test]
+    fn publish_fork_snapshot_is_noop_without_slot() {
+        let workspace = tempfile::tempdir().unwrap();
+        let provider = CapturingProvider::new();
+        let mut engine = build_engine(provider, test_config(), ToolRegistry::new(), workspace.path());
+        engine.messages = vec![Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "hello".to_string(),
+            }],
+        )];
+        assert!(engine.fork_snapshot_slot.is_none());
+        engine.publish_fork_snapshot();
+        assert_eq!(engine.messages.len(), 1, "publishing does not mutate engine state");
+    }
+
+    #[tokio::test]
+    async fn fork_denied_tool_returns_fork_restricted_error_without_execution() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        let mut counters = Vec::new();
+        for name in [
+            "Spawn",
+            "ListAgents",
+            "TaskStop",
+            "AskUserQuestion",
+            "EnterPlanMode",
+            "BashOutput",
+        ] {
+            let (tool, calls) = stub(name, "stub", false);
+            tools.register(tool);
+            counters.push((name, calls));
+        }
+        let (read, read_calls) = stub("Read", "read a file", false);
+        tools.register(read);
+        let provider = CapturingProvider::new();
+        let mut engine = build_engine(provider, test_config(), tools, workspace.path());
+        engine.set_fork_denied_tools(fork_denied_tools(false));
+
+        let calls: Vec<ContentBlock> = [
+            "Spawn",
+            "ListAgents",
+            "TaskStop",
+            "AskUserQuestion",
+            "EnterPlanMode",
+            "BashOutput",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| ContentBlock::ToolUse {
+            id: format!("call_{index}"),
+            name: (*name).to_string(),
+            input: json!({}),
+            extra: None,
+        })
+        .chain(std::iter::once(ContentBlock::ToolUse {
+            id: "call_read".to_string(),
+            name: "Read".to_string(),
+            input: json!({"file_path": "x"}),
+            extra: None,
+        }))
+        .collect();
+
+        let output = engine.execute_tool_round(&calls).await.unwrap();
+        assert_eq!(output.tool_results.len(), 7);
+        for (index, (name, counter)) in counters.iter().enumerate() {
+            let ContentBlock::ToolResult { content, is_error, .. } = &output.tool_results[index] else {
+                panic!("expected tool result for {name}");
+            };
+            assert!(*is_error, "{name} must be rejected");
+            assert!(
+                content.contains("not available to forked sub-agents"),
+                "{name}: {content}"
+            );
+            assert_eq!(counter.load(Ordering::SeqCst), 0, "{name} must not execute");
+        }
+        let ContentBlock::ToolResult { content, is_error, .. } = &output.tool_results[6] else {
+            panic!("expected Read result");
+        };
+        assert!(!*is_error, "allowed tools still execute: {content}");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fork_tool_definitions_match_parent_normal_defs() {
+        let workspace = tempfile::tempdir().unwrap();
+        let provider = CapturingProvider::new();
+        let mut parent = build_engine(
+            provider.clone(),
+            test_config(),
+            real_parent_tools(workspace.path()),
+            workspace.path(),
+        );
+        parent.set_tool_policy(ToolPolicy::Unrestricted);
+        let slot: Arc<RwLock<Option<ForkSnapshot>>> = Arc::new(RwLock::new(None));
+        parent.set_fork_snapshot_slot(Arc::clone(&slot));
+        parent.publish_fork_snapshot();
+        let snapshot = slot.read().unwrap().clone().unwrap();
+
+        let spawner = AgentSpawner::new(
+            provider,
+            test_config(),
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        let fork = spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        let parent_defs = parent.tool_definitions_for_turn(TurnKind::Normal);
+        let fork_defs = fork.tool_definitions_for_turn(TurnKind::Normal);
+        assert_eq!(
+            def_signature(&parent_defs),
+            def_signature(&fork_defs),
+            "fork tool definitions must equal the parent request definitions"
+        );
+        assert!(
+            fork_defs.iter().any(|def| def.name == "Spawn" && def.deferred),
+            "fork-denied tools stay advertised with identical definitions"
+        );
+    }
+
+    #[test]
+    fn seed_fork_context_sets_estimate_and_compact_watermark() {
+        let workspace = tempfile::tempdir().unwrap();
+        let provider = CapturingProvider::new();
+        let mut engine = build_engine(provider, test_config(), ToolRegistry::new(), workspace.path());
+        let history = vec![
+            Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "inherited question".to_string(),
+                }],
+            ),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::Text {
+                    text: "inherited answer".to_string(),
+                }],
+            ),
+        ];
+        engine.seed_fork_context(history);
+        assert_eq!(engine.messages.len(), 2);
+        assert!(
+            engine.context_state.context_usage > 0,
+            "seeded context must be estimated"
+        );
+        assert_eq!(
+            engine.compact_state.last_input_tokens, engine.context_state.context_usage,
+            "compact watermark tracks the seeded estimate"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_first_request_matches_parent_system_tools_and_history_prefix() {
+        let workspace = tempfile::tempdir().unwrap();
+        let provider = CapturingProvider::new();
+        let mut parent = build_engine(
+            provider.clone(),
+            test_config(),
+            real_parent_tools(workspace.path()),
+            workspace.path(),
+        );
+        parent.set_tool_policy(ToolPolicy::Unrestricted);
+        let slot: Arc<RwLock<Option<ForkSnapshot>>> = Arc::new(RwLock::new(None));
+        parent.set_fork_snapshot_slot(Arc::clone(&slot));
+        parent.run("hello parent", "parent-msg").await.unwrap();
+        // Publishing happens at tool-round start in real runs; for this direct
+        // run we publish the snapshot after the completed turn.
+        parent.publish_fork_snapshot();
+        let snapshot = slot.read().unwrap().clone().unwrap();
+        let parent_request = provider.requests().last().expect("parent request").clone();
+
+        let fork_provider = CapturingProvider::new();
+        let spawner = AgentSpawner::new(
+            fork_provider.clone(),
+            test_config(),
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        let mut fork_engine =
+            spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        let first_message = snapshot.first_user_message("do fork work");
+        fork_engine.run(&first_message, "fork-msg").await.unwrap();
+        let fork_request = &fork_provider.requests()[0];
+
+        assert_eq!(fork_request.model, parent_request.model);
+        assert_eq!(fork_request.system, parent_request.system);
+        assert_eq!(
+            def_signature(&fork_request.tools),
+            def_signature(&parent_request.tools),
+            "tools must match the parent request byte-for-byte"
+        );
+        let parent_messages: Vec<Value> = parent_request
+            .messages
+            .iter()
+            .map(|message| serde_json::to_value(message).unwrap())
+            .collect();
+        let fork_prefix: Vec<Value> = fork_request.messages[..parent_messages.len()]
+            .iter()
+            .map(|message| serde_json::to_value(message).unwrap())
+            .collect();
+        assert_eq!(
+            fork_prefix, parent_messages,
+            "fork history must start with the parent prefix"
+        );
+        let last_text = fork_request
+            .messages
+            .last()
+            .and_then(|message| {
+                message.content.iter().find_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .expect("fork task text");
+        assert!(last_text.starts_with(FORK_PREAMBLE), "{last_text}");
+        assert!(last_text.ends_with("do fork work"), "{last_text}");
+    }
+
+    #[tokio::test]
+    async fn fork_exec_command_instance_has_no_background() {
+        let workspace = tempfile::tempdir().unwrap();
+        let provider = CapturingProvider::new();
+        let mut parent = build_engine(
+            provider,
+            test_config(),
+            real_parent_tools(workspace.path()),
+            workspace.path(),
+        );
+        parent.set_tool_policy(ToolPolicy::Unrestricted);
+        let slot: Arc<RwLock<Option<ForkSnapshot>>> = Arc::new(RwLock::new(None));
+        parent.set_fork_snapshot_slot(Arc::clone(&slot));
+        parent.publish_fork_snapshot();
+        let snapshot = slot.read().unwrap().clone().unwrap();
+
+        let spawner = AgentSpawner::new(
+            CapturingProvider::new(),
+            test_config(),
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        let fork = spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        let parent_tool = parent.tools.get("ExecCommand").expect("parent exec");
+        let fork_tool = fork.tools.get("ExecCommand").expect("fork exec");
+        assert_eq!(fork_tool.description(), parent_tool.description());
+        assert_eq!(fork_tool.input_schema(), parent_tool.input_schema());
+
+        let result = fork_tool
+            .execute(json!({"cmd": "echo hi", "run_in_background": true}))
+            .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result
+                .content
+                .contains("Background execution is not available in this session"),
+            "{}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_spawn_guard_tool_rejects_without_parent_manager() {
+        let workspace = tempfile::tempdir().unwrap();
+        let parent_provider = CapturingProvider::new();
+        let mut parent = build_engine(
+            parent_provider,
+            test_config(),
+            real_parent_tools(workspace.path()),
+            workspace.path(),
+        );
+        parent.set_tool_policy(ToolPolicy::Unrestricted);
+        let slot: Arc<RwLock<Option<ForkSnapshot>>> = Arc::new(RwLock::new(None));
+        parent.set_fork_snapshot_slot(Arc::clone(&slot));
+        parent.publish_fork_snapshot();
+        let snapshot = slot.read().unwrap().clone().unwrap();
+
+        let spawner = AgentSpawner::new(
+            CapturingProvider::new(),
+            test_config(),
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        let fork = spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        let parent_spawn = parent.tools.get("Spawn").expect("parent Spawn");
+        let fork_spawn = fork.tools.get("Spawn").expect("fork Spawn guard");
+        assert_eq!(
+            fork_spawn.description(),
+            parent_spawn.description(),
+            "guard Spawn keeps the parent definition for cache parity"
+        );
+        assert_eq!(fork_spawn.input_schema(), parent_spawn.input_schema());
+
+        let result = fork_spawn
+            .execute(json!({"tasks": [{"name": "child", "prompt": "p"}]}))
+            .await;
+        assert!(result.is_error, "guard Spawn must reject calls: {}", result.content);
+        assert!(
+            result.content.contains("not available to forked sub-agents"),
+            "{}",
+            result.content
+        );
     }
 }

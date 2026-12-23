@@ -53,6 +53,7 @@ use crate::spawn_tool::SpawnTool;
 use crate::spawner::AgentSpawner;
 use crate::subagent::agents::AgentRegistry;
 use crate::subagent::approval::SubagentApprovalHandle;
+use crate::subagent::fork::ForkSnapshot;
 use crate::subagent::{
     CloseAgentTool, InterruptAgentTool, ListAgentsTool, ResumeAgentTool, SUBAGENT_TOOL_NAMES, SendMessageTool,
     SubagentManager, SubagentNotifier, WaitAgentTool,
@@ -320,6 +321,7 @@ impl AgentBootstrap {
         let environment = self.resolve_environment(workspace)?;
         let notifier = Arc::new(SubagentNotifier::from_settings(&self.config.subagent));
         let task_board = Arc::new(Mutex::new(TaskBoard::new()));
+        let fork_slot: Arc<RwLock<Option<ForkSnapshot>>> = Arc::new(RwLock::new(None));
         let (mut registry, background_tasks) = self.build_builtin_registry(
             &environment.workspace,
             environment.memory_dir.as_deref(),
@@ -341,6 +343,7 @@ impl AgentBootstrap {
             Arc::clone(&notifier),
             self.subagent_approval_handle.clone(),
             agents,
+            Arc::clone(&fork_slot),
         );
         self.register_task_tools(
             &mut registry,
@@ -360,6 +363,7 @@ impl AgentBootstrap {
             environment.workspace,
             prompt_usage,
         );
+        engine.set_fork_snapshot_slot(fork_slot);
         engine.set_subagent_notifier(notifier);
 
         Ok(BootstrapResult {
@@ -624,6 +628,7 @@ impl AgentBootstrap {
         notifier: Arc<SubagentNotifier>,
         approval_handle: SubagentApprovalHandle,
         agents: Arc<AgentRegistry>,
+        fork_slot: Arc<RwLock<Option<ForkSnapshot>>>,
     ) -> Arc<SubagentManager> {
         let skill_tool_requested = self.tool_policy.allows("Skill");
         // Direct-root hosts supply the complete skill selection; when it is
@@ -669,7 +674,9 @@ impl AgentBootstrap {
             notifier,
         ));
         registry.register(Box::new(
-            SpawnTool::new(Arc::clone(&spawner)).with_manager(Arc::clone(&manager)),
+            SpawnTool::new(Arc::clone(&spawner))
+                .with_manager(Arc::clone(&manager))
+                .with_fork_slot(fork_slot),
         ));
         registry.register(Box::new(ListAgentsTool::new(Arc::clone(&manager))));
         registry.register(Box::new(SendMessageTool::new(Arc::clone(&manager))));

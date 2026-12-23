@@ -627,6 +627,7 @@ mod tests {
             )),
             SubagentApprovalHandle::new(),
             Arc::new(crate::subagent::agents::AgentRegistry::builtin()),
+            Arc::new(RwLock::new(None)),
         );
 
         let names = registry.tool_names();
@@ -657,6 +658,7 @@ mod tests {
             )),
             SubagentApprovalHandle::new(),
             Arc::new(crate::subagent::agents::AgentRegistry::builtin()),
+            Arc::new(RwLock::new(None)),
         );
 
         let names = registry.tool_names();
@@ -874,6 +876,7 @@ mod tests {
             test_notifier(),
             SubagentApprovalHandle::new(),
             Arc::new(crate::subagent::agents::AgentRegistry::builtin()),
+            Arc::new(RwLock::new(None)),
         );
         bootstrap.register_task_tools(
             &mut registry,
@@ -1594,5 +1597,102 @@ mod agent_config_bootstrap_tests {
         // the built engine still registers Spawn when no custom agents exist.
         assert!(built.engine.tool_names().iter().any(|name| name == "Spawn"));
         let _ = built.engine;
+    }
+}
+
+#[cfg(test)]
+mod fork_bootstrap_tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use aion_protocol::events::SubagentStatus;
+    use aion_providers::{LlmProvider, ProviderError};
+    use aion_types::llm::{LlmEvent, LlmRequest};
+    use aion_types::message::StopReason;
+    use async_trait::async_trait;
+    use serde_json::json;
+
+    use super::tests::test_config;
+    use super::*;
+    use crate::output::null_sink::NullSink;
+
+    /// Emits one `Spawn(subagent_type: "fork")` tool call, then plain text.
+    struct ForkSpawnProvider {
+        first: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ForkSpawnProvider {
+        async fn stream(&self, _request: &LlmRequest) -> Result<tokio::sync::mpsc::Receiver<LlmEvent>, ProviderError> {
+            let first = {
+                let mut flag = self.first.lock().unwrap();
+                let was = *flag;
+                *flag = false;
+                was
+            };
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            if first {
+                tx.try_send(LlmEvent::ToolUse {
+                    id: "call_fork".to_string(),
+                    name: "Spawn".to_string(),
+                    input: json!({
+                        "tasks": [
+                            {"name": "forker", "prompt": "summarize the conversation", "subagent_type": "fork"}
+                        ]
+                    }),
+                    extra: None,
+                })
+                .unwrap();
+                tx.try_send(LlmEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                    usage: Default::default(),
+                })
+                .unwrap();
+            } else {
+                tx.try_send(LlmEvent::TextDelta("ok".to_string())).unwrap();
+                tx.try_send(LlmEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: Default::default(),
+                })
+                .unwrap();
+            }
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_wires_fork_slot_from_engine_to_spawn_tool() {
+        let workspace = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ForkSpawnProvider {
+            first: Mutex::new(true),
+        });
+        let mut built = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(provider)
+            .build()
+            .await
+            .expect("bootstrap should succeed");
+
+        let result = built.engine.run("please fork", "msg-fork").await.unwrap();
+        assert_eq!(result.text, "ok");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let entry = loop {
+            if let Some(entry) = built.subagent_manager.list(true).into_iter().next()
+                && entry.status.is_terminal()
+            {
+                break entry;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fork sub-agent did not complete: {:?}",
+                built.subagent_manager.list(true)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(entry.agent_type.as_deref(), Some("fork"));
+        assert_eq!(entry.name, "forker");
+        assert_eq!(entry.status, SubagentStatus::Completed);
+        assert_eq!(entry.result_text.as_deref(), Some("ok"));
+        built.subagent_manager.close_all_and_wait().await;
     }
 }

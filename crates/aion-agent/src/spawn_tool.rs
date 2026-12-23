@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -10,13 +10,20 @@ use aion_types::tool::{JsonSchema, ToolResult};
 
 use crate::spawner::{AgentSpawner, SubAgentConfig};
 use crate::subagent::SubagentManager;
-use crate::subagent::agents::{AgentProfile, AgentRegistry};
+use crate::subagent::agents::{AGENT_TYPE_FORK, AgentProfile, AgentRegistry};
+use crate::subagent::fork::ForkSnapshot;
 
 pub struct SpawnTool {
     spawner: Arc<AgentSpawner>,
     manager: Option<Arc<SubagentManager>>,
     limits: SubagentLimits,
     description: String,
+    /// Parent engine's published fork snapshot slot (set by bootstrap).
+    fork_slot: Option<Arc<RwLock<Option<ForkSnapshot>>>>,
+    /// True on the guard instance installed in a fork engine's tool registry:
+    /// its definition stays identical to the parent's Spawn tool, but any call
+    /// is rejected without touching the parent manager.
+    restricted: bool,
 }
 
 impl SpawnTool {
@@ -27,6 +34,8 @@ impl SpawnTool {
             manager: None,
             limits,
             description: build_description(&limits),
+            fork_slot: None,
+            restricted: false,
         }
     }
 
@@ -36,7 +45,29 @@ impl SpawnTool {
         self
     }
 
+    /// Attach the shared slot the parent engine publishes fork snapshots to.
+    pub(crate) fn with_fork_slot(mut self, slot: Arc<RwLock<Option<ForkSnapshot>>>) -> Self {
+        self.fork_slot = Some(slot);
+        self
+    }
+
+    /// Build the restricted guard instance used inside forked sub-agents: same
+    /// name, description and schema, but no manager, no fork slot, and every
+    /// call is rejected.
+    pub(crate) fn fork_restricted(mut self) -> Self {
+        self.restricted = true;
+        self
+    }
+
     async fn execute_inner(&self, input: Value, parent_call_id: Option<&str>) -> ToolResult {
+        if self.restricted {
+            return ToolResult {
+                content:
+                    "Spawn is not available to forked sub-agents; complete the task directly and return your result."
+                        .to_string(),
+                is_error: true,
+            };
+        }
         let tasks = match parse_tasks(&input, &self.limits, self.spawner.agent_registry()) {
             Ok(tasks) => tasks,
             Err(e) => {
@@ -64,6 +95,41 @@ impl SpawnTool {
             }
         };
 
+        // Forks inherit the parent engine state, so they can only run through
+        // the background SubagentManager path with a published snapshot.
+        let has_fork = tasks
+            .iter()
+            .any(|task| task.agent_type.as_deref() == Some(AGENT_TYPE_FORK));
+        let explicit_foreground = matches!(input.get("run_in_background"), Some(Value::Bool(false)));
+        let fork_context = if has_fork {
+            if explicit_foreground {
+                return ToolResult {
+                    content: "fork sub-agents must run in the background (run_in_background=true)".to_string(),
+                    is_error: true,
+                };
+            }
+            if self.manager.is_none() {
+                return ToolResult {
+                    content: "Fork sub-agents require background support".to_string(),
+                    is_error: true,
+                };
+            }
+            let snapshot = self
+                .fork_slot
+                .as_ref()
+                .and_then(|slot| slot.read().ok().and_then(|guard| guard.clone()));
+            let Some(snapshot) = snapshot else {
+                return ToolResult {
+                    content: "fork is only available from a live parent context".to_string(),
+                    is_error: true,
+                };
+            };
+            Some(Arc::new(snapshot))
+        } else {
+            None
+        };
+        let run_in_background = run_in_background || has_fork;
+
         let running = self
             .manager
             .as_ref()
@@ -87,7 +153,7 @@ impl SpawnTool {
                     is_error: true,
                 };
             };
-            return match manager.start_background_batch(tasks, parent_call_id.map(str::to_string)) {
+            return match manager.start_background_batch(tasks, parent_call_id.map(str::to_string), fork_context) {
                 Ok(snapshots) => {
                     let lines: Vec<String> = snapshots
                         .iter()
@@ -147,9 +213,13 @@ fn build_description(limits: &SubagentLimits) -> String {
          (override per task with max_turns / max_output_tokens).\n\
          - Optional subagent_type (alias: agent), per task or as a top-level default: \
          \"explore\" for read-only investigation (Read/Grep/Glob), \"verifier\" for read-only \
-         independent verification, \"general\" (default) for a general-purpose worker, or a \
-         configured agent name. An unknown type fails the whole call without starting any \
-         sub-agent.\n\
+         independent verification, \"general\" (default) for a general-purpose worker, \
+         \"fork\" for a background sub-agent that inherits the parent conversation context, \
+         rendered system prompt, tools and model (always runs in the background and cannot \
+         spawn or manage other sub-agents or background tasks; use it when the sub-task needs \
+         the existing conversation context, and prefer a fresh self-contained briefing when it \
+         does not), or a configured agent name. An unknown type fails the whole call without \
+         starting any sub-agent.\n\
          - Every prompt must be a self-contained briefing: the goal, relevant file paths and \
          line references, constraints, and the expected output. Understand the problem and \
          decide the approach yourself first — do not delegate the thinking.\n\
@@ -218,7 +288,7 @@ impl Tool for SpawnTool {
                             },
                             "subagent_type": {
                                 "type": "string",
-                                "description": "Optional sub-agent type: 'explore' (read-only investigation: Read/Grep/Glob), 'verifier' (read-only verification), 'general' (default general-purpose worker), or a configured agent name. Per-task value overrides the top-level value."
+                                "description": "Optional sub-agent type: 'explore' (read-only investigation: Read/Grep/Glob), 'verifier' (read-only verification), 'general' (default general-purpose worker), 'fork' (inherits parent context/prompt/tools/model; always background, no nested spawning), or a configured agent name. Per-task value overrides the top-level value."
                             },
                             "agent": {
                                 "type": "string",
@@ -230,7 +300,7 @@ impl Tool for SpawnTool {
                 },
                 "subagent_type": {
                     "type": "string",
-                    "description": "Default sub-agent type for tasks that do not set their own: 'explore', 'verifier', 'general', or a configured agent name."
+                    "description": "Default sub-agent type for tasks that do not set their own: 'explore', 'verifier', 'general', 'fork', or a configured agent name."
                 },
                 "agent": {
                     "type": "string",

@@ -199,6 +199,11 @@ Wait for the automatic completion notice or call WaitAgent.
  - Choose a sub-agent type with subagent_type: \"explore\" for read-only investigation \
 (Read/Grep/Glob only), \"verifier\" for independent read-only verification, or omit it / use \
 \"general\" for general implementation work that needs write or command tools.
+ - Use subagent_type \"fork\" for a background sub-agent that inherits this conversation's \
+context, rendered system prompt, tools, and model. A fork always runs in the background and \
+cannot spawn or manage other sub-agents or background tasks; choose a fresh self-contained \
+briefing (explore/verifier/general) or \"fork\" only when the sub-task genuinely needs the \
+existing conversation context.
  - When new work overlaps with an existing sub-agent's context, continue that agent \
 with SendMessage or ResumeAgent instead of spawning a fresh one.
  - Treat sub-agent replies as evidence and summaries. Read, check, and synthesize \

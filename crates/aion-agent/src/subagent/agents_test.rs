@@ -37,8 +37,8 @@ fn sub_config(agent_type: Option<&str>) -> SubAgentConfig {
 #[test]
 fn builtin_registry_has_explore_verifier_general() {
     let registry = AgentRegistry::builtin();
-    assert_eq!(registry.names(), &["explore", "verifier", "general"]);
-    for name in ["explore", "verifier", "general"] {
+    assert_eq!(registry.names(), &["explore", "verifier", "general", "fork"]);
+    for name in ["explore", "verifier", "general", "fork"] {
         let profile = registry.resolve(name).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(profile.name, name);
         assert!(!profile.description.is_empty(), "{name}");
@@ -129,7 +129,7 @@ fn unknown_type_error_lists_available() {
     let error = registry.resolve("researcher").unwrap_err();
     assert_eq!(
         error,
-        "Unknown subagent_type 'researcher'. Available types: explore, verifier, general"
+        "Unknown subagent_type 'researcher'. Available types: explore, verifier, general, fork"
     );
     assert!(registry.resolve_selection(Some("researcher")).is_err());
 
@@ -140,18 +140,18 @@ fn unknown_type_error_lists_available() {
     let registry = AgentRegistry::from_config(&config).unwrap();
     assert_eq!(
         registry.names(),
-        &["explore", "verifier", "general", "auditor", "fixer"]
+        &["explore", "verifier", "general", "fork", "auditor", "fixer"]
     );
     let error = registry.resolve("researcher").unwrap_err();
     assert!(
-        error.ends_with("Available types: explore, verifier, general, auditor, fixer"),
+        error.ends_with("Available types: explore, verifier, general, fork, auditor, fixer"),
         "{error}"
     );
 }
 
 #[test]
 fn reserved_names_rejected_in_custom_config() {
-    for reserved in ["general", "explore", "verifier"] {
+    for reserved in ["general", "explore", "verifier", "fork"] {
         let config = config_with_agents(vec![(reserved, AgentConfig::default())]);
         let error = AgentRegistry::from_config(&config).unwrap_err();
         assert!(
@@ -345,5 +345,66 @@ fn is_reserved_agent_name_matches_builtins() {
     assert!(is_reserved_agent_name("general"));
     assert!(is_reserved_agent_name("explore"));
     assert!(is_reserved_agent_name("verifier"));
+    assert!(is_reserved_agent_name("fork"));
     assert!(!is_reserved_agent_name("fixer"));
+}
+
+#[test]
+fn builtin_registry_has_fork_builtin() {
+    let registry = AgentRegistry::builtin();
+    assert!(registry.names().iter().any(|name| name == AGENT_TYPE_FORK));
+    let fork = registry.resolve("fork").expect("fork builtin");
+    assert_eq!(fork.name, "fork");
+    assert!(fork.is_fork);
+    assert_eq!(fork.max_turns, Some(FORK_DEFAULT_MAX_TURNS));
+    assert_eq!(FORK_DEFAULT_MAX_TURNS, 50);
+    assert!(fork.description.contains("inherits the parent context"));
+    assert_eq!(fork.default_max_turns(&limits()), 50);
+}
+
+#[test]
+fn fork_is_reserved_for_custom_agents() {
+    let config = config_with_agents(vec![("fork", AgentConfig::default())]);
+    let error = AgentRegistry::from_config(&config).unwrap_err();
+    assert!(error.contains("agent 'fork': reserved built-in agent name"), "{error}");
+}
+
+#[test]
+fn fork_profile_is_not_read_only_and_has_no_role_prompt() {
+    let registry = AgentRegistry::builtin();
+    let fork = registry.resolve("fork").unwrap();
+    assert!(!fork.read_only);
+    assert!(fork.tools.is_none(), "fork keeps the parent tool set");
+    assert!(fork.deny_tools.is_empty());
+    assert!(fork.model.is_none(), "fork inherits the parent model");
+    assert!(fork.max_output_tokens.is_none());
+    assert!(
+        fork.prompt_section.is_none(),
+        "fork instructions live in the user prompt"
+    );
+    assert_eq!(fork.memory, MemoryScope::None);
+    // Non-fork profiles keep the flag false.
+    for name in ["explore", "verifier", "general"] {
+        assert!(!registry.resolve(name).unwrap().is_fork, "{name}");
+    }
+    let config = config_with_agents(vec![("fixer", AgentConfig::default())]);
+    let custom = AgentRegistry::from_config(&config).unwrap();
+    assert!(!custom.resolve("fixer").unwrap().is_fork);
+}
+
+#[test]
+fn resolve_selection_fork_returns_fork_profile() {
+    let registry = AgentRegistry::builtin();
+    let fork = registry
+        .resolve_selection(Some(" FOrk "))
+        .unwrap()
+        .expect("fork profile");
+    assert_eq!(fork.name, AGENT_TYPE_FORK);
+    assert!(fork.is_fork);
+    let config = config_with_agents(vec![("fixer", AgentConfig::default())]);
+    let registry = AgentRegistry::from_config(&config).unwrap();
+    assert_eq!(
+        registry.resolve("researcher").unwrap_err(),
+        "Unknown subagent_type 'researcher'. Available types: explore, verifier, general, fork, fixer"
+    );
 }

@@ -10,8 +10,10 @@ use tokio::sync::{mpsc, watch};
 
 use crate::cancel::CancelFlag;
 use crate::output::OutputSink;
-use crate::spawner::{AgentSpawner, SubAgentConfig};
+use crate::spawner::{AgentSpawner, ChildSpec, SubAgentConfig};
 
+use super::agents::AGENT_TYPE_FORK;
+use super::fork::ForkSnapshot;
 use super::notifier::SubagentNotifier;
 use super::runtime::{next_run_msg_id, run_driver, run_step_flusher};
 use super::state::{SendDecision, SubagentCommand, SubagentEntry, SubagentSnapshot, text_blocks};
@@ -26,6 +28,14 @@ pub const DEFAULT_RESUME_PROMPT: &str = "Continue from where you stopped and com
 /// How long `InterruptAgent` waits for a cooperative stop before returning
 /// "interrupt requested". The cancel flag is set immediately either way.
 const INTERRUPT_SETTLE_MS: u64 = 5_000;
+
+/// Resolved launch path for one background sub-agent in a batch.
+enum BackgroundLaunch {
+    /// Standard six-tool child engine.
+    Child(Box<ChildSpec>),
+    /// Context-fork engine that inherits the parent snapshot.
+    Fork,
+}
 
 /// Outcome of `SendMessage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,27 +134,45 @@ impl SubagentManager {
         config: SubAgentConfig,
         parent_call_id: Option<String>,
     ) -> Result<SubagentSnapshot, String> {
-        let mut snapshots = self.start_background_batch(vec![config], parent_call_id)?;
+        let mut snapshots = self.start_background_batch(vec![config], parent_call_id, None)?;
         snapshots.pop().ok_or_else(|| "Failed to start sub-agent".to_string())
     }
 
     /// Start a batch of background sub-agents, validating all limits before
     /// creating any entry (all-or-nothing).
+    ///
+    /// `fork_context` carries the parent snapshot for `subagent_type: "fork"`
+    /// tasks; it is required when any task is a fork and ignored otherwise.
     pub fn start_background_batch(
         &self,
         configs: Vec<SubAgentConfig>,
         parent_call_id: Option<String>,
+        fork_context: Option<Arc<ForkSnapshot>>,
     ) -> Result<Vec<SubagentSnapshot>, String> {
         if configs.is_empty() {
             return Err("No tasks provided".to_string());
         }
         let limits = self.limits();
         // Resolve every type/ChildSpec before creating any entry so an unknown
-        // type or invalid profile rejects the whole batch.
-        let mut specs = Vec::with_capacity(configs.len());
+        // type, invalid profile or missing fork context rejects the whole
+        // batch.
+        let mut launches = Vec::with_capacity(configs.len());
         for config in &configs {
             validate_task_config(config, &limits)?;
-            specs.push(self.spawner.resolve_child_spec(config)?);
+            let profile = self
+                .spawner
+                .agent_registry()
+                .resolve_selection(config.agent_type.as_deref())?;
+            if profile.is_some_and(|profile| profile.is_fork) {
+                if fork_context.is_none() {
+                    return Err("Fork sub-agents require a parent context snapshot".to_string());
+                }
+                launches.push(BackgroundLaunch::Fork);
+            } else {
+                launches.push(BackgroundLaunch::Child(Box::new(
+                    self.spawner.resolve_child_spec(config)?,
+                )));
+            }
         }
 
         let mut entries = self.lock_entries();
@@ -172,7 +200,20 @@ impl SubagentManager {
         }
 
         let mut snapshots = Vec::with_capacity(configs.len());
-        for (config, spec) in configs.into_iter().zip(specs) {
+        for (config, launch) in configs.into_iter().zip(launches) {
+            let agent_type = match &launch {
+                BackgroundLaunch::Fork => Some(AGENT_TYPE_FORK.to_string()),
+                BackgroundLaunch::Child(spec) => spec.agent_type.clone(),
+            };
+            // Forks prepend the fork preamble to their first user message;
+            // the entry prompt preview still reflects the task prompt.
+            let initial_prompt = match &launch {
+                BackgroundLaunch::Fork => fork_context
+                    .as_deref()
+                    .expect("fork context is checked before creating entries")
+                    .first_user_message(&config.prompt),
+                BackgroundLaunch::Child(_) => config.prompt.clone(),
+            };
             let id = generate_id(&entries);
             let order = self.next_order.fetch_add(1, Ordering::Relaxed);
             let cancel = Arc::new(CancelFlag::new());
@@ -188,7 +229,7 @@ impl SubagentManager {
                 id.clone(),
                 order,
                 &config,
-                spec.agent_type.clone(),
+                agent_type,
                 parent_call_id.clone(),
                 Arc::clone(&cancel),
                 cmd_tx.clone(),
@@ -198,9 +239,19 @@ impl SubagentManager {
                 Arc::clone(&step_tracker),
             ));
             let step_sink: Arc<dyn OutputSink> = Arc::new(SubagentStepSink::new(Arc::clone(&step_tracker)));
-            let engine = self
-                .spawner
-                .build_background_engine(&config, &spec, Arc::clone(&cancel), step_sink);
+            let engine = match launch {
+                BackgroundLaunch::Child(spec) => {
+                    self.spawner
+                        .build_background_engine(&config, spec.as_ref(), Arc::clone(&cancel), step_sink)
+                }
+                BackgroundLaunch::Fork => {
+                    let snapshot = fork_context
+                        .as_deref()
+                        .expect("fork context is checked before creating entries");
+                    self.spawner
+                        .build_fork_engine(&config, snapshot, Arc::clone(&cancel), step_sink)
+                }
+            };
             let driver_entry = Arc::clone(&entry);
             let output = Arc::clone(&self.output);
             let handle = tokio::spawn(run_driver(
@@ -226,7 +277,7 @@ impl SubagentManager {
             );
 
             let initial = SubagentCommand::Run {
-                blocks: text_blocks(config.prompt.clone()),
+                blocks: text_blocks(initial_prompt),
                 msg_id: next_run_msg_id(&id),
             };
             if cmd_tx.send(initial).is_err() {

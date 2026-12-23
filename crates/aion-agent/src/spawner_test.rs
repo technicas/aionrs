@@ -1033,3 +1033,435 @@ mod agent_profile_tests {
         assert!(!spec.tool_policy.allows("ExecCommand"));
     }
 }
+
+#[cfg(test)]
+mod fork_spawner_tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    use aion_config::compat::ProviderCompat;
+    use aion_protocol::ToolApprovalManager;
+    use aion_protocol::commands::ApprovalScope;
+    use aion_protocol::events::ProtocolEvent;
+    use aion_protocol::writer::ProtocolEmitter;
+    use aion_providers::{LlmProvider, ProviderError};
+    use aion_tools::Tool;
+    use aion_tools::background::BackgroundTaskManager;
+    use aion_tools::exec_command::ExecCommandTool;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::llm::{LlmEvent, LlmRequest};
+    use aion_types::message::{ContentBlock, Message, Role, StopReason};
+    use aion_types::tool::ToolResult;
+
+    use super::*;
+    use crate::cancel::CancelFlag;
+    use crate::output::null_sink::NullSink;
+    use crate::subagent::approval::SubagentApprovalHandle;
+    use crate::subagent::fork::ForkSnapshot;
+    use crate::subagent::test_support::test_config;
+
+    enum Step {
+        ToolUse {
+            id: &'static str,
+            name: &'static str,
+            input: Value,
+        },
+        Text(&'static str),
+    }
+
+    struct StepProvider {
+        steps: Mutex<VecDeque<Step>>,
+        requests: Mutex<Vec<LlmRequest>>,
+    }
+
+    impl StepProvider {
+        fn new(steps: Vec<Step>) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(steps.into()),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<LlmRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for StepProvider {
+        async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let step = self.steps.lock().unwrap().pop_front().unwrap_or(Step::Text("done"));
+            let (tx, rx) = mpsc::channel(8);
+            match step {
+                Step::ToolUse { id, name, input } => {
+                    tx.try_send(LlmEvent::ToolUse {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        input,
+                        extra: None,
+                    })
+                    .unwrap();
+                    tx.try_send(LlmEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Default::default(),
+                    })
+                    .unwrap();
+                }
+                Step::Text(text) => {
+                    tx.try_send(LlmEvent::TextDelta(text.to_string())).unwrap();
+                    tx.try_send(LlmEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: Default::default(),
+                    })
+                    .unwrap();
+                }
+            }
+            Ok(rx)
+        }
+    }
+
+    struct StubTool {
+        name: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for StubTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "stub tool"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            true
+        }
+
+        async fn execute(&self, _input: Value) -> ToolResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ToolResult {
+                content: format!("{} ok", self.name),
+                is_error: false,
+            }
+        }
+
+        fn category(&self) -> aion_protocol::events::ToolCategory {
+            aion_protocol::events::ToolCategory::Info
+        }
+    }
+
+    fn stub(name: &'static str) -> (Box<StubTool>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Box::new(StubTool {
+                name,
+                calls: Arc::clone(&calls),
+            }),
+            calls,
+        )
+    }
+
+    #[derive(Default)]
+    struct RecordingEmitter {
+        events: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl RecordingEmitter {
+        fn events(&self) -> Vec<serde_json::Value> {
+            self.events.lock().unwrap().clone()
+        }
+
+        async fn wait_for_event(&self, event_type: &str, timeout: Duration) -> serde_json::Value {
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                if let Some(event) = self
+                    .events()
+                    .into_iter()
+                    .find(|event| event.get("type").and_then(Value::as_str) == Some(event_type))
+                {
+                    return event;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {event_type}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    impl ProtocolEmitter for RecordingEmitter {
+        fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
+            self.events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+            Ok(())
+        }
+    }
+
+    fn fork_task() -> SubAgentConfig {
+        SubAgentConfig {
+            name: "forker".to_string(),
+            prompt: "do fork work".to_string(),
+            max_turns: 5,
+            max_tokens: 1024,
+            system_prompt: None,
+            agent_type: Some("fork".to_string()),
+        }
+    }
+
+    fn snapshot(
+        system_prompt: &str,
+        model: &str,
+        tool_policy: ToolPolicy,
+        tools: ToolRegistry,
+        messages: Vec<Message>,
+    ) -> ForkSnapshot {
+        ForkSnapshot {
+            system_prompt: system_prompt.to_string(),
+            messages,
+            model: model.to_string(),
+            tool_policy,
+            tools,
+            max_tokens: Some(4096),
+            thinking: None,
+            compat: ProviderCompat::anthropic_defaults(),
+            parent_context_usage: 123,
+        }
+    }
+
+    fn user_message(text: &str) -> Message {
+        Message::new(Role::User, vec![ContentBlock::Text { text: text.to_string() }])
+    }
+
+    #[test]
+    fn resolve_child_spec_rejects_fork() {
+        let spawner = AgentSpawner::new(
+            StepProvider::new(vec![]),
+            test_config(),
+            std::env::temp_dir(),
+            ToolPolicy::Unrestricted,
+        );
+        let error = spawner
+            .resolve_child_spec(&fork_task())
+            .err()
+            .expect("fork must not use the six-tool child path");
+        assert_eq!(error, "fork agents require the fork path");
+    }
+
+    #[tokio::test]
+    async fn build_fork_engine_inherits_prompt_model_and_policy() {
+        let provider = StepProvider::new(vec![Step::Text("fork done")]);
+        let mut config = test_config();
+        config.system_prompt = Some("PARENT CONFIG PROMPT".to_string());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(stub("Read").0);
+        tools.register(stub("Spawn").0);
+        let policy = ToolPolicy::deny(["Spawn"]);
+        let snapshot = snapshot(
+            "SNAPSHOT SYSTEM PROMPT",
+            "snapshot-model",
+            policy.clone(),
+            tools,
+            vec![user_message("inherited context")],
+        );
+        let spawner = AgentSpawner::new(
+            provider.clone(),
+            config,
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        let mut engine =
+            spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        let result = engine.run(&snapshot.first_user_message("do fork work"), "m1").await;
+        assert!(result.is_ok(), "fork run should succeed");
+        let request = &provider.requests()[0];
+        assert_eq!(request.model, "snapshot-model");
+        assert_eq!(request.system, "SNAPSHOT SYSTEM PROMPT");
+        assert_eq!(request.max_tokens, Some(1024));
+        assert_eq!(request.messages[0].role, Role::User);
+        let first_text = match &request.messages[0].content[0] {
+            ContentBlock::Text { text } => text.as_str(),
+            _ => panic!("expected text block"),
+        };
+        assert_eq!(first_text, "inherited context");
+        let tool_names: Vec<&str> = request.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(tool_names, vec!["Read"], "snapshot policy filters defs");
+    }
+
+    #[tokio::test]
+    async fn build_fork_engine_approval_inherits_parent_channel() {
+        let provider = StepProvider::new(vec![
+            Step::ToolUse {
+                id: "call_write",
+                name: "Write",
+                input: json!({}),
+            },
+            Step::Text("approved done"),
+        ]);
+        let mut config = test_config();
+        config.tools.auto_approve = false;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(stub("Write").0);
+        let snapshot = snapshot(
+            "SNAPSHOT SYSTEM PROMPT",
+            "snapshot-model",
+            ToolPolicy::Unrestricted,
+            tools,
+            vec![user_message("history")],
+        );
+
+        let manager = Arc::new(ToolApprovalManager::new());
+        let emitter = Arc::new(RecordingEmitter::default());
+        let handle = SubagentApprovalHandle::new();
+        handle.publish(Some(&manager), Some(&(emitter.clone() as Arc<dyn ProtocolEmitter>)));
+        let spawner = AgentSpawner::new(
+            provider,
+            config,
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        )
+        .with_approval_handle(handle);
+        let mut engine =
+            spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        let runner = tokio::spawn(async move {
+            let message = snapshot.first_user_message("write something");
+            engine.run(&message, "m-approval").await
+        });
+
+        let request = emitter.wait_for_event("tool_request", Duration::from_secs(10)).await;
+        assert_eq!(request["call_id"], "call_write");
+        let description = request["tool"]["description"].as_str().unwrap_or_default();
+        assert!(
+            description.starts_with("[subagent forker]"),
+            "fork approval request must carry the originating sub-agent prefix: {description}"
+        );
+        manager.approve("call_write", ApprovalScope::Once);
+        let result = runner.await.unwrap().expect("fork run completes");
+        assert_eq!(result.text, "approved done");
+    }
+
+    #[tokio::test]
+    async fn build_fork_engine_denies_spawn_and_management_tools() {
+        let provider = StepProvider::new(vec![
+            Step::ToolUse {
+                id: "call_list",
+                name: "ListAgents",
+                input: json!({}),
+            },
+            Step::ToolUse {
+                id: "call_spawn",
+                name: "Spawn",
+                input: json!({}),
+            },
+            Step::ToolUse {
+                id: "call_stop",
+                name: "TaskStop",
+                input: json!({}),
+            },
+            Step::Text("denied done"),
+        ]);
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        let (list, list_calls) = stub("ListAgents");
+        let (spawn, spawn_calls) = stub("Spawn");
+        let (stop, stop_calls) = stub("TaskStop");
+        tools.register(list);
+        tools.register(spawn);
+        tools.register(stop);
+        let snapshot = snapshot(
+            "SYS",
+            "m",
+            ToolPolicy::Unrestricted,
+            tools,
+            vec![user_message("history")],
+        );
+        let spawner = AgentSpawner::new(
+            provider.clone(),
+            test_config(),
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        let mut engine =
+            spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        let result = engine
+            .run(&snapshot.first_user_message("try managing"), "m-deny")
+            .await
+            .unwrap();
+        assert_eq!(result.text, "denied done");
+        assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+
+        let requests = provider.requests();
+        assert!(
+            requests.len() >= 3,
+            "each rejected tool round still returns to the model"
+        );
+        let last_request = requests.last().unwrap();
+        let all_text = format!("{:?}", last_request.messages);
+        assert!(all_text.contains("not available to forked sub-agents"), "{all_text}");
+        assert!(
+            all_text.contains("cannot spawn or manage other sub-agents"),
+            "{all_text}"
+        );
+        assert!(all_text.contains("cannot manage background tasks"), "{all_text}");
+    }
+
+    #[tokio::test]
+    async fn build_fork_engine_keeps_parent_tool_defs_except_exec_instance() {
+        let provider = StepProvider::new(vec![Step::Text("done")]);
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(stub("Read").0);
+        tools.register(Box::new(ExecCommandTool::new_with_background_tasks(
+            workspace.path().to_path_buf(),
+            Vec::new(),
+            Arc::new(BackgroundTaskManager::with_temp_dir()),
+        )));
+        let snapshot = snapshot(
+            "SYS",
+            "m",
+            ToolPolicy::Unrestricted,
+            tools,
+            vec![user_message("history")],
+        );
+        let parent_defs = snapshot.tools.to_tool_defs();
+        let spawner = AgentSpawner::new(
+            provider.clone(),
+            test_config(),
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        let mut engine =
+            spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        engine.run(&snapshot.first_user_message("go"), "m-defs").await.unwrap();
+        let request = &provider.requests()[0];
+        let signature = |defs: &[aion_types::tool::ToolDef]| -> Vec<(String, String, String, bool)> {
+            defs.iter()
+                .map(|def| {
+                    (
+                        def.name.clone(),
+                        def.description.clone(),
+                        serde_json::to_string(&def.input_schema).unwrap(),
+                        def.deferred,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(signature(&request.tools), signature(&parent_defs));
+    }
+}

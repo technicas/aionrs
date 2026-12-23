@@ -1,7 +1,8 @@
+use std::collections::BTreeSet;
 use std::mem::replace;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::cache_diagnostics::{CacheBreakDetector, CacheDiagnostic, CacheStats};
 use crate::cancel::CancelFlag;
@@ -27,6 +28,7 @@ use crate::session::{Session, SessionManager};
 use crate::stream::StreamOutcome;
 use crate::subagent::SubagentNotifier;
 use crate::subagent::approval::SubagentApprovalHandle;
+use crate::subagent::fork::{ForkSnapshot, history_for_fork};
 use crate::tool_call::{
     DEFAULT_MAX_TOOL_CALL_FAILURE, DEFAULT_MAX_TOOL_CALL_MALFORMED, DeniedToolCall, ToolCallDenialReason,
     ToolCallFailureFingerprint, ToolCallMalformedFingerprint, merge_tool_results, tool_call_failure_fingerprint,
@@ -197,6 +199,12 @@ pub struct AgentEngine {
     /// Optional queue of background sub-agent completion notices injected at
     /// the start of a run and before every model turn.
     subagent_notifier: Option<Arc<SubagentNotifier>>,
+    /// Optional shared slot where the engine publishes a fork snapshot at the
+    /// start of each tool round; `None` disables publishing (sub-agent engines).
+    fork_snapshot_slot: Option<Arc<RwLock<Option<ForkSnapshot>>>>,
+    /// Tool names rejected at execution time for forked sub-agents while the
+    /// advertised tool definitions stay identical to the parent request.
+    fork_denied_tools: BTreeSet<String>,
 
     // Compaction and plan-mode state.
     /// Static compaction thresholds, flags, and sizing configuration.
@@ -311,6 +319,8 @@ impl AgentEngine {
             protocol_writer: None,
             cancel_flag: None,
             subagent_notifier: None,
+            fork_snapshot_slot: None,
+            fork_denied_tools: BTreeSet::new(),
             compact_config,
             compact_state: CompactState::new(),
             context_state: ContextState::default(),
@@ -420,6 +430,8 @@ impl AgentEngine {
             protocol_writer: None,
             cancel_flag: None,
             subagent_notifier: None,
+            fork_snapshot_slot: None,
+            fork_denied_tools: BTreeSet::new(),
             compact_config,
             compact_state,
             context_state,
@@ -540,6 +552,50 @@ impl AgentEngine {
     /// messages at the start of a run and before every model turn.
     pub(crate) fn set_subagent_notifier(&mut self, notifier: Arc<SubagentNotifier>) {
         self.subagent_notifier = Some(notifier);
+    }
+
+    /// Install the shared slot where this (parent) engine publishes a fork
+    /// snapshot at the start of each tool round.
+    pub(crate) fn set_fork_snapshot_slot(&mut self, slot: Arc<RwLock<Option<ForkSnapshot>>>) {
+        self.fork_snapshot_slot = Some(slot);
+    }
+
+    /// Reject the given tool names at execution time. Used by forked
+    /// sub-agents: tool definitions stay identical to the parent request so
+    /// the prompt-cache prefix matches, while denied calls fail without side
+    /// effects.
+    pub(crate) fn set_fork_denied_tools(&mut self, denied: BTreeSet<String>) {
+        self.fork_denied_tools = denied;
+    }
+
+    /// Seed a forked engine with the parent's completed conversation history.
+    pub fn seed_fork_context(&mut self, messages: Vec<Message>) {
+        self.messages = messages;
+        self.refresh_local_context_estimate();
+        self.compact_state.last_input_tokens = self.context_state.context_usage;
+    }
+
+    /// Publish a snapshot of the current context for `subagent_type: "fork"`.
+    /// No-op when no slot is installed (sub-agent engines).
+    pub(crate) fn publish_fork_snapshot(&self) {
+        let Some(slot) = self.fork_snapshot_slot.as_ref() else {
+            return;
+        };
+        let snapshot = ForkSnapshot {
+            system_prompt: self.system_prompt.clone(),
+            messages: history_for_fork(&self.messages),
+            model: self.model.clone(),
+            tool_policy: self.tool_policy.clone(),
+            tools: self.tools.clone(),
+            max_tokens: self.max_tokens,
+            thinking: self.thinking.clone(),
+            compat: self.compat.clone(),
+            parent_context_usage: self.context_state.context_usage,
+        };
+        match slot.write() {
+            Ok(mut guard) => *guard = Some(snapshot),
+            Err(poisoned) => *poisoned.into_inner() = Some(snapshot),
+        }
     }
 
     fn drain_subagent_notice_message(&mut self) -> Option<String> {
@@ -1104,6 +1160,7 @@ impl AgentEngine {
     /// A `Quit` from tool execution is surfaced as `AgentError::UserAborted`
     /// after saving the session.
     async fn execute_tool_round(&mut self, tool_calls: &[ContentBlock]) -> Result<ToolRoundOutput, AgentError> {
+        self.publish_fork_snapshot();
         if self.is_cancelled() {
             // The assistant tool_use message is already in history; the
             // caller is expected to run `abort_current_turn` after this error
@@ -1135,6 +1192,12 @@ impl AgentEngine {
                     return Some(DeniedToolCall {
                         name: name.clone(),
                         reason: ToolCallDenialReason::Policy,
+                    });
+                }
+                if self.fork_denied_tools.contains(name) {
+                    return Some(DeniedToolCall {
+                        name: name.clone(),
+                        reason: ToolCallDenialReason::ForkRestricted,
                     });
                 }
                 let capability_denied = self.tools.get(name).is_some_and(|tool| {

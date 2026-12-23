@@ -151,6 +151,7 @@ fn invalid_agent_name_or_tool_is_reported() {
     );
     assert!(validate_agents(&one("general", AgentConfig::default()), &limits).is_err());
     assert!(validate_agents(&one("verifier", AgentConfig::default()), &limits).is_err());
+    assert!(validate_agents(&one("fork", AgentConfig::default()), &limits).is_err());
 
     for bad_name in ["", "Fixer", "-fixer", "_fixer", "fix er", "fix.er", &"a".repeat(33)] {
         let error = validate_agents(&one(bad_name, AgentConfig::default()), &limits).unwrap_err();
@@ -311,6 +312,15 @@ fn system_prompt_length_and_memory_scope_validated() {
         )
         .unwrap_err();
         assert!(error.contains("memory scopes are not supported yet"), "{error}");
+    }
+}
+
+#[test]
+fn reserved_names_include_fork() {
+    assert!(RESERVED_AGENT_NAMES.contains(&"fork"));
+    for reserved in ["general", "explore", "verifier", "fork"] {
+        let error = validate_agents(&one(reserved, AgentConfig::default()), &limits()).unwrap_err();
+        assert!(error.contains("reserved built-in agent name"), "{reserved}: {error}");
     }
 }
 

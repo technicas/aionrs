@@ -267,3 +267,123 @@ mod tests {
         assert!(defs[0].deferred, "deferred tool should have deferred=true");
     }
 }
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+    use crate::Tool;
+    use aion_protocol::events::ToolCategory;
+    use aion_types::tool::ToolResult;
+    use async_trait::async_trait;
+
+    struct NamedTool {
+        name: &'static str,
+        description: &'static str,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for NamedTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            self.description
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn is_concurrency_safe(&self, _input: &serde_json::Value) -> bool {
+            true
+        }
+
+        async fn execute(&self, _input: serde_json::Value) -> ToolResult {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolResult {
+                content: "ok".to_string(),
+                is_error: false,
+            }
+        }
+
+        fn category(&self) -> ToolCategory {
+            ToolCategory::Info
+        }
+    }
+
+    fn tool(name: &'static str, description: &'static str) -> Box<NamedTool> {
+        Box::new(NamedTool {
+            name,
+            description,
+            calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+
+    fn data_ptr(registry: &ToolRegistry, name: &str) -> *const () {
+        registry.get(name).expect("tool present") as *const dyn Tool as *const ()
+    }
+
+    #[test]
+    fn clone_shares_tool_instances() {
+        let mut parent = ToolRegistry::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        parent.register(Box::new(NamedTool {
+            name: "shared",
+            description: "shared tool",
+            calls: std::sync::Arc::clone(&calls),
+        }));
+        parent.register(tool("other", "other tool"));
+
+        let cloned = parent.clone();
+        assert_eq!(cloned.tool_names(), parent.tool_names());
+        assert_eq!(data_ptr(&parent, "shared"), data_ptr(&cloned, "shared"));
+        assert_eq!(data_ptr(&parent, "other"), data_ptr(&cloned, "other"));
+
+        // Executing through either registry hits the same instance.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            parent.get("shared").unwrap().execute(serde_json::json!({})).await;
+            cloned.get("shared").unwrap().execute(serde_json::json!({})).await;
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn insert_or_replace_on_clone_does_not_affect_parent() {
+        let mut parent = ToolRegistry::new();
+        parent.register(tool("alpha", "parent alpha"));
+        let mut cloned = parent.clone();
+
+        cloned.insert_or_replace(tool("alpha", "cloned alpha"));
+        cloned.insert_or_replace(tool("added", "only in clone"));
+
+        assert_eq!(parent.get("alpha").unwrap().description(), "parent alpha");
+        assert_eq!(cloned.get("alpha").unwrap().description(), "cloned alpha");
+        assert!(parent.get("added").is_none());
+        assert!(cloned.get("added").is_some());
+        assert_eq!(parent.tool_names(), vec!["alpha"]);
+        assert_eq!(cloned.tool_names(), vec!["alpha", "added"]);
+        assert_ne!(data_ptr(&parent, "alpha"), data_ptr(&cloned, "alpha"));
+    }
+
+    #[test]
+    fn register_box_and_get_behaviour_unchanged() {
+        let mut registry = ToolRegistry::new();
+        registry.register(tool("first", "first tool"));
+        registry.register(tool("second", "second tool"));
+        assert_eq!(registry.tool_names(), vec!["first", "second"]);
+        assert_eq!(registry.get("first").unwrap().description(), "first tool");
+        assert!(registry.get("missing").is_none());
+
+        let defs = registry.to_tool_defs();
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[1].name, "second");
+        assert_eq!(defs[1].description, "second tool");
+
+        let filtered = registry.to_tool_defs_filtered(|tool| tool.name() == "second");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "second");
+    }
+}

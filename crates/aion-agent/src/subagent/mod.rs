@@ -4,6 +4,7 @@
 
 pub mod agents;
 pub(crate) mod approval;
+pub mod fork;
 mod manager;
 pub(crate) mod notifier;
 mod runtime;
@@ -11,6 +12,12 @@ mod state;
 pub(crate) mod steps;
 mod tools;
 
+pub use agents::{
+    AGENT_TYPE_EXPLORE, AGENT_TYPE_FORK, AGENT_TYPE_GENERAL, AGENT_TYPE_VERIFIER, AgentProfile, AgentRegistry,
+};
+pub use fork::{
+    FORK_DEFAULT_MAX_TURNS, FORK_DENIED_TOOLS, FORK_PREAMBLE, ForkSnapshot, fork_denied_tools, history_for_fork,
+};
 pub use manager::{
     CloseOutcome, DEFAULT_RESUME_PROMPT, InterruptOutcome, MAX_MESSAGE_BYTES, ResumeOutcome, SendOutcome,
     SubagentManager,
