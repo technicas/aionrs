@@ -51,7 +51,10 @@ fn hook(name: &str, command: &str) -> HookDef {
         file_match: vec![],
         matcher: None,
         command: command.to_string(),
-        timeout_ms: 5_000,
+        // Shell startup and large-output hooks can exceed a few seconds on a
+        // loaded Windows host; success is immediate so a generous bound does
+        // not slow passing runs.
+        timeout_ms: 30_000,
     }
 }
 

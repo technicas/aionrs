@@ -14,6 +14,15 @@ test-threads = "num-cpus"
 # Generate JUnit XML for local tooling if wanted
 path = "target/nextest/default/junit.xml"
 
+# Shell-hook lifecycle tests each spawn several short-lived shell processes;
+# serialize them so they do not starve each other's startup/grace windows.
+[test-groups.shell-hooks]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'binary(hooks_lifecycle_test)'
+test-group = 'shell-hooks'
+
 # ── CI profile ─────────────────────────────────────────────────────────────
 [profile.ci]
 # In CI: always show output for failed tests, machine-readable JUnit
@@ -28,6 +37,10 @@ test-threads = "num-cpus"
 
 [profile.ci.junit]
 path = "target/nextest/ci/junit.xml"
+
+[[profile.ci.overrides]]
+filter = 'binary(hooks_lifecycle_test)'
+test-group = 'shell-hooks'
 
 # ── E2E profile ─────────────────────────────────────────────────────────────
 # Run with: cargo nextest run --profile e2e --test e2e
