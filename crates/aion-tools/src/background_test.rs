@@ -453,9 +453,17 @@ mod tests {
             .await;
         let id = extract_task_id(&started.content);
 
-        // Let the task finish writing before reading: the first read is then
-        // capped at MAX_READ_BYTES and must report that more remains.
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        // Wait for the task to really finish writing before reading: the first
+        // read is then capped at MAX_READ_BYTES and must report that more
+        // remains. Poll the task table instead of sleeping a fixed window so
+        // slow shells under parallel test load cannot race the assertion.
+        wait_until(Duration::from_secs(60), || {
+            manager
+                .list()
+                .iter()
+                .any(|task| task.id == id && task.status != BackgroundTaskStatus::Running)
+        })
+        .await;
         let first = output.execute(json!({"bash_id": id, "wait": 5000})).await;
         assert!(!first.is_error, "{}", first.content);
         assert!(
