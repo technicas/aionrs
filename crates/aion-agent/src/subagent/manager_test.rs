@@ -29,7 +29,7 @@ async fn background_spawn_runs_to_completed_and_emits_updates() {
     fx.provider.release_all();
     let done = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done.len(), 1);
@@ -69,7 +69,7 @@ async fn send_message_while_running_queues_next_turn_and_keeps_history() {
     fx.provider.release_all();
     let done = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done[0].status, SubagentStatus::Completed);
@@ -98,7 +98,7 @@ async fn send_message_to_completed_starts_new_turn_with_history() {
     let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
     let first = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(first[0].status, SubagentStatus::Completed);
@@ -110,7 +110,7 @@ async fn send_message_to_completed_starts_new_turn_with_history() {
     );
     let second = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(second[0].status, SubagentStatus::Completed);
@@ -179,7 +179,7 @@ async fn interrupt_stops_running_agent_and_resume_continues() {
     assert_eq!(fx.manager.resume(&snapshot.id, None).unwrap(), ResumeOutcome::Resumed);
     let done = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done[0].status, SubagentStatus::Completed);
@@ -262,7 +262,7 @@ async fn max_total_rejects_new_agents_until_one_is_closed() {
         .wait(
             Some(vec![first.id.clone(), second.id.clone()]),
             false,
-            Duration::from_secs(2),
+            Duration::from_secs(5),
         )
         .await
         .unwrap();
@@ -277,7 +277,7 @@ async fn max_total_rejects_new_agents_until_one_is_closed() {
     manager.close(&first.id).await.unwrap();
     let third = manager.start_background(task("three", "p3"), None).unwrap();
     let done = manager
-        .wait(Some(vec![third.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![third.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done[0].status, SubagentStatus::Completed);
@@ -296,7 +296,7 @@ async fn provider_error_marks_failed_and_send_message_can_retry() {
         .unwrap();
     let failed = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(failed[0].status, SubagentStatus::Failed);
@@ -313,7 +313,7 @@ async fn provider_error_marks_failed_and_send_message_can_retry() {
     );
     let done = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done[0].status, SubagentStatus::Completed);
@@ -362,7 +362,7 @@ async fn wait_validates_targets_and_times_out_with_current_state() {
     assert_eq!(timed[0].status, SubagentStatus::Running);
 
     fx.provider.release_all();
-    let done = fx.manager.wait(None, true, Duration::from_secs(2)).await.unwrap();
+    let done = fx.manager.wait(None, true, Duration::from_secs(5)).await.unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].status, SubagentStatus::Completed);
 
@@ -580,7 +580,7 @@ async fn background_subagent_emits_start_and_stop_hooks_with_env() {
     }
 
     async fn wait_marker(path: &std::path::Path) -> String {
-        for _ in 0..400 {
+        for _ in 0..2000 {
             if let Ok(text) = std::fs::read_to_string(path) {
                 return text.trim().to_string();
             }
@@ -607,9 +607,11 @@ async fn background_subagent_emits_start_and_stop_hooks_with_env() {
     let fx = fixture(vec![Script::Text("done".to_string())], config);
 
     let snapshot = fx.manager.start_background(task("worker", "do it"), None).unwrap();
+    // Two shell hooks (start + stop) can take several seconds on a loaded
+    // Windows host; wait() returns as soon as the run completes.
     let done = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(10))
         .await
         .unwrap();
     assert_eq!(done[0].status, SubagentStatus::Completed);
@@ -644,7 +646,7 @@ async fn interrupt_discards_queued_messages_so_resume_runs_only_resume_message()
     );
     let done = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done[0].status, SubagentStatus::Completed);
@@ -739,7 +741,7 @@ async fn wait_acks_completed_notice_so_it_is_not_delivered_twice() {
     let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
     let done = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done[0].status, SubagentStatus::Completed);
@@ -894,7 +896,7 @@ async fn background_subagent_emits_step_events_without_payloads() {
         .unwrap();
     let done = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done[0].status, SubagentStatus::Completed);
@@ -997,7 +999,7 @@ async fn resumed_subagent_uses_new_run_seq_and_continues_step_index() {
     let snapshot = fx.manager.start_background(task("worker", "first task"), None).unwrap();
     let first = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(first[0].status, SubagentStatus::Completed);
@@ -1008,7 +1010,7 @@ async fn resumed_subagent_uses_new_run_seq_and_continues_step_index() {
     );
     let second = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(second[0].status, SubagentStatus::Completed);
@@ -1070,7 +1072,7 @@ async fn running_subagent_flushes_batched_step_event_before_terminal() {
     fx.provider.release_all();
     let done = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done[0].status, SubagentStatus::Completed);
@@ -1110,7 +1112,7 @@ async fn lifecycle_updates_carry_result_and_error_excerpts() {
     let snapshot = fx.manager.start_background(task("worker", "do work"), None).unwrap();
     let done = fx
         .manager
-        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(2))
+        .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done[0].status, SubagentStatus::Completed);

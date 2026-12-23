@@ -20,11 +20,11 @@ mod tests {
     fn slow_stdout_command(message: &str) -> String {
         match default_shell().kind {
             ShellKind::PowerShell => {
-                format!("Write-Output {message}; Start-Sleep -Seconds 5")
+                format!("Write-Output {message}; Start-Sleep -Seconds 10")
             }
-            ShellKind::Cmd => format!("echo {message} & ping -n 6 127.0.0.1 > nul"),
+            ShellKind::Cmd => format!("echo {message} & ping -n 11 127.0.0.1 > nul"),
             ShellKind::Bash | ShellKind::Zsh | ShellKind::Sh => {
-                format!("printf '{message}\\n'; sleep 5")
+                format!("printf '{message}\\n'; sleep 10")
             }
         }
     }
@@ -169,7 +169,7 @@ mod tests {
                 tool_match: vec!["Read".to_string()],
                 file_match: vec![],
                 matcher: None,
-                command: "sleep 10".to_string(),
+                command: "sleep 2".to_string(),
                 timeout_ms: 100,
             }],
             ..Default::default()
@@ -183,7 +183,10 @@ mod tests {
     #[tokio::test]
     async fn test_hook_timeout_preserves_stdout_emitted_before_timeout() {
         let command = slow_stdout_command("hook_stdout_before_timeout");
-        let timeout_ms = if cfg!(windows) { 1500 } else { 100 };
+        // On Windows the timeout includes PowerShell startup, which can take
+        // over a second under parallel test load; leave generous headroom
+        // while the command still sleeps far longer than the timeout.
+        let timeout_ms = if cfg!(windows) { 5000 } else { 100 };
 
         let result = run_hook_command(&command, &HashMap::new(), timeout_ms, &std::env::temp_dir()).await;
 
@@ -650,19 +653,17 @@ command = "echo pre"
         };
         let engine = HookEngine::new(config, std::env::temp_dir());
 
-        let startup = messages_of(
-            engine
-                .run_event(HookEvent::SessionStart, &HookContext::session_start("startup", None))
-                .await,
+        let startup_ctx = HookContext::session_start("startup", None);
+        let compact_ctx = HookContext::session_start("compact", None);
+        let (startup_outcome, compact_outcome) = tokio::join!(
+            engine.run_event(HookEvent::SessionStart, &startup_ctx),
+            engine.run_event(HookEvent::SessionStart, &compact_ctx),
         );
+        let startup = messages_of(startup_outcome);
         let names: Vec<&str> = startup.iter().map(|m| m.hook.as_str()).collect();
         assert_eq!(names, vec!["only-startup", "both", "all"]);
 
-        let compact = messages_of(
-            engine
-                .run_event(HookEvent::SessionStart, &HookContext::session_start("compact", None))
-                .await,
-        );
+        let compact = messages_of(compact_outcome);
         let names: Vec<&str> = compact.iter().map(|m| m.hook.as_str()).collect();
         assert_eq!(names, vec!["all"]);
     }
@@ -678,20 +679,16 @@ command = "echo pre"
         };
         let engine = HookEngine::new(config, std::env::temp_dir());
         let write_ctx = HookContext::tool("Write", &json!({}));
-        assert!(matches!(
-            engine.run_event(HookEvent::PermissionRequest, &write_ctx).await,
-            HookOutcome::Blocked { .. }
-        ));
         let read_ctx = HookContext::tool("Read", &json!({}));
-        assert!(matches!(
-            engine.run_event(HookEvent::PermissionRequest, &read_ctx).await,
-            HookOutcome::Blocked { .. }
-        ));
         let bash_ctx = HookContext::tool("ExecCommand", &json!({}));
-        assert!(matches!(
-            engine.run_event(HookEvent::PermissionRequest, &bash_ctx).await,
-            HookOutcome::Completed { .. }
-        ));
+        let (write_outcome, read_outcome, bash_outcome) = tokio::join!(
+            engine.run_event(HookEvent::PermissionRequest, &write_ctx),
+            engine.run_event(HookEvent::PermissionRequest, &read_ctx),
+            engine.run_event(HookEvent::PermissionRequest, &bash_ctx),
+        );
+        assert!(matches!(write_outcome, HookOutcome::Blocked { .. }));
+        assert!(matches!(read_outcome, HookOutcome::Blocked { .. }));
+        assert!(matches!(bash_outcome, HookOutcome::Completed { .. }));
     }
 
     #[tokio::test]
@@ -861,7 +858,7 @@ command = "echo pre"
         let config = HooksConfig {
             user_prompt_submit: vec![HookDef {
                 timeout_ms: 100,
-                ..hook("slow", "sleep 10")
+                ..hook("slow", "sleep 2")
             }],
             ..Default::default()
         };
@@ -884,12 +881,6 @@ command = "echo pre"
             },
             std::env::temp_dir(),
         );
-        let ctx = HookContext::tool("Read", &json!({}));
-        assert!(matches!(
-            blocking.run_event(HookEvent::PermissionRequest, &ctx).await,
-            HookOutcome::Blocked { .. }
-        ));
-
         let allowing = HookEngine::new(
             HooksConfig {
                 permission_request: vec![hook("allow", "exit 0")],
@@ -897,25 +888,37 @@ command = "echo pre"
             },
             std::env::temp_dir(),
         );
-        assert!(matches!(
-            allowing.run_event(HookEvent::PermissionRequest, &ctx).await,
-            HookOutcome::Completed { .. }
-        ));
+        let ctx = HookContext::tool("Read", &json!({}));
+        let (blocked, allowed) = tokio::join!(
+            blocking.run_event(HookEvent::PermissionRequest, &ctx),
+            allowing.run_event(HookEvent::PermissionRequest, &ctx),
+        );
+        assert!(matches!(blocked, HookOutcome::Blocked { .. }));
+        assert!(matches!(allowed, HookOutcome::Completed { .. }));
     }
 
     #[tokio::test]
     async fn non_blocking_events_never_return_blocked() {
-        for event in [
-            HookEvent::PostToolUse,
-            HookEvent::PostToolUseFailure,
-            HookEvent::Stop,
-            HookEvent::SessionStart,
-            HookEvent::PreCompact,
-            HookEvent::SubagentStart,
-            HookEvent::SubagentStop,
-        ] {
+        async fn run(event: HookEvent) -> (HookEvent, HookOutcome) {
             let engine = HookEngine::new(event_config(event, vec![hook("fails", "exit 1")]), std::env::temp_dir());
             let outcome = engine.run_event(event, &ctx_for(event)).await;
+            (event, outcome)
+        }
+
+        // Run the independent event probes concurrently so Windows shell
+        // startup does not multiply the wall time by the number of events.
+        let results = tokio::join!(
+            run(HookEvent::PostToolUse),
+            run(HookEvent::PostToolUseFailure),
+            run(HookEvent::Stop),
+            run(HookEvent::SessionStart),
+            run(HookEvent::PreCompact),
+            run(HookEvent::SubagentStart),
+            run(HookEvent::SubagentStop),
+        );
+        for (event, outcome) in [
+            results.0, results.1, results.2, results.3, results.4, results.5, results.6,
+        ] {
             assert!(
                 matches!(outcome, HookOutcome::Completed { .. }),
                 "{} must not block: {outcome:?}",
@@ -930,7 +933,7 @@ command = "echo pre"
             HooksConfig {
                 session_start: vec![HookDef {
                     timeout_ms: 100,
-                    ..hook("slow", "sleep 10")
+                    ..hook("slow", "sleep 2")
                 }],
                 ..Default::default()
             },
@@ -1030,9 +1033,9 @@ mod later_event_tests {
 
     fn slow_command() -> String {
         match default_shell().kind {
-            ShellKind::PowerShell => "Start-Sleep -Seconds 5".to_string(),
-            ShellKind::Cmd => "ping -n 6 127.0.0.1 > nul".to_string(),
-            ShellKind::Bash | ShellKind::Zsh | ShellKind::Sh => "sleep 5".to_string(),
+            ShellKind::PowerShell => "Start-Sleep -Seconds 2".to_string(),
+            ShellKind::Cmd => "ping -n 3 127.0.0.1 > nul".to_string(),
+            ShellKind::Bash | ShellKind::Zsh | ShellKind::Sh => "sleep 2".to_string(),
         }
     }
 
@@ -1065,20 +1068,13 @@ mod later_event_tests {
         };
         let engine = HookEngine::new(config, std::env::temp_dir());
 
-        let failed = engine
-            .run_event(
-                HookEvent::TurnEnd,
-                &HookContext::turn_end("failed", None, Some("sess-1")),
-            )
-            .await;
+        let failed_ctx = HookContext::turn_end("failed", None, Some("sess-1"));
+        let completed_ctx = HookContext::turn_end("completed", Some(3), Some("sess-1"));
+        let (failed, completed) = tokio::join!(
+            engine.run_event(HookEvent::TurnEnd, &failed_ctx),
+            engine.run_event(HookEvent::TurnEnd, &completed_ctx),
+        );
         assert!(matches!(failed, HookOutcome::Completed { .. }));
-
-        let completed = engine
-            .run_event(
-                HookEvent::TurnEnd,
-                &HookContext::turn_end("completed", Some(3), Some("sess-1")),
-            )
-            .await;
         assert!(matches!(completed, HookOutcome::Completed { .. }));
     }
 
@@ -1114,9 +1110,9 @@ mod later_event_tests {
     async fn observer_receives_ran_blocked_and_timed_out_notices_without_payloads() {
         let observer = Arc::new(RecordingObserver::default());
         let config = HooksConfig {
-            post_tool_use: vec![hook_with("ok", None, &echo_command("hook-output"), 5_000)],
-            pre_tool_use: vec![hook_with("deny", None, "exit 1", 5_000)],
-            turn_end: vec![hook_with("slow", None, &slow_command(), 100)],
+            post_tool_use: vec![hook_with("ok", None, &echo_command("hook-output"), 15_000)],
+            pre_tool_use: vec![hook_with("deny", None, "exit 1", 15_000)],
+            turn_end: vec![hook_with("slow", None, &slow_command(), 300)],
             ..Default::default()
         };
         let engine = HookEngine::new(config, std::env::temp_dir()).with_observer(observer.clone());

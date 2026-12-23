@@ -275,7 +275,7 @@ async fn user_prompt_submit_timeout_aborts_turn() {
     let mut config = test_config();
     config.hooks.user_prompt_submit = vec![HookDef {
         timeout_ms: 100,
-        ..hook("slow", "sleep 10")
+        ..hook("slow", "sleep 2")
     }];
     let provider = Arc::new(RecordingProvider::new(vec![final_text_turn("nope")]));
     let mut engine = make_engine_with_config(provider.clone(), config, ToolRegistry::new(), &std::env::temp_dir());

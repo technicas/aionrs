@@ -278,7 +278,7 @@ async fn tc_4_7_nonexistent_command_returns_err() {
 #[cfg(unix)]
 #[tokio::test]
 async fn tc_4_8_returns_before_background_process_closes_inherited_pipe() {
-    let content = "!`printf 'skill_background_parent_done\\n'; sleep 5 &`";
+    let content = "!`printf 'skill_background_parent_done\\n'; sleep 2 &`";
     let result = tokio::time::timeout(std::time::Duration::from_millis(700), run(content)).await;
 
     let output = result

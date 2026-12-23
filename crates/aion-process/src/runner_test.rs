@@ -11,11 +11,11 @@ mod tests {
     #[tokio::test]
     async fn runner_preserves_stdout_emitted_before_timeout() {
         #[cfg(windows)]
-        let script = "Write-Output runner_stdout_before_timeout; Start-Sleep -Seconds 5";
+        let script = "echo runner_stdout_before_timeout & ping -n 30 127.0.0.1 > nul";
         #[cfg(not(windows))]
-        let script = "printf 'runner_stdout_before_timeout\n'; sleep 5";
+        let script = "printf 'runner_stdout_before_timeout\n'; sleep 2";
 
-        let command = shell_command(script);
+        let command = fast_shell_command(script);
         let result = CommandRunner::new(command)
             .timeout(Duration::from_millis(1500))
             .run()
@@ -34,11 +34,11 @@ mod tests {
     #[tokio::test]
     async fn runner_preserves_stderr_emitted_before_timeout() {
         #[cfg(windows)]
-        let script = "Write-Error runner_stderr_before_timeout; Start-Sleep -Seconds 5";
+        let script = "echo runner_stderr_before_timeout 1>&2 & ping -n 30 127.0.0.1 > nul";
         #[cfg(not(windows))]
-        let script = "printf 'runner_stderr_before_timeout\n' >&2; sleep 5";
+        let script = "printf 'runner_stderr_before_timeout\n' >&2; sleep 2";
 
-        let command = shell_command(script);
+        let command = fast_shell_command(script);
         let result = CommandRunner::new(command)
             .timeout(Duration::from_millis(1500))
             .run()
@@ -81,7 +81,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn runner_does_not_hang_when_background_process_keeps_output_pipe_open() {
-        let command = shell_command("printf 'background_parent_done\n'; sleep 5 &");
+        let command = shell_command("printf 'background_parent_done\n'; sleep 2 &");
 
         let result = tokio::time::timeout(
             Duration::from_millis(700),
@@ -105,7 +105,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn runner_timeout_kills_process_group() {
-        let result = CommandRunner::new(shell_command("sleep 5 & echo $!; wait"))
+        let result = CommandRunner::new(shell_command("sleep 2 & echo $!; wait"))
             .timeout(Duration::from_millis(300))
             .post_process_drain(Duration::from_millis(100))
             .run()
@@ -172,6 +172,21 @@ mod tests {
         let mut command = Command::new("powershell");
         command.args(["-NoProfile", "-Command", script]);
         command
+    }
+
+    /// Lightweight shell for timeout tests that only need a fast process to
+    /// emit output and stay alive: `cmd` starts much faster than PowerShell,
+    /// so the output is reliably flushed before the timeout elapses.
+    #[cfg(windows)]
+    fn fast_shell_command(script: &str) -> Command {
+        let mut command = Command::new("cmd");
+        command.args(["/D", "/C", script]);
+        command
+    }
+
+    #[cfg(not(windows))]
+    fn fast_shell_command(script: &str) -> Command {
+        shell_command(script)
     }
 
     #[cfg(not(windows))]
