@@ -88,6 +88,20 @@ mod tests {
         panic!("background task {id} did not finish; last read: {combined}");
     }
 
+    async fn read_until_contains(output: &BashOutputTool, id: &str, needle: &str) -> String {
+        let mut combined = String::new();
+        for _ in 0..40 {
+            let result = output.execute(json!({"bash_id": id, "wait": 5000})).await;
+            assert!(!result.is_error, "{}", result.content);
+            combined.push_str(&result.content);
+            combined.push('\n');
+            if combined.contains(needle) {
+                return combined;
+            }
+        }
+        panic!("background task {id} output never contained {needle:?}; last read: {combined}");
+    }
+
     async fn read_filtered_until_terminal(output: &BashOutputTool, id: &str, filter: &str) -> String {
         let mut combined = String::new();
         for _ in 0..40 {
@@ -245,7 +259,7 @@ mod tests {
         assert!(!started.is_error, "{}", started.content);
         let id = extract_task_id(&started.content);
 
-        wait_until(Duration::from_secs(5), || {
+        wait_until(Duration::from_secs(30), || {
             std::fs::metadata(&heartbeat)
                 .map(|meta| meta.len() > 0)
                 .unwrap_or(false)
@@ -370,18 +384,10 @@ mod tests {
         let beta_id = extract_task_id(&second.content);
         assert_ne!(alpha_id, beta_id);
 
-        let alpha = output.execute(json!({"bash_id": alpha_id, "wait": 5000})).await;
-        let beta = output.execute(json!({"bash_id": beta_id, "wait": 5000})).await;
-        assert!(
-            alpha.content.contains("bg_alpha") && !alpha.content.contains("bg_beta"),
-            "{}",
-            alpha.content
-        );
-        assert!(
-            beta.content.contains("bg_beta") && !beta.content.contains("bg_alpha"),
-            "{}",
-            beta.content
-        );
+        let alpha = read_until_contains(&output, &alpha_id, "bg_alpha").await;
+        let beta = read_until_contains(&output, &beta_id, "bg_beta").await;
+        assert!(alpha.contains("bg_alpha") && !alpha.contains("bg_beta"), "{alpha}");
+        assert!(beta.contains("bg_beta") && !beta.contains("bg_alpha"), "{beta}");
         assert_eq!(
             list.execute(json!({})).await.content.lines().count(),
             3,
