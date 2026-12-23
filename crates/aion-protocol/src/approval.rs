@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,6 +14,19 @@ pub enum ToolApprovalResult {
     Approved,
     Denied { reason: String },
 }
+
+/// Returned when an approval request reuses a `call_id` that already has a
+/// pending request. The existing pending request is left untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuplicateApproval;
+
+impl std::fmt::Display for DuplicateApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an approval request for this call_id is already pending")
+    }
+}
+
+impl std::error::Error for DuplicateApproval {}
 
 struct PendingApproval {
     tx: oneshot::Sender<ToolApprovalResult>,
@@ -63,30 +77,57 @@ impl ToolApprovalManager {
     /// exempt from blanket/category approvals. When `force_prompt` is true, an
     /// `ApprovalScope::Always` approval resolves only this call and does not
     /// add the category to `auto_approved`.
+    ///
+    /// A duplicate `call_id` resolves immediately as denied instead of
+    /// replacing the existing pending request; callers that need to tell the
+    /// duplicate apart should use [`Self::try_request_approval_with_policy`].
     pub fn request_approval_with_policy(
         &self,
         call_id: &str,
         category: &ToolCategory,
         force_prompt: bool,
     ) -> oneshot::Receiver<ToolApprovalResult> {
+        match self.try_request_approval_with_policy(call_id, category, force_prompt) {
+            Ok(rx) => rx,
+            Err(_) => denied_receiver(format!(
+                "duplicate call_id '{call_id}': an approval for this call is already pending"
+            )),
+        }
+    }
+
+    /// Like [`Self::request_approval_with_policy`], but reports a duplicate
+    /// `call_id` as [`DuplicateApproval`] without touching the existing
+    /// pending request or its oneshot sender. `deny_all` still resolves the
+    /// new request immediately as denied and returns `Ok`.
+    pub fn try_request_approval_with_policy(
+        &self,
+        call_id: &str,
+        category: &ToolCategory,
+        force_prompt: bool,
+    ) -> Result<oneshot::Receiver<ToolApprovalResult>, DuplicateApproval> {
         let (tx, rx) = oneshot::channel();
         if self.deny_all.load(Ordering::Acquire) {
             let _ = tx.send(ToolApprovalResult::Denied {
                 reason: "approval channel unavailable; denied by fallback policy".to_string(),
             });
-            return rx;
+            return Ok(rx);
         }
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.insert(
-                call_id.to_string(),
-                PendingApproval {
-                    tx,
-                    category: category.to_string(),
-                    force_prompt,
-                },
-            );
+        match self.pending.lock() {
+            Ok(mut pending) => match pending.entry(call_id.to_string()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(PendingApproval {
+                        tx,
+                        category: category.to_string(),
+                        force_prompt,
+                    });
+                    Ok(rx)
+                }
+                Entry::Occupied(_) => Err(DuplicateApproval),
+            },
+            // Preserve prior behavior for a poisoned lock: return a receiver
+            // whose sender is dropped.
+            Err(_) => Ok(rx),
         }
-        rx
     }
 
     pub fn approve(&self, call_id: &str, scope: ApprovalScope) {
@@ -166,6 +207,12 @@ impl Default for ToolApprovalManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn denied_receiver(reason: String) -> oneshot::Receiver<ToolApprovalResult> {
+    let (tx, rx) = oneshot::channel();
+    let _ = tx.send(ToolApprovalResult::Denied { reason });
+    rx
 }
 
 #[cfg(test)]

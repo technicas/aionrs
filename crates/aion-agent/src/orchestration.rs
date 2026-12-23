@@ -521,6 +521,31 @@ pub(crate) async fn execute_tool_calls_with_approval_cancel(
                 }
             }
 
+            // Reserve the pending approval slot before announcing it: a
+            // duplicate call_id must not replace the existing oneshot, must
+            // not emit a second ToolRequest (or a ToolCancelled that would
+            // clear the first request's confirmation), and must report an
+            // explicit tool error to the caller instead of waiting.
+            let rx = match approval_manager.try_request_approval_with_policy(id, &category, requires_explicit_approval)
+            {
+                Ok(rx) => rx,
+                Err(_) => {
+                    let reason = format!(
+                        "duplicate call_id '{}': an approval for this call is already pending",
+                        id
+                    );
+                    tracing::warn!(
+                        target: "aion_agent",
+                        call_id = %id,
+                        tool = %name,
+                        "duplicate approval call_id rejected without emitting a new request"
+                    );
+                    results.push(denied_tool_result(id, &reason));
+                    modifiers.push(None);
+                    continue;
+                }
+            };
+
             // Emit tool_request and wait for approval
             let _ = writer.emit(&ProtocolEvent::ToolRequest {
                 msg_id: msg_id.to_string(),
@@ -533,7 +558,6 @@ pub(crate) async fn execute_tool_calls_with_approval_cancel(
                 },
             });
 
-            let rx = approval_manager.request_approval_with_policy(id, &category, requires_explicit_approval);
             let mut wait_guard = ApprovalWaitGuard {
                 approval_manager: approval_manager.as_ref(),
                 writer,

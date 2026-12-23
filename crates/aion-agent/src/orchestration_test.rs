@@ -1599,3 +1599,261 @@ mod exec_command_approval_tests {
         assert!(forced.requires_explicit_approval());
     }
 }
+
+#[cfg(test)]
+mod duplicate_call_id_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use aion_protocol::commands::ApprovalScope;
+    use aion_protocol::events::{ProtocolEvent, ToolCategory};
+    use aion_protocol::writer::ProtocolEmitter;
+    use aion_protocol::{ToolApprovalManager, ToolApprovalResult};
+    use aion_tools::Tool;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::message::ContentBlock;
+    use serde_json::{Value, json};
+
+    use crate::orchestration::{ExecutionControl, execute_tool_calls_with_approval};
+
+    #[derive(Default)]
+    struct RecordingEmitter {
+        events: Mutex<Vec<Value>>,
+    }
+
+    impl RecordingEmitter {
+        fn events(&self) -> Vec<Value> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl ProtocolEmitter for RecordingEmitter {
+        fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
+            self.events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+            Ok(())
+        }
+    }
+
+    struct EchoTool;
+
+    #[async_trait::async_trait]
+    impl Tool for EchoTool {
+        fn name(&self) -> &str {
+            "Echo"
+        }
+        fn description(&self) -> &str {
+            "echo"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            false
+        }
+        async fn execute(&self, _input: Value) -> aion_types::tool::ToolResult {
+            aion_types::tool::ToolResult {
+                content: "executed".to_string(),
+                is_error: false,
+            }
+        }
+        fn category(&self) -> ToolCategory {
+            ToolCategory::Edit
+        }
+    }
+
+    fn registry() -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(EchoTool));
+        registry
+    }
+
+    fn call(id: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: "Echo".to_string(),
+            input: json!({"value": id}),
+            extra: None,
+        }
+    }
+
+    fn tool_result(outcome: &[ContentBlock], index: usize) -> (String, bool) {
+        match &outcome[index] {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                assert!(!tool_use_id.is_empty());
+                (content.clone(), *is_error)
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    fn spawn_approver(
+        recorder: Arc<RecordingEmitter>,
+        approval: Arc<ToolApprovalManager>,
+        call_id: &'static str,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            for _ in 0..2000 {
+                let requested = recorder.events().iter().any(|event| {
+                    event.get("type").and_then(Value::as_str) == Some("tool_request")
+                        && event.get("call_id").and_then(Value::as_str) == Some(call_id)
+                });
+                if requested {
+                    approval.approve(call_id, ApprovalScope::Once);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("tool_request for {call_id} was never emitted");
+        })
+    }
+
+    #[tokio::test]
+    async fn duplicate_call_id_is_rejected_without_emitting_or_overwriting_pending() {
+        let registry = registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let old_rx = approval
+            .try_request_approval_with_policy("call_dup", &ToolCategory::Edit, false)
+            .expect("pre-existing pending request");
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &[call("call_dup")],
+            &approval,
+            None,
+            None,
+            &emitter,
+            "msg_dup",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .expect("duplicate call_id must not abort the run");
+
+        let (content, is_error) = tool_result(&outcome.results, 0);
+        assert!(is_error, "duplicate must produce an error result: {content}");
+        assert!(content.contains("duplicate call_id 'call_dup'"), "{content}");
+        let events = recorder.events();
+        assert!(
+            events
+                .iter()
+                .all(|event| event.get("type").and_then(Value::as_str) != Some("tool_request")),
+            "duplicate must not emit ToolRequest: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.get("type").and_then(Value::as_str) != Some("tool_cancelled")),
+            "duplicate must not emit ToolCancelled: {events:?}"
+        );
+
+        // The original pending request is untouched and still resolves.
+        approval.approve("call_dup", ApprovalScope::Once);
+        assert!(matches!(old_rx.await, Ok(ToolApprovalResult::Approved)));
+    }
+
+    #[tokio::test]
+    async fn duplicate_call_id_does_not_stop_following_tool_calls() {
+        let registry = registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let old_rx = approval
+            .try_request_approval_with_policy("call_dup", &ToolCategory::Edit, false)
+            .expect("pre-existing pending request");
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+        let approver = spawn_approver(Arc::clone(&recorder), Arc::clone(&approval), "call_next");
+
+        let outcome = execute_tool_calls_with_approval(
+            &registry,
+            &[call("call_dup"), call("call_next")],
+            &approval,
+            None,
+            None,
+            &emitter,
+            "msg_dup_next",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await
+        .expect("duplicate call_id must not quit before following calls");
+        approver.await.unwrap();
+
+        let (first_content, first_error) = tool_result(&outcome.results, 0);
+        assert!(first_error, "{first_content}");
+        assert!(
+            first_content.contains("duplicate call_id 'call_dup'"),
+            "{first_content}"
+        );
+        let (second_content, second_error) = tool_result(&outcome.results, 1);
+        assert!(!second_error, "{second_content}");
+        assert_eq!(second_content, "executed");
+
+        let events = recorder.events();
+        let requests: Vec<&Value> = events
+            .iter()
+            .filter(|event| event.get("type").and_then(Value::as_str) == Some("tool_request"))
+            .collect();
+        assert_eq!(
+            requests.len(),
+            1,
+            "only the non-duplicate call emits ToolRequest: {events:?}"
+        );
+        assert_eq!(requests[0]["call_id"], "call_next");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.get("type").and_then(Value::as_str) != Some("tool_cancelled")),
+            "duplicate path must not emit ToolCancelled: {events:?}"
+        );
+
+        approval.approve("call_dup", ApprovalScope::Once);
+        assert!(matches!(old_rx.await, Ok(ToolApprovalResult::Approved)));
+    }
+
+    #[tokio::test]
+    async fn normal_single_request_still_emits_request_then_runs() {
+        let registry = registry();
+        let approval = Arc::new(ToolApprovalManager::new());
+        let recorder = Arc::new(RecordingEmitter::default());
+        let emitter: Arc<dyn ProtocolEmitter> = recorder.clone();
+        let approver = spawn_approver(Arc::clone(&recorder), Arc::clone(&approval), "call_normal");
+
+        let outcome: Result<_, ExecutionControl> = execute_tool_calls_with_approval(
+            &registry,
+            &[call("call_normal")],
+            &approval,
+            None,
+            None,
+            &emitter,
+            "msg_normal",
+            false,
+            &[],
+            None,
+            aion_compact::CompactLevel::Off,
+            false,
+        )
+        .await;
+        let outcome = outcome.expect("normal request must complete");
+        approver.await.unwrap();
+
+        let (content, is_error) = tool_result(&outcome.results, 0);
+        assert!(!is_error, "{content}");
+        assert_eq!(content, "executed");
+        let events = recorder.events();
+        assert!(events.iter().any(|event| {
+            event.get("type").and_then(Value::as_str) == Some("tool_request")
+                && event.get("call_id").and_then(Value::as_str) == Some("call_normal")
+        }));
+    }
+}

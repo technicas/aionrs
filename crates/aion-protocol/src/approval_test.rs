@@ -155,4 +155,54 @@ mod explicit_approval_tests {
         mgr.approve("call_allowed", ApprovalScope::Once);
         assert!(matches!(rx.await, Ok(ToolApprovalResult::Approved)));
     }
+
+    #[tokio::test]
+    async fn try_request_rejects_duplicate_without_overwriting_pending() {
+        let mgr = ToolApprovalManager::new();
+        let first = mgr
+            .try_request_approval_with_policy("call_dup", &ToolCategory::Edit, false)
+            .expect("first request should register");
+        let second = mgr.try_request_approval_with_policy("call_dup", &ToolCategory::Edit, true);
+        assert!(matches!(second, Err(DuplicateApproval)));
+
+        // The original pending request and its oneshot survive and resolve.
+        mgr.approve("call_dup", ApprovalScope::Once);
+        assert!(matches!(first.await, Ok(ToolApprovalResult::Approved)));
+        // Duplicate did not register anything: resolving the id again is a no-op.
+        mgr.resolve(
+            "call_dup",
+            ToolApprovalResult::Denied {
+                reason: "late".to_string(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn try_request_deny_all_still_returns_ok_and_denied() {
+        let mgr = ToolApprovalManager::new();
+        mgr.set_deny_all(true);
+        let rx = mgr
+            .try_request_approval_with_policy("call_deny_all", &ToolCategory::Exec, false)
+            .expect("deny_all must not be reported as duplicate");
+        match rx.await {
+            Ok(ToolApprovalResult::Denied { reason }) => assert!(reason.contains("denied"), "{reason}"),
+            _ => panic!("deny_all must resolve as Denied"),
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_request_with_policy_does_not_overwrite_pending() {
+        let mgr = ToolApprovalManager::new();
+        let first = mgr.request_approval_with_policy("call_legacy_dup", &ToolCategory::Edit, false);
+        let second = mgr.request_approval_with_policy("call_legacy_dup", &ToolCategory::Edit, false);
+        match second.await {
+            Ok(ToolApprovalResult::Denied { reason }) => {
+                assert!(reason.contains("duplicate call_id"), "{reason}");
+            }
+            _ => panic!("duplicate legacy request must resolve as Denied"),
+        }
+
+        mgr.approve("call_legacy_dup", ApprovalScope::Once);
+        assert!(matches!(first.await, Ok(ToolApprovalResult::Approved)));
+    }
 }
