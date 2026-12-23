@@ -1166,4 +1166,168 @@ mod tests {
             "toggling include_skills must invalidate the cached skills section"
         );
     }
+
+    // --- Delegation and verification guidance tests (P5-1187) ---
+
+    fn build_with_policy(policy: &ToolPolicy) -> String {
+        build_system_prompt_with_shell_and_tool_policy(
+            &mut SystemPromptCache::new(),
+            None,
+            "/tmp",
+            "test-model",
+            &default_shell(),
+            &[],
+            None,
+            None,
+            false,
+            false,
+            policy,
+            true,
+        )
+    }
+
+    #[test]
+    fn delegation_guidance_present_when_spawn_allowed() {
+        let result = build_with_policy(&ToolPolicy::Unrestricted);
+        assert!(result.contains("# Delegating to sub-agents"), "{}", result);
+        assert!(
+            result.contains("self-contained briefing"),
+            "should require briefing with paths/refs"
+        );
+        assert!(result.contains("file paths and line references"));
+        assert!(result.contains("foreground"), "should explain foreground choice");
+        assert!(result.contains("run_in_background"), "should explain background choice");
+        assert!(result.contains("Do not poll"), "should forbid polling");
+        assert!(
+            result.contains("SendMessage"),
+            "should mention continuing via SendMessage"
+        );
+        assert!(result.contains("ResumeAgent"));
+        assert!(result.contains("synthesize"), "should require parent synthesis");
+    }
+
+    #[test]
+    fn delegation_guidance_absent_when_spawn_denied_or_not_allowed() {
+        let allow_without_spawn = build_with_policy(&ToolPolicy::allow_only(["Read", "Grep", "Glob"]));
+        assert!(!allow_without_spawn.contains("# Delegating to sub-agents"));
+        assert!(!allow_without_spawn.contains("SendMessage"));
+
+        let deny_spawn = build_with_policy(&ToolPolicy::deny(["Spawn"]));
+        assert!(!deny_spawn.contains("# Delegating to sub-agents"));
+    }
+
+    #[test]
+    fn verification_guidance_present_when_write_or_exec_allowed() {
+        for policy in [
+            ToolPolicy::Unrestricted,
+            ToolPolicy::allow_only(["Edit"]),
+            ToolPolicy::allow_only(["Write"]),
+            ToolPolicy::allow_only(["ExecCommand"]),
+        ] {
+            let result = build_with_policy(&policy);
+            assert!(result.contains("# Verifying your work"), "{:?}", policy);
+            assert!(result.contains("independent verification"), "{:?}", policy);
+            assert!(result.contains("three or more files"), "{:?}", policy);
+            assert!(result.contains("public API or protocol"), "{:?}", policy);
+            assert!(result.contains("configuration or"), "{:?}", policy);
+            assert!(result.contains("data migration"), "{:?}", policy);
+            assert!(result.contains("own review alone does not count"), "{:?}", policy);
+            assert!(result.contains("Record the exact commands"), "{:?}", policy);
+            assert!(result.contains("fix the problem and re-run"), "{:?}", policy);
+            assert!(result.contains("Trivial single-file edits"), "{:?}", policy);
+        }
+    }
+
+    #[test]
+    fn verification_guidance_absent_for_read_only_policy() {
+        let result = build_with_policy(&ToolPolicy::allow_only(["Read", "Grep", "Glob", "Spawn"]));
+        assert!(!result.contains("# Verifying your work"));
+        assert!(result.contains("# Delegating to sub-agents"), "Spawn still allowed");
+    }
+
+    #[test]
+    fn guidance_sections_ordered_after_tool_guidance_before_custom_prompt() {
+        let result = build_system_prompt_with_shell_and_tool_policy(
+            &mut SystemPromptCache::new(),
+            Some("CUSTOM_MARKER_GUIDANCE"),
+            "/tmp",
+            "test-model",
+            &default_shell(),
+            &[],
+            None,
+            None,
+            false,
+            false,
+            &ToolPolicy::Unrestricted,
+            true,
+        );
+        let tool_pos = result.find("# Using your tools").unwrap();
+        let delegation_pos = result.find("# Delegating to sub-agents").unwrap();
+        let verification_pos = result.find("# Verifying your work").unwrap();
+        let custom_pos = result.find("CUSTOM_MARKER_GUIDANCE").unwrap();
+        assert!(tool_pos < delegation_pos, "delegation after tool guidance");
+        assert!(delegation_pos < verification_pos, "verification after delegation");
+        assert!(verification_pos < custom_pos, "verification before custom prompt");
+    }
+
+    #[test]
+    fn changing_tool_policy_invalidates_delegation_and_verification_cache() {
+        let mut cache = SystemPromptCache::new();
+        let shell = default_shell();
+        let read_only = ToolPolicy::allow_only(["Read"]);
+
+        let restricted = build_system_prompt_with_shell_and_tool_policy(
+            &mut cache,
+            None,
+            "/tmp",
+            "test-model",
+            &shell,
+            &[],
+            None,
+            None,
+            false,
+            false,
+            &read_only,
+            true,
+        );
+        assert!(!restricted.contains("# Delegating to sub-agents"));
+        assert!(!restricted.contains("# Verifying your work"));
+        assert!(cache.sections.contains_key("delegation"));
+        assert!(cache.sections.contains_key("verification"));
+
+        let full = build_system_prompt_with_shell_and_tool_policy(
+            &mut cache,
+            None,
+            "/tmp",
+            "test-model",
+            &shell,
+            &[],
+            None,
+            None,
+            false,
+            false,
+            &ToolPolicy::Unrestricted,
+            true,
+        );
+        assert!(full.contains("# Delegating to sub-agents"));
+        assert!(full.contains("# Verifying your work"));
+
+        cache.invalidate_all();
+        let restricted_again = build_system_prompt_with_shell_and_tool_policy(
+            &mut cache,
+            None,
+            "/tmp",
+            "test-model",
+            &shell,
+            &[],
+            None,
+            None,
+            false,
+            false,
+            &read_only,
+            true,
+        );
+        assert!(!restricted_again.contains("# Delegating to sub-agents"));
+        assert!(!restricted_again.contains("# Verifying your work"));
+    }
 }

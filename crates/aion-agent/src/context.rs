@@ -134,16 +134,67 @@ a deferred tool, use ToolSearch to load its full schema first."
     guidance.join("\n")
 }
 
+/// Return the delegation guidance section when sub-agents can be spawned.
+///
+/// The section is omitted for policies that hide `Spawn` (for example
+/// read-only teammate tool sets), so restricted prompts keep only relevant
+/// instructions.
+fn delegation_guidance(tool_policy: &ToolPolicy) -> String {
+    if !tool_policy.allows("Spawn") {
+        return String::new();
+    }
+    "\
+# Delegating to sub-agents
+ - Understand the problem and make the key decisions yourself before delegating. \
+Never hand over the thinking: every prompt must be a self-contained briefing with the \
+goal, relevant file paths and line references, constraints, and the expected output.
+ - Delegate only work that is independent and parallelizable. Keep tasks that need \
+shared state, sequential edits, or your own conversation context.
+ - Run a sub-agent in the foreground when you need its result to continue. Use \
+run_in_background only when you have independent work to do meanwhile.
+ - Do not poll, sleep, read a background sub-agent's output, or invent its result. \
+Wait for the automatic completion notice or call WaitAgent.
+ - When new work overlaps with an existing sub-agent's context, continue that agent \
+with SendMessage or ResumeAgent instead of spawning a fresh one.
+ - Treat sub-agent replies as evidence and summaries. Read, check, and synthesize \
+them yourself before reporting."
+        .to_string()
+}
+
+/// Return the verification gate section for agents that can change files or run commands.
+fn verification_guidance(tool_policy: &ToolPolicy) -> String {
+    let can_modify = tool_policy.allows("Edit") || tool_policy.allows("Write") || tool_policy.allows("ExecCommand");
+    if !can_modify {
+        return String::new();
+    }
+    "\
+# Verifying your work
+ - A non-trivial change — three or more files, a public API or protocol, configuration or \
+infrastructure, or a data migration — needs an independent verification pass before you \
+report completion. Spawn a fresh sub-agent with a focused verification prompt, or run \
+explicit independent checks; your own review alone does not count as verification.
+ - Record the exact commands you ran and what they reported. Do not call work verified \
+without the command output behind it.
+ - If a check fails, fix the problem and re-run the check. Never report completion while a \
+known check is failing.
+ - Verification should inspect the actual diff and behavior, not just restate the plan.
+ - Trivial single-file edits and read-only queries are exempt."
+        .to_string()
+}
+
 /// Build the system prompt from config and environment.
 ///
 /// Sections are assembled in this order:
 /// 1. Base intro (role, model identity, working directory, date)
 /// 2. Tool usage guidance (dedicated tools, parallel calls, etc.)
-/// 3. Custom prompt (user config)
-/// 4. AGENTS.md (project instructions)
-/// 5. Memory system prompt (behavioral instructions + MEMORY.md content)
-/// 6. Plan mode instructions (when active)
-/// 7. Skills reminder (available skills listing)
+/// 3. Delegation guidance (when Spawn is available)
+/// 4. Verification guidance (when file-writing or command tools are available)
+/// 5. Custom prompt (user config)
+/// 6. AGENTS.md (project instructions)
+/// 7. Memory system prompt (behavioral instructions + MEMORY.md content)
+/// 8. TOON format instructions (when enabled)
+/// 9. Plan mode instructions (when active)
+/// 10. Skills reminder (available skills listing)
 ///
 /// Session-permanent sections (intro, tool guidance, custom prompt, AGENTS.md)
 /// are cached in `cache.sections` and reused across calls. The `joined` field
@@ -229,6 +280,8 @@ pub(crate) fn build_system_prompt_with_shell_and_tool_policy(
 ) -> String {
     if cache.last_tool_policy != *tool_policy {
         cache.invalidate("tool_guidance");
+        cache.invalidate("delegation");
+        cache.invalidate("verification");
         cache.invalidate("skills");
         cache.last_tool_policy = tool_policy.clone();
     }
@@ -277,6 +330,24 @@ pub(crate) fn build_system_prompt_with_shell_and_tool_policy(
         .entry("tool_guidance")
         .or_insert_with(|| tool_usage_guidance(tool_policy));
     parts.push(guidance.clone());
+
+    // Section: delegation guidance (cached, tool-policy scoped)
+    let delegation = cache
+        .sections
+        .entry("delegation")
+        .or_insert_with(|| delegation_guidance(tool_policy));
+    if !delegation.is_empty() {
+        parts.push(delegation.clone());
+    }
+
+    // Section: verification guidance (cached, tool-policy scoped)
+    let verification = cache
+        .sections
+        .entry("verification")
+        .or_insert_with(|| verification_guidance(tool_policy));
+    if !verification.is_empty() {
+        parts.push(verification.clone());
+    }
 
     // Section: custom prompt (session permanent)
     if let Some(custom) = custom_prompt {

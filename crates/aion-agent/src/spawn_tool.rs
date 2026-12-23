@@ -129,16 +129,28 @@ impl SpawnTool {
 fn build_description(limits: &SubagentLimits) -> String {
     format!(
         "Spawn one or more sub-agents to handle tasks in parallel. \
-         Each sub-agent has its own conversation context and tool access.\n\n\
+         Each sub-agent starts with a fresh conversation context and its own tool access.\n\n\
          - Maximum {} sub-agents per call.\n\
          - Each sub-agent runs up to {} model turns with a {} token output limit \
          (override per task with max_turns / max_output_tokens).\n\
-         - Set run_in_background=true to start tasks asynchronously and return their ids immediately; \
-         manage them with ListAgents, SendMessage, WaitAgent, InterruptAgent, ResumeAgent, and CloseAgent.\n\
-         - Background sub-agents notify the parent automatically when they complete or fail; use WaitAgent or ListAgents to read a result synchronously (which suppresses the duplicate notice).\n\
+         - Every prompt must be a self-contained briefing: the goal, relevant file paths and \
+         line references, constraints, and the expected output. Understand the problem and \
+         decide the approach yourself first — do not delegate the thinking.\n\
          - Use for independent, parallelizable tasks (e.g., searching different modules, \
          running separate analyses).\n\
-         - Do NOT use for tasks that need shared state or sequential coordination.",
+         - Do NOT use for tasks that need shared state or sequential coordination.\n\
+         - Run in the foreground (default) when you need the result to continue. Set \
+         run_in_background=true only when you have independent work to do while the sub-agent \
+         runs. Background sub-agents notify the parent automatically when they complete or \
+         fail; do not poll, sleep, read their output, or invent a result — wait for the \
+         notice or call WaitAgent.\n\
+         - Manage sub-agents with ListAgents, SendMessage, WaitAgent, InterruptAgent, \
+         ResumeAgent, and CloseAgent. WaitAgent or ListAgents reads a result synchronously \
+         and suppresses the duplicate notice.\n\
+         - When new work overlaps with an existing sub-agent's context, continue it with \
+         SendMessage or ResumeAgent instead of spawning a fresh sub-agent.\n\
+         - Sub-agents return evidence and summaries; read, check, and synthesize their \
+         results yourself before reporting.",
         limits.max_parallel, limits.max_turns, limits.max_output_tokens
     )
 }
@@ -172,7 +184,7 @@ impl Tool for SpawnTool {
                             },
                             "prompt": {
                                 "type": "string",
-                                "description": "The task description / prompt for the sub-agent"
+                                "description": "Self-contained briefing for the sub-agent: goal, relevant file paths and line references, constraints, and expected output"
                             },
                             "max_turns": {
                                 "type": "integer",
@@ -296,3 +308,7 @@ fn parse_run_in_background(input: &Value) -> Result<bool, String> {
         Some(_) => Err("'run_in_background' must be a boolean".to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "spawn_tool_test.rs"]
+mod spawn_tool_test;
