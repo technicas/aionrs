@@ -100,7 +100,7 @@ impl Tool for ListAgentsTool {
     }
 
     fn description(&self) -> &str {
-        "List sub-agents spawned in this session with their status, turns, token usage, elapsed time, and prompt preview. Closed sub-agents are hidden unless include_closed is true."
+        "List sub-agents spawned in this session with their status, turns, token usage, elapsed time, and prompt preview. Closed sub-agents are hidden unless include_closed is true. To read one sub-agent's status and result, use TaskOutput with its sa_ id."
     }
 
     fn input_schema(&self) -> JsonSchema {
@@ -254,7 +254,7 @@ impl Tool for WaitAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Wait until the given sub-agents (or all running sub-agents when neither ids nor all is given) reach a terminal state (completed, failed, interrupted, closed) or the timeout elapses. Returns each target's status, turns, token usage, and — for completed or failed targets — its result or error text."
+        "Wait until the given sub-agents (or all running sub-agents when neither ids nor all is given) reach a terminal state (completed, failed, interrupted, closed) or the timeout elapses. Returns each target's status, turns, token usage, and — for completed or failed targets — its result or error text. Unified entry for one sub-agent: TaskOutput with task_id and wait_ms (up to 600000)."
     }
 
     fn input_schema(&self) -> JsonSchema {
@@ -398,7 +398,7 @@ impl Tool for InterruptAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Interrupt a running sub-agent. The current turn is cancelled immediately: the in-flight model request or tool call is dropped (running tool child processes are terminated) and the sub-agent becomes interrupted, keeping its conversation history for ResumeAgent or SendMessage. Messages queued via SendMessage before the interrupt are discarded; messages queued while a resumed run is still running keep running after its current turn. Non-running sub-agents are a no-op reporting their status."
+        "Interrupt a running sub-agent. The current turn is cancelled immediately: the in-flight model request or tool call is dropped (running tool child processes are terminated) and the sub-agent becomes interrupted, keeping its conversation history for ResumeAgent or SendMessage. Messages queued via SendMessage before the interrupt are discarded; messages queued while a resumed run is still running keep running after its current turn. Non-running sub-agents are a no-op reporting their status. Unified entry: TaskStop with task_id (permanent=false)."
     }
 
     fn input_schema(&self) -> JsonSchema {
@@ -541,7 +541,7 @@ impl Tool for CloseAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Close a sub-agent permanently: interrupts it if running, drops its engine and buffers, and releases its concurrency and retention slots. Closing an already closed sub-agent is a no-op success."
+        "Close a sub-agent permanently: interrupts it if running, drops its engine and buffers, and releases its concurrency and retention slots. Closing an already closed sub-agent is a no-op success. Unified entry: TaskStop with task_id and permanent=true."
     }
 
     fn input_schema(&self) -> JsonSchema {

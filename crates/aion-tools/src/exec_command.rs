@@ -102,9 +102,10 @@ impl Tool for ExecCommandTool {
          - You may specify an optional timeout in milliseconds (default 120000, max 600000).\n\
          - Set run_in_background to true for long-running commands (dev servers, watchers, \
          large builds): it returns a task ID immediately and ignores timeout. Use \
-         BashOutput to read/wait for output, ListBackgroundTasks to list tasks, and \
-         KillShell to stop the process tree. Terminal states are reported automatically \
-         in the conversation; do not poll — use BashOutput when you need the output body.\n\n\
+         TaskOutput (task_id) to read/wait for output, TaskStop (task_id) to stop the \
+         process tree, ListBackgroundTasks to list tasks, and BashOutput/KillShell as the \
+         legacy equivalents. Background tasks notify automatically when they finish; do not \
+         poll, sleep, or refresh in a loop — call TaskOutput when you need the output body.\n\n\
          # Git safety\n\
          - Never force push, reset --hard, or use --no-verify unless explicitly asked.\n\
          - Prefer creating new commits over amending existing ones."

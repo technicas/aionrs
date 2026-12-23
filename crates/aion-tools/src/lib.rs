@@ -13,6 +13,7 @@ mod path_policy;
 pub mod pdf;
 pub mod read;
 pub mod registry;
+pub mod task_board;
 pub mod todo_write;
 mod tool;
 pub mod tool_search;

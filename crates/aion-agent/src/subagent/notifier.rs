@@ -15,8 +15,8 @@ pub(crate) const MAX_NOTICE_MESSAGE_BYTES: usize = 4096;
 const MAX_ACKED_KEYS: usize = 1024;
 
 const NOTICE_HEADER: &str = "[Background task notifications - automatic notices, not user requests]";
-const NOTICE_FOOTER: &str = "(Use ListAgents or WaitAgent for sub-agent results; use BashOutput or \
-ListBackgroundTasks for background command output.)";
+const NOTICE_FOOTER: &str = "(Use TaskOutput to read or wait for a background task and TaskStop to stop it; \
+legacy: ListAgents, WaitAgent, BashOutput, ListBackgroundTasks.)";
 const ELLIPSIS: char = '…';
 
 /// Terminal state reported by a background sub-agent completion notice.
@@ -104,11 +104,12 @@ struct NotifierState {
 /// Notices are produced synchronously at the terminal transition so they can
 /// never be lost to a polling race. The parent engine drains them at safe
 /// boundaries: the start of a run and before every model turn. Lifecycle tools
-/// that return a terminal snapshot (`WaitAgent`, `ListAgents`, `InterruptAgent`,
-/// `CloseAgent`, and starting a new run via `SendMessage`/`ResumeAgent` for
-/// sub-agents; `BashOutput`, `KillShell`, and `ListBackgroundTasks` for
-/// background commands) `ack` the observed entry so the same result is not
-/// delivered twice.
+/// that return a terminal snapshot (`TaskOutput`/`TaskStop`, `WaitAgent`,
+/// `ListAgents`, `InterruptAgent`, `CloseAgent`, and starting a new run via
+/// `SendMessage`/`ResumeAgent` for sub-agents; `TaskOutput`/`TaskStop`,
+/// `BashOutput`, `KillShell`, and `ListBackgroundTasks` for background
+/// commands) `ack` the observed entry so the same result is not delivered
+/// twice.
 pub(crate) struct SubagentNotifier {
     notify_subagent: bool,
     notify_background: bool,

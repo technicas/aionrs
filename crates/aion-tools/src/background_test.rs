@@ -503,6 +503,11 @@ mod tests {
         assert_eq!(list.name(), "ListBackgroundTasks");
         assert!(matches!(list.category(), ToolCategory::Info));
         assert!(list.is_concurrency_safe(&json!({})));
+        // Legacy tools point at the unified TaskOutput / TaskStop entry points
+        // while keeping their own schemas and behavior.
+        assert!(output.description().contains("TaskOutput"), "{}", output.description());
+        assert!(kill.description().contains("TaskStop"), "{}", kill.description());
+        assert!(list.description().contains("TaskList"), "{}", list.description());
 
         let exec = ExecCommandTool::new(std::env::temp_dir());
         let schema = exec.input_schema();
@@ -510,6 +515,9 @@ mod tests {
         assert!(exec.description().contains("run_in_background"));
         assert!(exec.description().contains("BashOutput"));
         assert!(exec.description().contains("KillShell"));
+        assert!(exec.description().contains("TaskOutput"), "{}", exec.description());
+        assert!(exec.description().contains("TaskStop"), "{}", exec.description());
+        assert!(exec.description().contains("do not poll"), "{}", exec.description());
     }
 }
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use aion_config::config::{Config, McpServerConfig};
 use aion_config::shell::{ResolvedShell, resolve_shell_config};
@@ -30,6 +30,10 @@ use aion_tools::grep::GrepTool;
 use aion_tools::lsp::{EditDiagnosticsProvider, LspService, LspTool};
 use aion_tools::read::ReadTool;
 use aion_tools::registry::ToolRegistry;
+use aion_tools::task_board::{
+    TASK_CREATE_TOOL_NAME, TASK_LIST_TOOL_NAME, TASK_UPDATE_TOOL_NAME, TaskBoard, TaskCreateTool, TaskListTool,
+    TaskUpdateTool,
+};
 use aion_tools::todo_write::TodoWriteTool;
 use aion_tools::tool_search::ToolSearchTool;
 use aion_tools::view_image::ViewImageTool;
@@ -52,7 +56,19 @@ use crate::subagent::{
     CloseAgentTool, InterruptAgentTool, ListAgentsTool, ResumeAgentTool, SUBAGENT_TOOL_NAMES, SendMessageTool,
     SubagentManager, SubagentNotifier, WaitAgentTool,
 };
+use crate::task_tools::{TASK_OUTPUT_TOOL_NAME, TASK_STOP_TOOL_NAME, TaskOutputTool, TaskStopTool};
 use crate::tool_policy::ToolPolicy;
+
+/// Built-in task tool names reserved against MCP tool-name collisions: the
+/// solo task board (`TaskCreate`/`TaskUpdate`/`TaskList`) and the unified
+/// background task entries (`TaskOutput`/`TaskStop`).
+pub const RESERVED_TASK_TOOL_NAMES: &[&str] = &[
+    TASK_CREATE_TOOL_NAME,
+    TASK_UPDATE_TOOL_NAME,
+    TASK_LIST_TOOL_NAME,
+    TASK_OUTPUT_TOOL_NAME,
+    TASK_STOP_TOOL_NAME,
+];
 
 /// Result of bootstrapping an agent engine with all features initialized.
 pub struct BootstrapResult {
@@ -298,7 +314,8 @@ impl AgentBootstrap {
         let provider = self.resolve_provider();
         let environment = self.resolve_environment(workspace)?;
         let notifier = Arc::new(SubagentNotifier::from_settings(&self.config.subagent));
-        let mut registry = self.build_builtin_registry(
+        let task_board = Arc::new(Mutex::new(TaskBoard::new()));
+        let (mut registry, background_tasks) = self.build_builtin_registry(
             &environment.workspace,
             environment.memory_dir.as_deref(),
             self.ask_manager.as_ref(),
@@ -318,6 +335,12 @@ impl AgentBootstrap {
             skills,
             Arc::clone(&notifier),
             self.subagent_approval_handle.clone(),
+        );
+        self.register_task_tools(
+            &mut registry,
+            background_tasks,
+            Arc::clone(&subagent_manager),
+            task_board,
         );
         let plan_active_flag = self.register_plan_tools(&mut registry);
         self.register_tool_search(&mut registry);
@@ -394,7 +417,7 @@ impl AgentBootstrap {
         memory_dir: Option<&Path>,
         ask_manager: Option<&Arc<QuestionManager>>,
         notifier: Arc<SubagentNotifier>,
-    ) -> ToolRegistry {
+    ) -> (ToolRegistry, Arc<BackgroundTaskManager>) {
         let file_cache = self.build_file_cache();
         let mut registry = ToolRegistry::new();
 
@@ -451,7 +474,7 @@ impl AgentBootstrap {
         registry.register(Box::new(TodoWriteTool::new()));
         registry.register(Box::new(BashOutputTool::new(Arc::clone(&background_tasks))));
         registry.register(Box::new(KillShellTool::new(Arc::clone(&background_tasks))));
-        registry.register(Box::new(ListBackgroundTasksTool::new(background_tasks)));
+        registry.register(Box::new(ListBackgroundTasksTool::new(Arc::clone(&background_tasks))));
         if let Some(memory_dir) = memory_dir {
             registry.register(Box::new(MemoryTool::new(memory_dir.to_path_buf())));
         }
@@ -462,7 +485,7 @@ impl AgentBootstrap {
             registry.register(Box::new(LspTool::new(service)));
         }
 
-        registry
+        (registry, background_tasks)
     }
 
     fn build_file_cache(&self) -> Option<Arc<RwLock<FileStateCache>>> {
@@ -488,18 +511,28 @@ impl AgentBootstrap {
             };
 
         register_mcp_resource_tools(registry, &manager);
-        let mut reserved_names = builtin_names.to_vec();
-        reserved_names.push(LIST_MCP_RESOURCES_TOOL_NAME.to_owned());
-        reserved_names.push(READ_MCP_RESOURCE_TOOL_NAME.to_owned());
-        for name in SUBAGENT_TOOL_NAMES {
-            reserved_names.push((*name).to_owned());
-        }
+        let reserved_names = self.reserved_mcp_names(builtin_names);
         register_mcp_tools(registry, &manager, &reserved_names, &server_configs);
 
         McpBootstrap {
             manager: Some(Arc::clone(&manager)),
             managers: vec![manager],
         }
+    }
+
+    /// Names that MCP tools may not take verbatim: built-in tools, the MCP
+    /// resource tools, the sub-agent lifecycle tools and the task tools.
+    fn reserved_mcp_names(&self, builtin_names: &[String]) -> Vec<String> {
+        let mut reserved_names = builtin_names.to_vec();
+        reserved_names.push(LIST_MCP_RESOURCES_TOOL_NAME.to_owned());
+        reserved_names.push(READ_MCP_RESOURCE_TOOL_NAME.to_owned());
+        for name in SUBAGENT_TOOL_NAMES {
+            reserved_names.push((*name).to_owned());
+        }
+        for name in RESERVED_TASK_TOOL_NAMES {
+            reserved_names.push((*name).to_owned());
+        }
+        reserved_names
     }
 
     fn mcp_servers_with_runtime_env(&self) -> HashMap<String, McpServerConfig> {
@@ -636,6 +669,23 @@ impl AgentBootstrap {
         registry.register(Box::new(ResumeAgentTool::new(Arc::clone(&manager))));
         registry.register(Box::new(CloseAgentTool::new(Arc::clone(&manager))));
         manager
+    }
+
+    fn register_task_tools(
+        &self,
+        registry: &mut ToolRegistry,
+        background_tasks: Arc<BackgroundTaskManager>,
+        subagent_manager: Arc<SubagentManager>,
+        task_board: Arc<Mutex<TaskBoard>>,
+    ) {
+        registry.register(Box::new(TaskCreateTool::new(Arc::clone(&task_board))));
+        registry.register(Box::new(TaskUpdateTool::new(Arc::clone(&task_board))));
+        registry.register(Box::new(TaskListTool::new(task_board)));
+        registry.register(Box::new(TaskOutputTool::new(
+            Arc::clone(&background_tasks),
+            Arc::clone(&subagent_manager),
+        )));
+        registry.register(Box::new(TaskStopTool::new(background_tasks, subagent_manager)));
     }
 
     fn register_plan_tools(&self, registry: &mut ToolRegistry) -> Arc<AtomicBool> {

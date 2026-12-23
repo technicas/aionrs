@@ -407,3 +407,16 @@ fn oversized_background_metadata_falls_back_to_capped_summary() {
     assert!(message.contains("notification(s) omitted"), "{message}");
     assert!(message.contains("BashOutput"), "{message}");
 }
+
+#[test]
+fn notice_footer_mentions_unified_task_entry() {
+    let notifier = background_notifier();
+    notifier.push_background(background_notice("b0000009", BackgroundTaskStatus::Completed, Some(0)));
+    let message = notifier.drain_message().expect("notice should drain");
+    assert!(message.contains("TaskOutput"), "{message}");
+    assert!(message.contains("TaskStop"), "{message}");
+    // Legacy tool names remain listed for compatibility.
+    assert!(message.contains("BashOutput"), "{message}");
+    assert!(message.contains("ListBackgroundTasks"), "{message}");
+    assert!(message.contains("WaitAgent"), "{message}");
+}

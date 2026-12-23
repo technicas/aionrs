@@ -143,10 +143,11 @@ fn build_description(limits: &SubagentLimits) -> String {
          run_in_background=true only when you have independent work to do while the sub-agent \
          runs. Background sub-agents notify the parent automatically when they complete or \
          fail; do not poll, sleep, read their output, or invent a result — wait for the \
-         notice or call WaitAgent.\n\
-         - Manage sub-agents with ListAgents, SendMessage, WaitAgent, InterruptAgent, \
-         ResumeAgent, and CloseAgent. WaitAgent or ListAgents reads a result synchronously \
-         and suppresses the duplicate notice.\n\
+         notice, or read/wait with TaskOutput (task_id, wait_ms) or WaitAgent.\n\
+         - Manage background tasks with TaskOutput (read/wait) and TaskStop (interrupt; pass \
+         permanent=true to close and release the slot). ListAgents, SendMessage, WaitAgent, \
+         InterruptAgent, ResumeAgent, and CloseAgent remain available. Reading a result \
+         synchronously suppresses the duplicate notice.\n\
          - When new work overlaps with an existing sub-agent's context, continue it with \
          SendMessage or ResumeAgent instead of spawning a fresh sub-agent.\n\
          - Sub-agents return evidence and summaries; read, check, and synthesize their \

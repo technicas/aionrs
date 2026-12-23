@@ -29,7 +29,7 @@ pub(crate) fn render_background_start(snapshot: &BackgroundTaskSnapshot) -> Stri
     )
 }
 
-fn render_read_output(result: &ReadOutput) -> String {
+pub fn render_read_output(result: &ReadOutput) -> String {
     let snapshot = &result.snapshot;
     let mut content = format!(
         "Task ID: {}\nStatus: {}\nOutput file: {}\nOutput:\n",
@@ -46,6 +46,25 @@ fn render_read_output(result: &ReadOutput) -> String {
         content.push_str("\n[Output truncated; more output remains — call BashOutput again to continue]");
     }
     content
+}
+
+/// Render the result of stopping a background command. Shared by `KillShell`
+/// and `TaskStop` so both produce identical text.
+pub fn render_kill_output(snapshot: &BackgroundTaskSnapshot) -> String {
+    match snapshot.status {
+        BackgroundTaskStatus::Killed => format!(
+            "Killed background task {}.\nStatus: {}\nOutput file: {}",
+            snapshot.id,
+            snapshot.status_line(),
+            snapshot.output_path.display()
+        ),
+        _ => format!(
+            "Background task {} is not running: {}.\nOutput file: {}",
+            snapshot.id,
+            snapshot.status_line(),
+            snapshot.output_path.display()
+        ),
+    }
 }
 
 pub struct BashOutputTool {
@@ -111,7 +130,9 @@ impl Tool for BashOutputTool {
     }
 
     fn description(&self) -> &str {
-        "Read new output from a background command started by ExecCommand with run_in_background=true.\n\n\
+        "Read new output from a background command started by ExecCommand with run_in_background=true.\n\
+         Prefer the unified entry TaskOutput (task_id=<background id>, wait_ms, filter); BashOutput \
+         remains available with the same output format.\n\n\
          - Each call returns the output produced since the previous BashOutput call for that task.\n\
          - Set wait to a millisecond timeout (0-600000) to wait for new output or for the task to exit; \
          without wait the call returns immediately. The wait ends early when the task finishes, new output \
@@ -187,7 +208,8 @@ impl Tool for KillShellTool {
     }
 
     fn description(&self) -> &str {
-        "Terminate a background command started by ExecCommand with run_in_background=true.\n\n\
+        "Terminate a background command started by ExecCommand with run_in_background=true.\n\
+         Prefer the unified entry TaskStop (task_id=<background id>); KillShell remains available.\n\n\
          Kills the whole process tree and returns the final status; call BashOutput afterwards \
          to read any output the command produced before exiting. Returning a terminal state \
          acknowledges the task and suppresses its automatic completion notification."
@@ -223,22 +245,8 @@ impl Tool for KillShellTool {
             };
         };
         match self.tasks.kill(id).await {
-            Ok(snapshot) if snapshot.status == BackgroundTaskStatus::Killed => ToolResult {
-                content: format!(
-                    "Killed background task {}.\nStatus: {}\nOutput file: {}",
-                    snapshot.id,
-                    snapshot.status_line(),
-                    snapshot.output_path.display()
-                ),
-                is_error: false,
-            },
             Ok(snapshot) => ToolResult {
-                content: format!(
-                    "Background task {} is not running: {}.\nOutput file: {}",
-                    snapshot.id,
-                    snapshot.status_line(),
-                    snapshot.output_path.display()
-                ),
+                content: render_kill_output(&snapshot),
                 is_error: false,
             },
             Err(message) => ToolResult {
@@ -276,8 +284,9 @@ impl Tool for ListBackgroundTasksTool {
 
     fn description(&self) -> &str {
         "List background commands started by ExecCommand with run_in_background=true, \
-         including their status, exit code and output file path. Listing terminal tasks \
-         acknowledges them and suppresses their automatic completion notifications."
+         including their status, exit code and output file path. Lists background commands only; \
+         for the solo task board use TaskList. Listing terminal tasks acknowledges them and \
+         suppresses their automatic completion notifications."
     }
 
     fn input_schema(&self) -> JsonSchema {

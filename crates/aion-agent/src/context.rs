@@ -134,6 +134,45 @@ a deferred tool, use ToolSearch to load its full schema first."
     guidance.join("\n")
 }
 
+/// Return the solo task board guidance section when all three board tools are
+/// authorized. Omitted for restricted policies that hide any of them.
+fn task_board_guidance(tool_policy: &ToolPolicy) -> String {
+    if !(tool_policy.allows("TaskCreate") && tool_policy.allows("TaskUpdate") && tool_policy.allows("TaskList")) {
+        return String::new();
+    }
+    "\
+# Task board
+ - For multi-step or non-trivial work (several files, dependencies, or parallel steps), track \
+progress with TaskCreate, TaskUpdate, and TaskList so the user can see what is planned and what \
+remains. Skip the board for a single small change, a pure question, or a one-off lookup.
+ - Mark a task in_progress when you start it (prefer one at a time) and completed only when the \
+work is actually finished and checked. If a check fails or only part of the work is done, leave it \
+in_progress; use deleted for work you abandon.
+ - Record dependencies with blocked_by using ids that already exist. owner is an optional free \
+label (for example main or a sub-agent name).
+ - The board is only a progress list for this session: it does not edit files, run commands, or \
+replace the real work and verification. Do not keep both TodoWrite and the task board for the same \
+list; prefer the task board for multi-step work.
+ - This board is private to the solo session. In a team conversation use the shared \
+team_task_create, team_task_update, and team_task_list tools instead, and do not maintain both."
+        .to_string()
+}
+
+/// Sentence pointing at the right background task tools for the current policy.
+fn background_task_tools_hint(tool_policy: &ToolPolicy) -> &'static str {
+    match (tool_policy.allows("TaskOutput"), tool_policy.allows("TaskStop")) {
+        (true, true) => {
+            "To read, wait for, or stop a background task, use TaskOutput (task_id, wait_ms) or TaskStop (task_id)."
+        }
+        (true, false) => "To read or wait for a background task, use TaskOutput (task_id, wait_ms).",
+        (false, true) => "To stop a background task, use TaskStop (task_id).",
+        (false, false) => {
+            "To read, wait for, or stop a background task, use the legacy tools (BashOutput, WaitAgent, \
+KillShell, InterruptAgent, CloseAgent)."
+        }
+    }
+}
+
 /// Return the delegation guidance section when sub-agents can be spawned.
 ///
 /// The section is omitted for policies that hide `Spawn` (for example
@@ -143,7 +182,8 @@ fn delegation_guidance(tool_policy: &ToolPolicy) -> String {
     if !tool_policy.allows("Spawn") {
         return String::new();
     }
-    "\
+    format!(
+        "\
 # Delegating to sub-agents
  - Understand the problem and make the key decisions yourself before delegating. \
 Never hand over the thinking: every prompt must be a self-contained briefing with the \
@@ -154,11 +194,14 @@ shared state, sequential edits, or your own conversation context.
 run_in_background only when you have independent work to do meanwhile.
  - Do not poll, sleep, read a background sub-agent's output, or invent its result. \
 Wait for the automatic completion notice or call WaitAgent.
+ - Background commands and background sub-agents notify you automatically when they finish. \
+{hint}
  - When new work overlaps with an existing sub-agent's context, continue that agent \
 with SendMessage or ResumeAgent instead of spawning a fresh one.
  - Treat sub-agent replies as evidence and summaries. Read, check, and synthesize \
-them yourself before reporting."
-        .to_string()
+them yourself before reporting.",
+        hint = background_task_tools_hint(tool_policy)
+    )
 }
 
 /// Return the verification gate section for agents that can change files or run commands.
@@ -187,14 +230,15 @@ known check is failing.
 /// Sections are assembled in this order:
 /// 1. Base intro (role, model identity, working directory, date)
 /// 2. Tool usage guidance (dedicated tools, parallel calls, etc.)
-/// 3. Delegation guidance (when Spawn is available)
-/// 4. Verification guidance (when file-writing or command tools are available)
-/// 5. Custom prompt (user config)
-/// 6. AGENTS.md (project instructions)
-/// 7. Memory system prompt (behavioral instructions + MEMORY.md content)
-/// 8. TOON format instructions (when enabled)
-/// 9. Plan mode instructions (when active)
-/// 10. Skills reminder (available skills listing)
+/// 3. Task board guidance (when the solo task board tools are available)
+/// 4. Delegation guidance (when Spawn is available)
+/// 5. Verification guidance (when file-writing or command tools are available)
+/// 6. Custom prompt (user config)
+/// 7. AGENTS.md (project instructions)
+/// 8. Memory system prompt (behavioral instructions + MEMORY.md content)
+/// 9. TOON format instructions (when enabled)
+/// 10. Plan mode instructions (when active)
+/// 11. Skills reminder (available skills listing)
 ///
 /// Session-permanent sections (intro, tool guidance, custom prompt, AGENTS.md)
 /// are cached in `cache.sections` and reused across calls. The `joined` field
@@ -280,6 +324,7 @@ pub(crate) fn build_system_prompt_with_shell_and_tool_policy(
 ) -> String {
     if cache.last_tool_policy != *tool_policy {
         cache.invalidate("tool_guidance");
+        cache.invalidate("task_board");
         cache.invalidate("delegation");
         cache.invalidate("verification");
         cache.invalidate("skills");
@@ -330,6 +375,15 @@ pub(crate) fn build_system_prompt_with_shell_and_tool_policy(
         .entry("tool_guidance")
         .or_insert_with(|| tool_usage_guidance(tool_policy));
     parts.push(guidance.clone());
+
+    // Section: task board guidance (cached, tool-policy scoped)
+    let task_board = cache
+        .sections
+        .entry("task_board")
+        .or_insert_with(|| task_board_guidance(tool_policy));
+    if !task_board.is_empty() {
+        parts.push(task_board.clone());
+    }
 
     // Section: delegation guidance (cached, tool-policy scoped)
     let delegation = cache

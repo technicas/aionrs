@@ -22,6 +22,7 @@ pub mod spawn_tool;
 pub mod spawner;
 mod stream;
 pub mod subagent;
+pub mod task_tools;
 mod tool_call;
 pub mod tool_policy;
 mod turn;

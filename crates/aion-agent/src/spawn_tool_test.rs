@@ -35,4 +35,16 @@ mod tests {
         assert!(description.contains("4096 token output limit"));
         assert!(description.contains("Do NOT use for tasks that need shared state"));
     }
+
+    #[test]
+    fn spawn_description_mentions_unified_background_entry() {
+        let description = build_description(&default_limits());
+        assert!(description.contains("TaskOutput"), "{description}");
+        assert!(description.contains("TaskStop"), "{description}");
+        assert!(description.contains("permanent=true"), "{description}");
+        // Legacy lifecycle tools stay documented.
+        assert!(description.contains("ListAgents"), "{description}");
+        assert!(description.contains("WaitAgent"), "{description}");
+        assert!(description.contains("CloseAgent"), "{description}");
+    }
 }

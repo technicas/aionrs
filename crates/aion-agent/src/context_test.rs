@@ -1330,4 +1330,130 @@ mod tests {
         assert!(!restricted_again.contains("# Delegating to sub-agents"));
         assert!(!restricted_again.contains("# Verifying your work"));
     }
+
+    #[test]
+    fn task_board_guidance_present_when_tools_allowed() {
+        let result = build_with_policy(&ToolPolicy::Unrestricted);
+        assert!(result.contains("# Task board"), "{result}");
+        for expected in [
+            "TaskCreate",
+            "TaskUpdate",
+            "TaskList",
+            "blocked_by",
+            "TodoWrite",
+            "team_task_create",
+            "team_task_update",
+            "team_task_list",
+            "private to the solo session",
+        ] {
+            assert!(result.contains(expected), "missing '{expected}' in task board guidance");
+        }
+        let tool_pos = result.find("# Using your tools").unwrap();
+        let board_pos = result.find("# Task board").unwrap();
+        let delegation_pos = result.find("# Delegating to sub-agents").unwrap();
+        assert!(tool_pos < board_pos, "task board guidance after tool usage guidance");
+        assert!(
+            board_pos < delegation_pos,
+            "task board guidance before delegation guidance"
+        );
+    }
+
+    #[test]
+    fn task_board_guidance_absent_when_any_task_tool_denied() {
+        for denied in ["TaskCreate", "TaskUpdate", "TaskList"] {
+            let result = build_with_policy(&ToolPolicy::deny([denied]));
+            assert!(
+                !result.contains("# Task board"),
+                "task board guidance must be omitted when {denied} is denied"
+            );
+        }
+        let allow_without_board = build_with_policy(&ToolPolicy::allow_only(["Read", "TaskCreate", "TaskUpdate"]));
+        assert!(!allow_without_board.contains("# Task board"));
+        let allow_with_board = build_with_policy(&ToolPolicy::allow_only(["TaskCreate", "TaskUpdate", "TaskList"]));
+        assert!(allow_with_board.contains("# Task board"), "{allow_with_board}");
+    }
+
+    #[test]
+    fn changing_tool_policy_invalidates_task_board_cache() {
+        let mut cache = SystemPromptCache::new();
+        let shell = default_shell();
+        let full = build_system_prompt_with_shell_and_tool_policy(
+            &mut cache,
+            None,
+            "/tmp",
+            "test-model",
+            &shell,
+            &[],
+            None,
+            None,
+            false,
+            false,
+            &ToolPolicy::Unrestricted,
+            true,
+        );
+        assert!(full.contains("# Task board"));
+        assert!(cache.sections.contains_key("task_board"));
+
+        let denied = build_system_prompt_with_shell_and_tool_policy(
+            &mut cache,
+            None,
+            "/tmp",
+            "test-model",
+            &shell,
+            &[],
+            None,
+            None,
+            false,
+            false,
+            &ToolPolicy::deny(["TaskList"]),
+            true,
+        );
+        assert!(!denied.contains("# Task board"));
+    }
+
+    #[test]
+    fn delegation_guidance_mentions_task_output_and_stop() {
+        let result = build_with_policy(&ToolPolicy::Unrestricted);
+        let delegation = result
+            .split("# Delegating to sub-agents")
+            .nth(1)
+            .and_then(|tail| tail.split("# Verifying your work").next())
+            .expect("delegation section");
+        assert!(delegation.contains("TaskOutput"), "{delegation}");
+        assert!(delegation.contains("TaskStop"), "{delegation}");
+        assert!(delegation.contains("notify you automatically"), "{delegation}");
+
+        let only_output = build_with_policy(&ToolPolicy::allow_only(["Spawn", "TaskOutput"]));
+        let delegation = only_output
+            .split("# Delegating to sub-agents")
+            .nth(1)
+            .expect("delegation section");
+        assert!(delegation.contains("TaskOutput"), "{delegation}");
+        assert!(!delegation.contains("TaskStop (task_id)"), "{delegation}");
+
+        let legacy_fallback = build_with_policy(&ToolPolicy::allow_only(["Spawn"]));
+        let delegation = legacy_fallback
+            .split("# Delegating to sub-agents")
+            .nth(1)
+            .expect("delegation section");
+        assert!(delegation.contains("BashOutput"), "{delegation}");
+        assert!(delegation.contains("KillShell"), "{delegation}");
+        assert!(!delegation.contains("use TaskOutput"), "{delegation}");
+    }
+
+    #[test]
+    fn guidance_mentions_team_task_boundary() {
+        let result = build_with_policy(&ToolPolicy::Unrestricted);
+        let board = result
+            .split("# Task board")
+            .nth(1)
+            .and_then(|tail| tail.split("# Delegating to sub-agents").next())
+            .expect("task board section");
+        assert!(board.contains("private to the solo session"), "{board}");
+        assert!(board.contains("team_task_create"), "{board}");
+        assert!(board.contains("team_task_update"), "{board}");
+        assert!(board.contains("team_task_list"), "{board}");
+        assert!(board.contains("do not maintain both"), "{board}");
+        assert!(board.contains("does not edit files"), "{board}");
+    }
 }

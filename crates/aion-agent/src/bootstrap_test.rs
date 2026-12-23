@@ -690,7 +690,7 @@ mod tests {
     #[tokio::test]
     async fn builtin_registry_registers_todo_write_and_policy_filters_it() {
         let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
-        let registry = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None, test_notifier());
+        let (registry, _) = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None, test_notifier());
         let names = registry.tool_names();
         assert!(
             names.iter().any(|name| name == "TodoWrite"),
@@ -780,7 +780,8 @@ mod tests {
     async fn builtin_registry_registers_memory_tool_only_with_memory_dir() {
         let mem = tempfile::tempdir().unwrap();
         let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
-        let with_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), Some(mem.path()), None, test_notifier());
+        let (with_memory, _) =
+            bootstrap.build_builtin_registry(Path::new("/tmp"), Some(mem.path()), None, test_notifier());
         let names = with_memory.tool_names();
         assert!(
             names.iter().any(|name| name == "Memory"),
@@ -793,7 +794,7 @@ mod tests {
             .expect("Memory definition");
         assert!(def.description.contains("MEMORY.md"));
 
-        let without_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None, test_notifier());
+        let (without_memory, _) = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None, test_notifier());
         let names = without_memory.tool_names();
         assert!(
             !names.iter().any(|name| name == "Memory"),
@@ -806,7 +807,8 @@ mod tests {
         let ask_manager = Arc::new(QuestionManager::new());
         let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
 
-        let with_ask = bootstrap.build_builtin_registry(Path::new("/tmp"), None, Some(&ask_manager), test_notifier());
+        let (with_ask, _) =
+            bootstrap.build_builtin_registry(Path::new("/tmp"), None, Some(&ask_manager), test_notifier());
         let names = with_ask.tool_names();
         assert!(
             names.iter().any(|name| name == "AskUserQuestion"),
@@ -823,7 +825,7 @@ mod tests {
             "deny policy must keep unrelated tools"
         );
 
-        let without_ask = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None, test_notifier());
+        let (without_ask, _) = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None, test_notifier());
         let names = without_ask.tool_names();
         assert!(
             !names.iter().any(|name| name == "AskUserQuestion"),
@@ -854,6 +856,153 @@ mod tests {
         assert!(
             !plain.engine.tool_names().iter().any(|name| name == "AskUserQuestion"),
             "built engine must omit AskUserQuestion without ask_manager"
+        );
+    }
+
+    fn task_tool_registry() -> ToolRegistry {
+        let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
+        let (mut registry, background_tasks) =
+            bootstrap.build_builtin_registry(Path::new("/tmp"), None, None, test_notifier());
+        let provider = dummy_provider();
+        let manager = bootstrap.register_agent_tools(
+            &mut registry,
+            &provider,
+            Path::new("/tmp"),
+            Vec::new(),
+            test_notifier(),
+            SubagentApprovalHandle::new(),
+        );
+        bootstrap.register_task_tools(
+            &mut registry,
+            background_tasks,
+            manager,
+            Arc::new(Mutex::new(TaskBoard::new())),
+        );
+        registry
+    }
+
+    #[tokio::test]
+    async fn task_tools_are_registered_as_builtins() {
+        let workspace = tempfile::tempdir().unwrap();
+        let built = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .build()
+            .await
+            .unwrap();
+        let names = built.engine.tool_names();
+        for expected in RESERVED_TASK_TOOL_NAMES {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "{expected} missing: {names:?}"
+            );
+        }
+        let position = |target: &str| {
+            names
+                .iter()
+                .position(|name| name == target)
+                .unwrap_or_else(|| panic!("{target} missing: {names:?}"))
+        };
+        let close_agent = position("CloseAgent");
+        let task_create = position("TaskCreate");
+        let task_update = position("TaskUpdate");
+        let task_list = position("TaskList");
+        let task_output = position("TaskOutput");
+        let task_stop = position("TaskStop");
+        let tool_search = position("ToolSearch");
+        assert!(close_agent < task_create, "task tools register after agent tools");
+        assert!(task_create < task_update && task_update < task_list);
+        assert!(task_list < task_output && task_output < task_stop);
+        assert!(task_stop < tool_search, "task tools register before ToolSearch");
+    }
+
+    #[tokio::test]
+    async fn task_tool_names_reserved_against_mcp_collisions() {
+        assert_eq!(
+            RESERVED_TASK_TOOL_NAMES,
+            &["TaskCreate", "TaskUpdate", "TaskList", "TaskOutput", "TaskStop"]
+        );
+        let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
+        let reserved = bootstrap.reserved_mcp_names(&["Read".to_string()]);
+        assert!(reserved.iter().any(|name| name == "Read"));
+        for expected in RESERVED_TASK_TOOL_NAMES {
+            assert!(
+                reserved.iter().any(|name| name == expected),
+                "{expected} must be reserved against MCP collisions: {reserved:?}"
+            );
+        }
+        assert!(reserved.iter().any(|name| name == "ListAgents"));
+    }
+
+    #[tokio::test]
+    async fn policy_deny_hides_task_tools() {
+        let registry = task_tool_registry();
+        let denied_board = ToolPolicy::deny(["TaskCreate", "TaskUpdate", "TaskList"]);
+        let visible = registry.to_tool_defs_filtered(|tool| denied_board.allows(tool.name()));
+        for hidden in ["TaskCreate", "TaskUpdate", "TaskList"] {
+            assert!(!visible.iter().any(|def| def.name == hidden), "{hidden} must be hidden");
+        }
+        for shown in ["TaskOutput", "TaskStop", "Read"] {
+            assert!(visible.iter().any(|def| def.name == shown), "{shown} must stay visible");
+        }
+
+        let denied_background = ToolPolicy::deny(["TaskOutput", "TaskStop"]);
+        let visible = registry.to_tool_defs_filtered(|tool| denied_background.allows(tool.name()));
+        for hidden in ["TaskOutput", "TaskStop"] {
+            assert!(!visible.iter().any(|def| def.name == hidden), "{hidden} must be hidden");
+        }
+        for shown in ["TaskCreate", "TaskUpdate", "TaskList"] {
+            assert!(visible.iter().any(|def| def.name == shown), "{shown} must stay visible");
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_search_catalog_excludes_non_deferred_task_tools() {
+        let mut registry = task_tool_registry();
+        let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
+        bootstrap.register_tool_search(&mut registry);
+
+        for name in RESERVED_TASK_TOOL_NAMES {
+            let tool = registry.get(name).unwrap_or_else(|| panic!("{name} not registered"));
+            assert!(!tool.is_deferred(), "{name} must be a non-deferred builtin");
+        }
+        let tool_search = registry.get("ToolSearch").expect("ToolSearch should be registered");
+        let result = tool_search.execute(json!({"query": "TaskCreate"})).await;
+        assert!(
+            result.content.starts_with("No deferred tools matching"),
+            "the non-deferred task board tool must not enter the deferred catalog: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("\"name\""),
+            "ToolSearch must not return any task tool definition: {}",
+            result.content
+        );
+    }
+
+    #[test]
+    fn plan_mode_exposes_info_task_tools_and_hides_task_stop() {
+        let registry = task_tool_registry();
+        assert_eq!(
+            registry.get("TaskStop").expect("TaskStop").category(),
+            ToolCategory::Exec
+        );
+        for name in ["TaskCreate", "TaskUpdate", "TaskList", "TaskOutput"] {
+            let tool = registry.get(name).unwrap_or_else(|| panic!("{name} not registered"));
+            assert_eq!(tool.category(), ToolCategory::Info, "{name}");
+        }
+
+        // Same predicate the engine applies to plan-mode tool definitions.
+        let plan_visible = registry
+            .to_tool_defs_filtered(|tool| tool.category() == ToolCategory::Info && tool.name() != "EnterPlanMode");
+        for name in ["TaskCreate", "TaskUpdate", "TaskList", "TaskOutput"] {
+            assert!(
+                plan_visible.iter().any(|def| def.name == name),
+                "{name} must be exposed in plan mode"
+            );
+        }
+        assert!(
+            !plan_visible.iter().any(|def| def.name == "TaskStop"),
+            "Exec-category TaskStop must be hidden in plan mode"
         );
     }
 }

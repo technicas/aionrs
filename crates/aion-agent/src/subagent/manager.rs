@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use aion_config::subagent::{SubagentConfig as SubagentSettings, SubagentLimits};
 use aion_protocol::events::SubagentStatus;
+use aion_tools::CancelWait;
 use tokio::sync::{mpsc, watch};
 
 use crate::cancel::CancelFlag;
@@ -303,6 +304,18 @@ impl SubagentManager {
         all: bool,
         timeout: Duration,
     ) -> Result<Vec<SubagentSnapshot>, String> {
+        self.wait_with_cancel(ids, all, timeout, None).await
+    }
+
+    /// Wait like [`SubagentManager::wait`] while racing an optional cooperative
+    /// cancel view. Cancellation returns the current snapshots (not an error).
+    pub async fn wait_with_cancel(
+        &self,
+        ids: Option<Vec<String>>,
+        all: bool,
+        timeout: Duration,
+        cancel: Option<&dyn CancelWait>,
+    ) -> Result<Vec<SubagentSnapshot>, String> {
         if ids.is_some() && all {
             return Err("Provide either 'ids' or 'all', not both".to_string());
         }
@@ -341,12 +354,19 @@ impl SubagentManager {
                 self.ack_terminal(&targets);
                 return Ok(snapshots);
             }
-            if tokio::time::Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= deadline || cancel.is_some_and(|cancel| cancel.is_cancelled()) {
                 self.ack_terminal(&targets);
                 return Ok(snapshots);
             }
+            let cancelled = async {
+                match cancel {
+                    Some(cancel) => cancel.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {}
+                _ = cancelled => {}
                 changed = rx.changed() => {
                     if changed.is_err() {
                         let snapshots: Vec<SubagentSnapshot> = targets.iter().map(|entry| entry.snapshot()).collect();
