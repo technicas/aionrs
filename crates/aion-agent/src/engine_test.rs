@@ -4220,7 +4220,7 @@ mod subagent_notification_tests {
     use super::super::AgentEngine;
     use crate::output::OutputSink;
     use crate::session::SessionManager;
-    use crate::subagent::notifier::{NoticeStatus, SubagentNotice, SubagentNotifier};
+    use crate::subagent::notifier::{BackgroundNotice, NoticeStatus, SubagentNotice, SubagentNotifier};
 
     struct NullOutput;
     impl OutputSink for NullOutput {
@@ -4299,6 +4299,7 @@ mod subagent_notification_tests {
     struct NoticeProbeTool {
         notifier: Arc<SubagentNotifier>,
         notice: Mutex<Option<SubagentNotice>>,
+        background: Mutex<Option<BackgroundNotice>>,
     }
 
     #[async_trait]
@@ -4326,6 +4327,9 @@ mod subagent_notification_tests {
         async fn execute(&self, _input: Value) -> ToolResult {
             if let Some(notice) = self.notice.lock().unwrap().take() {
                 self.notifier.push(notice);
+            }
+            if let Some(background) = self.background.lock().unwrap().take() {
+                self.notifier.push_background(background);
             }
             ToolResult {
                 content: "probe ok".to_string(),
@@ -4502,12 +4506,12 @@ mod subagent_notification_tests {
             .content
             .iter()
             .find_map(|block| match block {
-                ContentBlock::Text { text } if text.contains("Background subagent notifications") => Some(text.clone()),
+                ContentBlock::Text { text } if text.contains("Background task notifications") => Some(text.clone()),
                 _ => None,
             })
             .expect("notification block");
         assert_eq!(
-            notice_text.matches("[Background subagent notifications").count(),
+            notice_text.matches("[Background task notifications").count(),
             1,
             "notices must merge into one message"
         );
@@ -4531,6 +4535,7 @@ mod subagent_notification_tests {
         registry.register(Box::new(NoticeProbeTool {
             notifier: Arc::clone(&notifier),
             notice: Mutex::new(Some(notice("sa_3", "mid-worker", 1, "mid-run result"))),
+            background: Mutex::new(None),
         }));
         let mut engine = AgentEngine::new_with_provider_and_env(
             provider.clone(),
@@ -4647,5 +4652,185 @@ mod subagent_notification_tests {
         let first_text = message_text(&requests[0].messages[0]);
         assert_eq!(first_text, "plain prompt");
         assert!(!first_text.contains("disabled-worker"));
+    }
+
+    // --- Background command terminal notifications (P5-1196) ---
+
+    fn background_notice(task_id: &str, status: aion_protocol::events::BackgroundTaskStatus) -> BackgroundNotice {
+        BackgroundNotice {
+            task_id: task_id.to_string(),
+            status,
+            exit_code: Some(0),
+            output_path: format!("C:/tmp/aionrs-bg/{task_id}.log"),
+            elapsed_ms: 2_345,
+        }
+    }
+
+    fn background_notifier() -> Arc<SubagentNotifier> {
+        Arc::new(SubagentNotifier::new(true, 1000).with_background_notifications(true))
+    }
+
+    #[tokio::test]
+    async fn run_start_injects_background_task_notice_before_real_prompt() {
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            test_config(None),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        let notifier = background_notifier();
+        notifier.push_background(background_notice(
+            "b0000007",
+            aion_protocol::events::BackgroundTaskStatus::Completed,
+        ));
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        engine.run("real user prompt", "msg-1").await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        let first = &requests[0].messages[0];
+        assert_eq!(first.role, Role::User);
+        assert_eq!(first.content.len(), 2, "notice block then real prompt");
+        let ContentBlock::Text { text: notice_text } = &first.content[0] else {
+            panic!("expected text notice block");
+        };
+        assert!(
+            notice_text.contains("automatic notices, not user requests"),
+            "{notice_text}"
+        );
+        assert!(notice_text.contains("b0000007"), "{notice_text}");
+        assert!(notice_text.contains("completed | exit=0"), "{notice_text}");
+        assert!(
+            notice_text.contains("output=C:/tmp/aionrs-bg/b0000007.log"),
+            "{notice_text}"
+        );
+        assert!(notice_text.contains("elapsed=2.3s"), "{notice_text}");
+        assert!(notice_text.contains("BashOutput"), "{notice_text}");
+        assert!(
+            !notice_text.contains("result:"),
+            "no output body in notice: {notice_text}"
+        );
+        let ContentBlock::Text { text: user_text } = &first.content[1] else {
+            panic!("expected text user block");
+        };
+        assert_eq!(user_text, "real user prompt");
+        assert_eq!(notifier.pending_len(), 0, "notice must be consumed");
+    }
+
+    #[tokio::test]
+    async fn run_start_skips_background_notice_acknowledged_by_tool() {
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            test_config(None),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        let notifier = background_notifier();
+        notifier.push_background(background_notice(
+            "b0000008",
+            aion_protocol::events::BackgroundTaskStatus::Failed,
+        ));
+        notifier.ack_background("b0000008");
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        engine.run("plain prompt", "msg-1").await.unwrap();
+
+        let requests = provider.requests();
+        let first = &requests[0].messages[0];
+        assert_eq!(first.content.len(), 1, "acknowledged notice must not be injected");
+        assert_eq!(message_text(first), "plain prompt");
+    }
+
+    #[tokio::test]
+    async fn mid_run_turn_boundary_injects_background_task_notice() {
+        let provider = SequenceProvider::new(vec![
+            Step::ToolUse {
+                id: "call_probe",
+                name: "NoticeProbe",
+            },
+            Step::Text("final answer"),
+        ]);
+        let notifier = background_notifier();
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(NoticeProbeTool {
+            notifier: Arc::clone(&notifier),
+            notice: Mutex::new(None),
+            background: Mutex::new(Some(background_notice(
+                "b0000009",
+                aion_protocol::events::BackgroundTaskStatus::Completed,
+            ))),
+        }));
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            test_config(None),
+            registry,
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        let result = engine.run("run the probe", "msg-1").await.unwrap();
+        assert_eq!(result.text, "final answer");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "tool round then final turn");
+        let first_request_text: String = requests[0].messages.iter().map(message_text).collect();
+        assert!(
+            !first_request_text.contains("b0000009"),
+            "notice must not appear before it is pushed: {first_request_text}"
+        );
+        let last = requests[1].messages.last().expect("notice message");
+        assert_eq!(last.role, Role::User);
+        let last_text = message_text(last);
+        assert!(
+            last_text.contains("automatic notices, not user requests"),
+            "{last_text}"
+        );
+        assert!(last_text.contains("b0000009"), "{last_text}");
+        assert!(last_text.contains("completed | exit=0"), "{last_text}");
+        assert_eq!(notifier.pending_len(), 0, "notice must be consumed at the boundary");
+    }
+
+    #[tokio::test]
+    async fn mixed_subagent_and_background_notices_merge_in_one_injected_block() {
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            test_config(None),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        let notifier = background_notifier();
+        notifier.push(notice("sa_1", "alpha", 1, "sub result"));
+        notifier.push_background(background_notice(
+            "b000000a",
+            aion_protocol::events::BackgroundTaskStatus::Completed,
+        ));
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        engine.run("go", "msg-1").await.unwrap();
+
+        let requests = provider.requests();
+        let first_text = message_text(&requests[0].messages[0]);
+        assert_eq!(
+            first_text.matches("[Background task notifications").count(),
+            1,
+            "{first_text}"
+        );
+        assert!(first_text.contains("alpha"), "{first_text}");
+        assert!(first_text.contains("b000000a"), "{first_text}");
+        let alpha_pos = first_text.find("alpha").unwrap();
+        let background_pos = first_text.find("b000000a").unwrap();
+        assert!(alpha_pos < background_pos, "FIFO order must be kept: {first_text}");
     }
 }

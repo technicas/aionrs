@@ -41,7 +41,7 @@ use crate::context::{SystemPromptCache, build_system_prompt_with_shell_and_tool_
 use crate::context_usage::PromptUsage;
 use crate::engine::AgentEngine;
 use crate::memory_tool::MemoryTool;
-use crate::output::{OutputSink, OutputSinkBackgroundObserver};
+use crate::output::{FanoutBackgroundObserver, OutputSink};
 use crate::plan::tools::{EnterPlanModeTool, ExitPlanModeTool};
 use crate::session::Session;
 use crate::skill_tool::SkillTool;
@@ -294,10 +294,12 @@ impl AgentBootstrap {
         let workspace = self.resolve_workspace_path();
         let provider = self.resolve_provider();
         let environment = self.resolve_environment(workspace)?;
+        let notifier = Arc::new(SubagentNotifier::from_settings(&self.config.subagent));
         let mut registry = self.build_builtin_registry(
             &environment.workspace,
             environment.memory_dir.as_deref(),
             self.ask_manager.as_ref(),
+            Arc::clone(&notifier),
         );
 
         let builtin_names = registry.tool_names();
@@ -306,7 +308,6 @@ impl AgentBootstrap {
         let skills = self.load_skills(&environment.workspace, mcp.manager.as_deref()).await;
         let prompt_usage = self.configure_system_prompt(&environment, &skills);
 
-        let notifier = Arc::new(SubagentNotifier::from_settings(&self.config.subagent));
         let subagent_manager = self.register_agent_tools(
             &mut registry,
             &provider,
@@ -388,6 +389,7 @@ impl AgentBootstrap {
         workspace_path: &Path,
         memory_dir: Option<&Path>,
         ask_manager: Option<&Arc<QuestionManager>>,
+        notifier: Arc<SubagentNotifier>,
     ) -> ToolRegistry {
         let file_cache = self.build_file_cache();
         let mut registry = ToolRegistry::new();
@@ -429,7 +431,7 @@ impl AgentBootstrap {
         registry.register(Box::new(apply_patch_tool));
         let background_tasks = Arc::new(
             BackgroundTaskManager::with_temp_dir()
-                .with_observer(Arc::new(OutputSinkBackgroundObserver::new(self.output.clone()))),
+                .with_observer(Arc::new(FanoutBackgroundObserver::new(self.output.clone(), notifier))),
         );
         registry.register(Box::new(
             ExecCommandTool::new_with_background_tasks(

@@ -529,7 +529,7 @@ impl AgentEngine {
     fn inject_subagent_notices_at_run_start(&mut self, content_blocks: &mut Vec<ContentBlock>) {
         if let Some(text) = self.drain_subagent_notice_message() {
             content_blocks.insert(0, ContentBlock::Text { text });
-            info!(target: "aion_agent", "injected background subagent notifications at run start");
+            info!(target: "aion_agent", "injected background task notifications at run start");
         }
     }
 
@@ -545,7 +545,7 @@ impl AgentEngine {
         self.push_history(Role::User, blocks);
         self.record_local_context_addition(added_tokens);
         self.save_session();
-        info!(target: "aion_agent", "injected background subagent notifications at turn boundary");
+        info!(target: "aion_agent", "injected background task notifications at turn boundary");
     }
 
     pub fn clear_cancel_flag(&mut self) {

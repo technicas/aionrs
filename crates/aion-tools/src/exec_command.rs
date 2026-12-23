@@ -103,7 +103,8 @@ impl Tool for ExecCommandTool {
          - Set run_in_background to true for long-running commands (dev servers, watchers, \
          large builds): it returns a task ID immediately and ignores timeout. Use \
          BashOutput to read/wait for output, ListBackgroundTasks to list tasks, and \
-         KillShell to stop the process tree.\n\n\
+         KillShell to stop the process tree. Terminal states are reported automatically \
+         in the conversation; do not poll — use BashOutput when you need the output body.\n\n\
          # Git safety\n\
          - Never force push, reset --hard, or use --no-verify unless explicitly asked.\n\
          - Prefer creating new commits over amending existing ones."

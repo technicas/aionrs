@@ -23,7 +23,14 @@ mod tests {
 
     use crate::output::OutputSink;
     use crate::output::null_sink::NullSink;
+    use crate::subagent::SubagentNotifier;
     use crate::tool_policy::ToolPolicy;
+
+    fn test_notifier() -> Arc<SubagentNotifier> {
+        Arc::new(SubagentNotifier::from_settings(
+            &aion_config::subagent::SubagentConfig::default(),
+        ))
+    }
 
     use super::*;
 
@@ -680,7 +687,7 @@ mod tests {
     #[tokio::test]
     async fn builtin_registry_registers_todo_write_and_policy_filters_it() {
         let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
-        let registry = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None);
+        let registry = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None, test_notifier());
         let names = registry.tool_names();
         assert!(
             names.iter().any(|name| name == "TodoWrite"),
@@ -770,7 +777,7 @@ mod tests {
     async fn builtin_registry_registers_memory_tool_only_with_memory_dir() {
         let mem = tempfile::tempdir().unwrap();
         let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
-        let with_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), Some(mem.path()), None);
+        let with_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), Some(mem.path()), None, test_notifier());
         let names = with_memory.tool_names();
         assert!(
             names.iter().any(|name| name == "Memory"),
@@ -783,7 +790,7 @@ mod tests {
             .expect("Memory definition");
         assert!(def.description.contains("MEMORY.md"));
 
-        let without_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None);
+        let without_memory = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None, test_notifier());
         let names = without_memory.tool_names();
         assert!(
             !names.iter().any(|name| name == "Memory"),
@@ -796,7 +803,7 @@ mod tests {
         let ask_manager = Arc::new(QuestionManager::new());
         let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
 
-        let with_ask = bootstrap.build_builtin_registry(Path::new("/tmp"), None, Some(&ask_manager));
+        let with_ask = bootstrap.build_builtin_registry(Path::new("/tmp"), None, Some(&ask_manager), test_notifier());
         let names = with_ask.tool_names();
         assert!(
             names.iter().any(|name| name == "AskUserQuestion"),
@@ -813,7 +820,7 @@ mod tests {
             "deny policy must keep unrelated tools"
         );
 
-        let without_ask = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None);
+        let without_ask = bootstrap.build_builtin_registry(Path::new("/tmp"), None, None, test_notifier());
         let names = without_ask.tool_names();
         assert!(
             !names.iter().any(|name| name == "AskUserQuestion"),

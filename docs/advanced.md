@@ -57,8 +57,16 @@ Notification rules:
 - The queue holds at most 16 undelivered notices (the oldest is dropped with a
   warning). Each excerpt is capped at `notify_excerpt_chars` characters and
   each rendered notice message at 4 KiB.
-- `notify_parent = false` disables notice generation and leaves the parent
-  prompt unchanged.
+- `notify_parent = false` disables sub-agent notice generation and leaves the
+  parent prompt unchanged.
+- Background commands started with `ExecCommand` `run_in_background=true` also
+  notify when they reach `completed`, `failed`, or `killed`, using the same
+  queue and injection boundaries. The notice carries the task id, status, exit
+  code, output path, and elapsed time — never the output body; read it with
+  `BashOutput`. `BashOutput`, `KillShell`, and `ListBackgroundTasks` acknowledge
+  terminal tasks they return so the same state is not delivered twice.
+  `notify_background_tasks = false` disables background command notices while
+  keeping host `background_task_update` events intact.
 - Background sub-agents emit lightweight `subagent_step` events
   (`running` / `done` / `error`) for tool-call lifecycles through
   `OutputSink::emit_subagent_step` (`ProtocolEvent::SubagentStep`). They carry
@@ -94,6 +102,7 @@ be resumed; `CloseAgent` is permanent.
 | `max_total` | 32 | 1–128 | Non-closed entries retained per session (running/completed/failed/interrupted; closed excluded) |
 | `notify_parent` | `true` | `true` / `false` | Queue a completion notice for the parent when a background sub-agent finishes (`completed` or `failed`) |
 | `notify_excerpt_chars` | 1000 | 0–4000 | Maximum result/error excerpt characters per notice (0 omits the excerpt) |
+| `notify_background_tasks` | `true` | `true` / `false` | Queue a notice for the conversation when a background `ExecCommand` task reaches a terminal state |
 
 ### Configuration
 
@@ -110,6 +119,7 @@ max_output_tokens = 4096
 max_total = 32
 notify_parent = true
 notify_excerpt_chars = 1000
+notify_background_tasks = true
 ```
 
 Exceeding `max_parallel` or `max_total` returns an explicit error and starts

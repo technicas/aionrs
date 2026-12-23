@@ -1152,6 +1152,7 @@ max_sessions = 20                # auto-cleanup oldest
 # max_total = 32                 # retained sub-agent entries per session, excluding closed (1-128)
 # notify_parent = true           # notify the parent when a background sub-agent completes or fails
 # notify_excerpt_chars = 1000    # max result/error excerpt chars per notice (0-4000; message capped at 4 KiB)
+# notify_background_tasks = true # notify the conversation when a background command reaches a terminal state
 
 # hook system: run shell commands at lifecycle events
 # Events: pre_tool_use, post_tool_use, post_tool_use_failure, stop,

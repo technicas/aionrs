@@ -70,6 +70,13 @@ pub struct BackgroundTaskUpdate {
 /// task lock is held.
 pub trait BackgroundTaskObserver: Send + Sync {
     fn on_background_task_update(&self, update: &BackgroundTaskUpdate);
+
+    /// Called after a tool call returned a terminal snapshot for `task_id`
+    /// (via `BashOutput`, `KillShell`, or `ListBackgroundTasks`), or when the
+    /// task list included a terminal task. Observers that queue completion
+    /// notices use this to acknowledge the task so the model does not receive
+    /// the same terminal state twice. Default implementation does nothing.
+    fn on_background_task_observed(&self, _task_id: &str) {}
 }
 
 #[derive(Debug)]
@@ -198,6 +205,15 @@ impl BackgroundTaskManager {
     fn notify(&self, update: Option<BackgroundTaskUpdate>) {
         if let (Some(observer), Some(update)) = (&self.observer, update) {
             observer.on_background_task_update(&update);
+        }
+    }
+
+    fn observe_terminal(&self, snapshot: &BackgroundTaskSnapshot) {
+        if snapshot.status == BackgroundTaskStatus::Running {
+            return;
+        }
+        if let Some(observer) = &self.observer {
+            observer.on_background_task_observed(&snapshot.id);
         }
     }
 
@@ -364,6 +380,7 @@ impl BackgroundTaskManager {
         state.read_offset = start + consumed as u64;
         drop(state);
         self.notify(pending_update.or(late_update));
+        self.observe_terminal(&snapshot);
 
         let output = match filter {
             Some(filter) if !filter.is_empty() => text
@@ -404,6 +421,7 @@ impl BackgroundTaskManager {
         }
         if let Some((snapshot, update)) = already_done {
             self.notify(update);
+            self.observe_terminal(&snapshot);
             return Ok(snapshot);
         }
         let deadline = Instant::now() + KILL_WAIT;
@@ -415,6 +433,7 @@ impl BackgroundTaskManager {
             };
             self.notify(update);
             if snapshot.status != BackgroundTaskStatus::Running {
+                self.observe_terminal(&snapshot);
                 tracing::info!(
                     target: "aion_tools",
                     task_id = %snapshot.id,
@@ -446,6 +465,9 @@ impl BackgroundTaskManager {
         }
         for update in updates {
             self.notify(Some(update));
+        }
+        for snapshot in &snapshots {
+            self.observe_terminal(snapshot);
         }
         snapshots.sort_by(|left, right| left.id.cmp(&right.id));
         snapshots

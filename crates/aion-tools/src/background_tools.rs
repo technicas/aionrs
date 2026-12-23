@@ -69,7 +69,9 @@ impl Tool for BashOutputTool {
          - Set wait to a millisecond timeout (0-30000) to wait for new output or for the task to exit; \
          without wait the call returns immediately.\n\
          - Set filter to return only lines containing that substring.\n\
-         - The result also reports the task status and exit code once finished."
+         - The result also reports the task status and exit code once finished.\n\
+         - Terminal states are reported automatically in the conversation; do not poll in a loop. \
+         Reading a terminal state here acknowledges it and suppresses that automatic notification."
     }
 
     fn input_schema(&self) -> JsonSchema {
@@ -172,7 +174,8 @@ impl Tool for KillShellTool {
     fn description(&self) -> &str {
         "Terminate a background command started by ExecCommand with run_in_background=true.\n\n\
          Kills the whole process tree and returns the final status; call BashOutput afterwards \
-         to read any output the command produced before exiting."
+         to read any output the command produced before exiting. Returning a terminal state \
+         acknowledges the task and suppresses its automatic completion notification."
     }
 
     fn input_schema(&self) -> JsonSchema {
@@ -258,7 +261,8 @@ impl Tool for ListBackgroundTasksTool {
 
     fn description(&self) -> &str {
         "List background commands started by ExecCommand with run_in_background=true, \
-         including their status, exit code and output file path."
+         including their status, exit code and output file path. Listing terminal tasks \
+         acknowledges them and suppresses their automatic completion notifications."
     }
 
     fn input_schema(&self) -> JsonSchema {

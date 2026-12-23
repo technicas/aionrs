@@ -40,6 +40,14 @@ pub struct SubagentConfig {
     /// notice message is additionally capped at 4 KiB in total.
     #[serde(default = "default_notify_excerpt_chars")]
     pub notify_excerpt_chars: usize,
+
+    /// Notify the conversation when a background `ExecCommand` task started
+    /// with `run_in_background` reaches a terminal `completed`, `failed`, or
+    /// `killed` state. The notice is injected at the next turn boundary or at
+    /// the start of the next run unless a background tool has already returned
+    /// the terminal state. Default true.
+    #[serde(default = "default_notify_background_tasks")]
+    pub notify_background_tasks: bool,
 }
 
 impl Default for SubagentConfig {
@@ -51,6 +59,7 @@ impl Default for SubagentConfig {
             max_total: default_max_total(),
             notify_parent: default_notify_parent(),
             notify_excerpt_chars: default_notify_excerpt_chars(),
+            notify_background_tasks: default_notify_background_tasks(),
         }
     }
 }
@@ -150,6 +159,10 @@ fn default_notify_parent() -> bool {
 
 fn default_notify_excerpt_chars() -> usize {
     1000
+}
+
+fn default_notify_background_tasks() -> bool {
+    true
 }
 
 /// Effective sub-agent limits consumed by the runtime.

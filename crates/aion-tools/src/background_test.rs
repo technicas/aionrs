@@ -513,17 +513,26 @@ mod observer_tests {
     #[derive(Default)]
     struct RecordingObserver {
         updates: Mutex<Vec<BackgroundTaskUpdate>>,
+        observed: Mutex<Vec<String>>,
     }
 
     impl RecordingObserver {
         fn updates(&self) -> Vec<BackgroundTaskUpdate> {
             self.updates.lock().unwrap().clone()
         }
+
+        fn observed(&self) -> Vec<String> {
+            self.observed.lock().unwrap().clone()
+        }
     }
 
     impl BackgroundTaskObserver for RecordingObserver {
         fn on_background_task_update(&self, update: &BackgroundTaskUpdate) {
             self.updates.lock().unwrap().push(update.clone());
+        }
+
+        fn on_background_task_observed(&self, task_id: &str) {
+            self.observed.lock().unwrap().push(task_id.to_string());
         }
     }
 
@@ -672,5 +681,94 @@ mod observer_tests {
             observer.updates().is_empty(),
             "dropping the manager must not emit terminal updates"
         );
+    }
+
+    #[tokio::test]
+    async fn read_reports_terminal_state_as_observed() {
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::default());
+        let manager = Arc::new(manager_with(observer.clone()));
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let snapshot = manager.spawn(&ok_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let read = manager.read(&snapshot.id, None, 0).await.unwrap();
+            assert!(
+                read.snapshot.status != BackgroundTaskStatus::Running || Instant::now() < deadline,
+                "task did not finish"
+            );
+            if read.snapshot.status != BackgroundTaskStatus::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        assert!(
+            observer.observed().contains(&snapshot.id),
+            "read of a terminal task must report it as observed: {:?}",
+            observer.observed()
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_reports_terminal_state_as_observed() {
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::default());
+        let manager = Arc::new(manager_with(observer.clone()));
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let snapshot = manager.spawn(&long_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+
+        let killed = manager.kill(&snapshot.id).await.unwrap();
+        assert_eq!(killed.status, BackgroundTaskStatus::Killed);
+        assert!(
+            observer.observed().contains(&snapshot.id),
+            "kill must report the task as observed: {:?}",
+            observer.observed()
+        );
+
+        // Killing an already-terminal task also reports observation.
+        let again = manager.kill(&snapshot.id).await.unwrap();
+        assert_eq!(again.status, BackgroundTaskStatus::Killed);
+        assert_eq!(
+            observer.observed().iter().filter(|id| *id == &snapshot.id).count(),
+            2,
+            "each terminal kill result reports observation"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_reports_only_terminal_tasks_as_observed() {
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::default());
+        let manager = Arc::new(manager_with(observer.clone()));
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+        let done = manager.spawn(&ok_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+        let running = manager.spawn(&long_cmd(), &shell, dir.path(), &HashMap::new()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let listed = manager.list();
+            let done_finished = listed
+                .iter()
+                .find(|task| task.id == done.id)
+                .is_some_and(|task| task.status == BackgroundTaskStatus::Completed);
+            if done_finished {
+                break;
+            }
+            assert!(Instant::now() < deadline, "task did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let observed = observer.observed();
+        assert!(
+            observed.contains(&done.id),
+            "terminal task must be observed: {observed:?}"
+        );
+        assert!(
+            !observed.contains(&running.id),
+            "running task must not be observed: {observed:?}"
+        );
+        let _ = manager.kill(&running.id).await;
     }
 }

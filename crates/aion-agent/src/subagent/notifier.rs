@@ -2,6 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use aion_config::subagent::SubagentConfig as SubagentSettings;
+use aion_protocol::events::BackgroundTaskStatus;
 
 /// Maximum number of undelivered completion notices kept in the queue.
 pub(crate) const MAX_PENDING_NOTICES: usize = 16;
@@ -10,11 +11,12 @@ pub(crate) const MAX_PENDING_NOTICES: usize = 16;
 /// the parent conversation.
 pub(crate) const MAX_NOTICE_MESSAGE_BYTES: usize = 4096;
 
-/// Bound on remembered `(subagent_id, run_seq)` acknowledgements.
+/// Bound on remembered acknowledgement keys.
 const MAX_ACKED_KEYS: usize = 1024;
 
-const NOTICE_HEADER: &str = "[Background subagent notifications - automatic notices, not user requests]";
-const NOTICE_FOOTER: &str = "(Use ListAgents or WaitAgent for the full result.)";
+const NOTICE_HEADER: &str = "[Background task notifications - automatic notices, not user requests]";
+const NOTICE_FOOTER: &str = "(Use ListAgents or WaitAgent for sub-agent results; use BashOutput or \
+ListBackgroundTasks for background command output.)";
 const ELLIPSIS: char = '…';
 
 /// Terminal state reported by a background sub-agent completion notice.
@@ -56,25 +58,60 @@ pub(crate) struct SubagentNotice {
     pub(crate) excerpt: String,
 }
 
+/// One queued completion notice for a background command started by
+/// `ExecCommand` with `run_in_background`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackgroundNotice {
+    pub(crate) task_id: String,
+    pub(crate) status: BackgroundTaskStatus,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) output_path: String,
+    pub(crate) elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+enum NoticeItem {
+    Subagent(SubagentNotice),
+    Background(BackgroundNotice),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum NoticeKey {
+    Subagent(String, u64),
+    Background(String),
+}
+
+impl NoticeItem {
+    fn key(&self) -> NoticeKey {
+        match self {
+            Self::Subagent(notice) => NoticeKey::Subagent(notice.subagent_id.clone(), notice.run_seq),
+            Self::Background(notice) => NoticeKey::Background(notice.task_id.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct NotifierState {
-    pending: VecDeque<SubagentNotice>,
-    acked: HashSet<(String, u64)>,
+    pending: VecDeque<NoticeItem>,
+    acked: HashSet<NoticeKey>,
     dropped: usize,
 }
 
-/// In-memory queue of background sub-agent completion notices shared between
-/// the sub-agent runtime (producer) and the parent engine (consumer).
+/// In-memory queue of background completion notices shared between the
+/// sub-agent runtime and background command manager (producers) and the parent
+/// engine (consumer).
 ///
 /// Notices are produced synchronously at the terminal transition so they can
 /// never be lost to a polling race. The parent engine drains them at safe
 /// boundaries: the start of a run and before every model turn. Lifecycle tools
 /// that return a terminal snapshot (`WaitAgent`, `ListAgents`, `InterruptAgent`,
-/// `CloseAgent`, and starting a new run via `SendMessage`/`ResumeAgent`) `ack`
-/// the observed `(subagent_id, run_seq)` so the same result is not delivered
-/// twice.
+/// `CloseAgent`, and starting a new run via `SendMessage`/`ResumeAgent` for
+/// sub-agents; `BashOutput`, `KillShell`, and `ListBackgroundTasks` for
+/// background commands) `ack` the observed entry so the same result is not
+/// delivered twice.
 pub(crate) struct SubagentNotifier {
-    enabled: bool,
+    notify_subagent: bool,
+    notify_background: bool,
     excerpt_chars: usize,
     state: Mutex<NotifierState>,
 }
@@ -82,28 +119,30 @@ pub(crate) struct SubagentNotifier {
 impl SubagentNotifier {
     pub(crate) fn new(enabled: bool, excerpt_chars: usize) -> Self {
         Self {
-            enabled,
+            notify_subagent: enabled,
+            notify_background: false,
             excerpt_chars,
             state: Mutex::new(NotifierState::default()),
         }
     }
 
+    /// Enable or disable terminal notifications for background commands.
+    pub(crate) fn with_background_notifications(mut self, enabled: bool) -> Self {
+        self.notify_background = enabled;
+        self
+    }
+
     pub(crate) fn from_settings(settings: &SubagentSettings) -> Self {
         Self::new(settings.notify_parent, settings.notify_excerpt_chars)
+            .with_background_notifications(settings.notify_background_tasks)
     }
 
     fn lock_state(&self) -> MutexGuard<'_, NotifierState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queue a completion notice. No-op when `notify_parent` is disabled or
-    /// when the same `(subagent_id, run_seq)` was already acknowledged.
-    pub(crate) fn push(&self, mut notice: SubagentNotice) {
-        if !self.enabled {
-            return;
-        }
-        notice.excerpt = truncate_excerpt(&notice.excerpt, self.excerpt_chars);
-        let key = (notice.subagent_id.clone(), notice.run_seq);
+    fn enqueue(&self, notice: NoticeItem) {
+        let key = notice.key();
         let mut state = self.lock_state();
         if state.acked.remove(&key) {
             return;
@@ -112,43 +151,102 @@ impl SubagentNotifier {
             && let Some(dropped) = state.pending.pop_front()
         {
             state.dropped = state.dropped.saturating_add(1);
-            tracing::warn!(
-                target: "aion_agent",
-                subagent_id = %dropped.subagent_id,
-                run_seq = dropped.run_seq,
-                dropped = state.dropped,
-                "subagent notification queue full; dropped oldest notice"
-            );
+            match &dropped {
+                NoticeItem::Subagent(subagent) => tracing::warn!(
+                    target: "aion_agent",
+                    subagent_id = %subagent.subagent_id,
+                    run_seq = subagent.run_seq,
+                    dropped = state.dropped,
+                    "background notification queue full; dropped oldest notice"
+                ),
+                NoticeItem::Background(background) => tracing::warn!(
+                    target: "aion_agent",
+                    task_id = %background.task_id,
+                    dropped = state.dropped,
+                    "background notification queue full; dropped oldest notice"
+                ),
+            }
         }
         state.pending.push_back(notice);
+    }
+
+    /// Queue a sub-agent completion notice. No-op when `notify_parent` is
+    /// disabled or when the same `(subagent_id, run_seq)` was already
+    /// acknowledged.
+    pub(crate) fn push(&self, mut notice: SubagentNotice) {
+        if !self.notify_subagent {
+            return;
+        }
+        notice.excerpt = truncate_excerpt(&notice.excerpt, self.excerpt_chars);
+        self.enqueue(NoticeItem::Subagent(notice));
+    }
+
+    /// Queue a background command terminal notice. No-op when
+    /// `notify_background_tasks` is disabled or when the task was already
+    /// acknowledged.
+    pub(crate) fn push_background(&self, notice: BackgroundNotice) {
+        if !self.notify_background {
+            return;
+        }
+        self.enqueue(NoticeItem::Background(notice));
+    }
+
+    fn acknowledge(&self, key: NoticeKey) {
+        let mut state = self.lock_state();
+        state.pending.retain(|item| item.key() != key);
+        if state.acked.len() >= MAX_ACKED_KEYS {
+            state.acked.clear();
+        }
+        state.acked.insert(key);
     }
 
     /// Mark `(subagent_id, run_seq)` as already observed by the parent.
     /// Removes a queued notice for that run and suppresses a late arrival.
     pub(crate) fn ack(&self, subagent_id: &str, run_seq: u64) {
-        if !self.enabled {
+        if !self.notify_subagent {
             return;
         }
-        let mut state = self.lock_state();
-        state
-            .pending
-            .retain(|notice| !(notice.subagent_id == subagent_id && notice.run_seq == run_seq));
-        if state.acked.len() >= MAX_ACKED_KEYS {
-            state.acked.clear();
-        }
-        state.acked.insert((subagent_id.to_owned(), run_seq));
+        self.acknowledge(NoticeKey::Subagent(subagent_id.to_owned(), run_seq));
     }
 
-    /// Drain all pending notices in completion order.
+    /// Mark a background command task as already observed by the parent.
+    /// Removes a queued notice for that task and suppresses a late arrival.
+    pub(crate) fn ack_background(&self, task_id: &str) {
+        if !self.notify_background {
+            return;
+        }
+        self.acknowledge(NoticeKey::Background(task_id.to_owned()));
+    }
+
+    /// Drain pending sub-agent notices in completion order.
+    ///
+    /// Background notices, if any, stay queued for [`Self::drain_message`].
+    #[cfg(test)]
     pub(crate) fn drain(&self) -> Vec<SubagentNotice> {
         let mut state = self.lock_state();
         let mut drained = Vec::new();
-        while let Some(notice) = state.pending.pop_front() {
-            let key = (notice.subagent_id.clone(), notice.run_seq);
-            if state.acked.remove(&key) {
+        let mut remaining = VecDeque::with_capacity(state.pending.len());
+        while let Some(item) = state.pending.pop_front() {
+            if state.acked.remove(&item.key()) {
                 continue;
             }
-            drained.push(notice);
+            match item {
+                NoticeItem::Subagent(notice) => drained.push(notice),
+                other => remaining.push_back(other),
+            }
+        }
+        state.pending = remaining;
+        drained
+    }
+
+    fn drain_items(&self) -> Vec<NoticeItem> {
+        let mut state = self.lock_state();
+        let mut drained = Vec::new();
+        while let Some(item) = state.pending.pop_front() {
+            if state.acked.remove(&item.key()) {
+                continue;
+            }
+            drained.push(item);
         }
         drained
     }
@@ -156,7 +254,7 @@ impl SubagentNotifier {
     /// Drain all pending notices and render them into one message, or `None`
     /// when the queue is empty.
     pub(crate) fn drain_message(&self) -> Option<String> {
-        let notices = self.drain();
+        let notices = self.drain_items();
         if notices.is_empty() {
             return None;
         }
@@ -180,19 +278,22 @@ impl SubagentNotifier {
 /// request) and never exceeds [`MAX_NOTICE_MESSAGE_BYTES`]. When the full
 /// excerpts do not fit, each excerpt is truncated to an equal share of the
 /// remaining byte budget; metadata lines stay intact.
-pub(crate) fn format_notices(notices: &[SubagentNotice]) -> String {
+fn format_notices(notices: &[NoticeItem]) -> String {
     if notices.is_empty() {
         return String::new();
     }
     let meta: Vec<String> = notices.iter().map(format_meta_line).collect();
     let excerpt_sources: Vec<Option<(String, String)>> = notices
         .iter()
-        .map(|notice| {
-            if notice.excerpt.is_empty() {
-                None
-            } else {
-                Some((format!("  {}: ", notice.status.excerpt_label()), notice.excerpt.clone()))
+        .map(|notice| match notice {
+            NoticeItem::Subagent(notice) => {
+                if notice.excerpt.is_empty() {
+                    None
+                } else {
+                    Some((format!("  {}: ", notice.status.excerpt_label()), notice.excerpt.clone()))
+                }
             }
+            NoticeItem::Background(_) => None,
         })
         .collect();
 
@@ -208,7 +309,7 @@ pub(crate) fn format_notices(notices: &[SubagentNotice]) -> String {
     let base = render_notices(&meta, &vec![None; meta.len()]);
     if base.len() >= MAX_NOTICE_MESSAGE_BYTES {
         let summary = format!(
-            "{NOTICE_HEADER}\n{} background subagent notice(s) omitted; use ListAgents or WaitAgent.",
+            "{NOTICE_HEADER}\n{} notification(s) omitted; use ListAgents, WaitAgent, BashOutput, or ListBackgroundTasks.",
             notices.len()
         );
         return truncate_utf8_bytes(&summary, MAX_NOTICE_MESSAGE_BYTES, "");
@@ -259,17 +360,33 @@ fn render_notices(meta: &[String], excerpt_lines: &[Option<String>]) -> String {
     out
 }
 
-fn format_meta_line(notice: &SubagentNotice) -> String {
-    format!(
-        "- {} ({}): {} | turns={} | tokens={} in / {} out | elapsed={:.1}s",
-        notice.name,
-        notice.subagent_id,
-        notice.status.label(),
-        notice.turns,
-        notice.tokens_in,
-        notice.tokens_out,
-        notice.elapsed_ms as f64 / 1000.0
-    )
+fn format_meta_line(notice: &NoticeItem) -> String {
+    match notice {
+        NoticeItem::Subagent(notice) => format!(
+            "- {} ({}): {} | turns={} | tokens={} in / {} out | elapsed={:.1}s",
+            notice.name,
+            notice.subagent_id,
+            notice.status.label(),
+            notice.turns,
+            notice.tokens_in,
+            notice.tokens_out,
+            notice.elapsed_ms as f64 / 1000.0
+        ),
+        NoticeItem::Background(notice) => {
+            let exit = notice
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            format!(
+                "- {}: {} | exit={} | output={} | elapsed={:.1}s",
+                notice.task_id,
+                notice.status.as_str(),
+                exit,
+                notice.output_path,
+                notice.elapsed_ms as f64 / 1000.0
+            )
+        }
+    }
 }
 
 fn truncate_excerpt(text: &str, max_chars: usize) -> String {

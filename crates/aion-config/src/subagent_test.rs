@@ -94,4 +94,20 @@ max_total = 12
         .clamped();
         assert_eq!(clamped.notify_excerpt_chars, SubagentConfig::MAX_NOTIFY_EXCERPT_CHARS);
     }
+
+    #[test]
+    fn notify_background_tasks_defaults_true_and_parses_false() {
+        let config = SubagentConfig::default();
+        assert!(config.notify_background_tasks);
+
+        let parsed: SubagentConfig = toml::from_str("max_parallel = 2\n").unwrap();
+        assert!(parsed.notify_background_tasks);
+
+        let disabled: SubagentConfig = toml::from_str("notify_background_tasks = false\n").unwrap();
+        assert!(!disabled.notify_background_tasks);
+
+        // Independent from notify_parent.
+        let parent_off: SubagentConfig = toml::from_str("notify_parent = false\n").unwrap();
+        assert!(parent_off.notify_background_tasks);
+    }
 }
