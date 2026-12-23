@@ -581,8 +581,13 @@ async fn background_subagent_emits_start_and_stop_hooks_with_env() {
 
     async fn wait_marker(path: &std::path::Path) -> String {
         for _ in 0..2000 {
+            // Set-Content creates the file before writing its value; skip
+            // empty reads so a partially written marker is not returned.
             if let Ok(text) = std::fs::read_to_string(path) {
-                return text.trim().to_string();
+                let trimmed = text.trim().to_string();
+                if !trimmed.is_empty() {
+                    return trimmed;
+                }
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
