@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::agents::AgentConfig;
 use crate::auth::{AuthConfig, OAuthManager};
 use crate::compact::CompactConfig;
 use crate::compat::ProviderCompat;
@@ -105,6 +106,11 @@ pub struct ConfigFile {
     /// Sub-agent limits and defaults. Only the user-level config is honored.
     #[serde(default)]
     pub subagent: SubagentConfig,
+
+    /// Custom sub-agent definitions (`[agents.<name>]`). Only the user-level
+    /// config is honored; a repository's `.aionrs.toml` cannot define agents.
+    #[serde(default)]
+    pub agents: HashMap<String, AgentConfig>,
 
     /// Language servers: `[lsp.<language>]` tables. Only the user-level
     /// config is honored (a project file must not choose executables).
@@ -319,6 +325,9 @@ pub struct Config {
     pub compact: CompactConfig,
     pub plan: PlanConfig,
     pub subagent: SubagentConfig,
+    /// Custom user-defined sub-agent profiles (empty unless the user-level
+    /// config defines `[agents.<name>]`).
+    pub agents: HashMap<String, AgentConfig>,
     pub lsp: LspConfig,
     pub shell: ShellConfig,
     pub file_cache: FileCacheConfig,
@@ -485,6 +494,7 @@ impl Config {
             compact: merged.compact,
             plan: merged.plan,
             subagent: merged.subagent.clamped(),
+            agents: merged.agents,
             lsp: merged.lsp.normalized(),
             shell: merged.shell,
             file_cache: merged.file_cache,
@@ -694,7 +704,7 @@ fn load_config_file(path: &Path) -> ConfigFile {
 }
 
 /// Merge two config files. Project overrides global.
-fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
+pub(crate) fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
     // Read from the user-level config only: a project file must not be able
     // to trust its own hooks.
     let trust_project_hooks = global.trust_project_hooks;
@@ -810,6 +820,16 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
     }
     let subagent = global.subagent;
 
+    // Custom agents: only the user-level config may define them, so a
+    // repository cannot ship its own agent prompts or tool restrictions.
+    if !project.agents.is_empty() {
+        tracing::warn!(
+            target: "aion_config",
+            "[agents] settings in the project config are ignored; configure them in the user-level config"
+        );
+    }
+    let agents = global.agents;
+
     // Language servers: only the user-level config may define them. Starting
     // executables chosen by a repository's .aionrs.toml would let a repo pick
     // which binaries aionrs spawns.
@@ -864,6 +884,7 @@ fn merge_config_files(global: ConfigFile, project: ConfigFile) -> ConfigFile {
         compact,
         plan,
         subagent,
+        agents,
         lsp,
         shell,
         file_cache,

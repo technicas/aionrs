@@ -196,6 +196,9 @@ run_in_background only when you have independent work to do meanwhile.
 Wait for the automatic completion notice or call WaitAgent.
  - Background commands and background sub-agents notify you automatically when they finish. \
 {hint}
+ - Choose a sub-agent type with subagent_type: \"explore\" for read-only investigation \
+(Read/Grep/Glob only), \"verifier\" for independent read-only verification, or omit it / use \
+\"general\" for general implementation work that needs write or command tools.
  - When new work overlaps with an existing sub-agent's context, continue that agent \
 with SendMessage or ResumeAgent instead of spawning a fresh one.
  - Treat sub-agent replies as evidence and summaries. Read, check, and synthesize \
@@ -214,7 +217,9 @@ fn verification_guidance(tool_policy: &ToolPolicy) -> String {
 # Verifying your work
  - A non-trivial change — three or more files, a public API or protocol, configuration or \
 infrastructure, or a data migration — needs an independent verification pass before you \
-report completion. Spawn a fresh sub-agent with a focused verification prompt, or run \
+report completion. Spawn a fresh sub-agent with a focused verification prompt \
+(prefer subagent_type: \"verifier\" for read-only checks; if tests must actually run, run the \
+command yourself or use an agent allowed to execute commands and pass the output along), or run \
 explicit independent checks; your own review alone does not count as verification.
  - Record the exact commands you ran and what they reported. Do not call work verified \
 without the command output behind it.

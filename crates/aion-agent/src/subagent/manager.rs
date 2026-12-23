@@ -139,8 +139,12 @@ impl SubagentManager {
             return Err("No tasks provided".to_string());
         }
         let limits = self.limits();
+        // Resolve every type/ChildSpec before creating any entry so an unknown
+        // type or invalid profile rejects the whole batch.
+        let mut specs = Vec::with_capacity(configs.len());
         for config in &configs {
             validate_task_config(config, &limits)?;
+            specs.push(self.spawner.resolve_child_spec(config)?);
         }
 
         let mut entries = self.lock_entries();
@@ -168,7 +172,7 @@ impl SubagentManager {
         }
 
         let mut snapshots = Vec::with_capacity(configs.len());
-        for config in configs {
+        for (config, spec) in configs.into_iter().zip(specs) {
             let id = generate_id(&entries);
             let order = self.next_order.fetch_add(1, Ordering::Relaxed);
             let cancel = Arc::new(CancelFlag::new());
@@ -184,6 +188,7 @@ impl SubagentManager {
                 id.clone(),
                 order,
                 &config,
+                spec.agent_type.clone(),
                 parent_call_id.clone(),
                 Arc::clone(&cancel),
                 cmd_tx.clone(),
@@ -193,13 +198,9 @@ impl SubagentManager {
                 Arc::clone(&step_tracker),
             ));
             let step_sink: Arc<dyn OutputSink> = Arc::new(SubagentStepSink::new(Arc::clone(&step_tracker)));
-            let engine = self.spawner.build_background_engine(
-                &config.name,
-                config.max_turns,
-                config.max_tokens,
-                Arc::clone(&cancel),
-                step_sink,
-            );
+            let engine = self
+                .spawner
+                .build_background_engine(&config, &spec, Arc::clone(&cancel), step_sink);
             let driver_entry = Arc::clone(&entry);
             let output = Arc::clone(&self.output);
             let handle = tokio::spawn(run_driver(

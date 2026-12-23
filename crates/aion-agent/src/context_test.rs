@@ -1456,4 +1456,46 @@ mod tests {
         assert!(board.contains("do not maintain both"), "{board}");
         assert!(board.contains("does not edit files"), "{board}");
     }
+
+    #[test]
+    fn delegation_guidance_mentions_explore_and_verifier_types() {
+        let result = build_with_policy(&ToolPolicy::Unrestricted);
+        let delegation = result
+            .split("# Delegating to sub-agents")
+            .nth(1)
+            .and_then(|tail| tail.split("# Verifying your work").next())
+            .expect("delegation section");
+        assert!(delegation.contains("subagent_type"), "{delegation}");
+        assert!(delegation.contains("\"explore\""), "{delegation}");
+        assert!(delegation.contains("\"verifier\""), "{delegation}");
+        assert!(delegation.contains("\"general\""), "{delegation}");
+        assert!(delegation.contains("Read/Grep/Glob"), "{delegation}");
+
+        let denied_spawn = build_with_policy(&ToolPolicy::deny(["Spawn"]));
+        assert!(!denied_spawn.contains("# Delegating to sub-agents"));
+    }
+
+    #[test]
+    fn verification_guidance_prefers_verifier_type() {
+        let result = build_with_policy(&ToolPolicy::Unrestricted);
+        let verification = result
+            .split("# Verifying your work")
+            .nth(1)
+            .and_then(|tail| tail.split("CUSTOM_MARKER").next())
+            .expect("verification section");
+        assert!(
+            verification.contains("prefer subagent_type: \"verifier\""),
+            "{verification}"
+        );
+        assert!(verification.contains("read-only checks"), "{verification}");
+        assert!(
+            verification.contains("run the command yourself"),
+            "commands must still be run by the parent or a non-read-only agent: {verification}"
+        );
+        assert!(verification.contains("independent verification"), "{verification}");
+        assert!(
+            verification.contains("own review alone does not count as verification"),
+            "{verification}"
+        );
+    }
 }

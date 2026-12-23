@@ -22,6 +22,7 @@ fn make_entry() -> (Arc<SubagentEntry>, mpsc::UnboundedReceiver<SubagentCommand>
         max_turns: 5,
         max_tokens: 1024,
         system_prompt: None,
+        agent_type: None,
     };
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (updates_tx, _) = watch::channel(0u64);
@@ -36,6 +37,7 @@ fn make_entry() -> (Arc<SubagentEntry>, mpsc::UnboundedReceiver<SubagentCommand>
         "sa_test0001".to_string(),
         0,
         &config,
+        None,
         Some("call_1".to_string()),
         Arc::new(CancelFlag::new()),
         cmd_tx,
@@ -240,6 +242,7 @@ fn make_entry_with_notifier() -> (
         max_turns: 5,
         max_tokens: 1024,
         system_prompt: None,
+        agent_type: None,
     };
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (updates_tx, _) = watch::channel(0u64);
@@ -255,6 +258,7 @@ fn make_entry_with_notifier() -> (
         "sa_test0002".to_string(),
         0,
         &config,
+        None,
         None,
         Arc::new(CancelFlag::new()),
         cmd_tx,

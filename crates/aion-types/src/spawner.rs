@@ -15,6 +15,9 @@ pub struct SubAgentConfig {
     pub max_tokens: u32,
     /// Optional system prompt override
     pub system_prompt: Option<String>,
+    /// Resolved sub-agent type name (`explore`, `verifier`, or a custom
+    /// configured agent). `None` means the default `general` behavior.
+    pub agent_type: Option<String>,
 }
 
 /// Overrides applied when spawning a fork-mode skill sub-agent.

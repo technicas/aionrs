@@ -606,6 +606,7 @@ async fn foreground_subagent_emits_start_and_stop_hooks_with_env() {
             max_turns: 5,
             max_tokens: 512,
             system_prompt: None,
+            agent_type: None,
         })
         .await;
     assert!(!result.is_error, "unexpected error: {}", result.text);
@@ -644,6 +645,7 @@ async fn subagent_inherits_parent_tool_hooks() {
             max_turns: 5,
             max_tokens: 512,
             system_prompt: None,
+            agent_type: None,
         })
         .await;
     assert!(!result.is_error, "unexpected error: {}", result.text);

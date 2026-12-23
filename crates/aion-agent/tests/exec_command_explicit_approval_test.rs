@@ -170,6 +170,7 @@ async fn subagents_cannot_bypass_the_switch_via_spawn() {
             max_turns: 5,
             max_tokens: 512,
             system_prompt: None,
+            agent_type: None,
         })
         .await;
 

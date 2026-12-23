@@ -77,14 +77,15 @@ async fn list_agents_formats_entries_and_hides_closed() {
     assert!(!listed.is_error, "{}", listed.content);
     let line = listed.content.lines().next().expect("one agent line");
     let columns: Vec<&str> = line.split(" | ").collect();
-    assert_eq!(columns.len(), 7, "unexpected columns: {line}");
+    assert_eq!(columns.len(), 8, "unexpected columns: {line}");
     assert_eq!(columns[0], snapshot.id);
     assert_eq!(columns[1], "worker");
-    assert_eq!(columns[2], "running");
-    assert_eq!(columns[3], "0");
-    assert_eq!(columns[4], "0/0");
-    assert!(columns[5].ends_with("ms"), "elapsed column: {}", columns[5]);
-    assert_eq!(columns[6], "summarize src/a");
+    assert_eq!(columns[2], "general");
+    assert_eq!(columns[3], "running");
+    assert_eq!(columns[4], "0");
+    assert_eq!(columns[5], "0/0");
+    assert!(columns[6].ends_with("ms"), "elapsed column: {}", columns[6]);
+    assert_eq!(columns[7], "summarize src/a");
 
     let invalid = tool.execute(json!({ "include_closed": "yes" })).await;
     assert!(invalid.is_error);

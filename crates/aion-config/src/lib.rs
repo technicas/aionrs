@@ -1,5 +1,6 @@
 // Configuration layer: runtime Config, ProviderCompat, auth, hooks, provider-specific configs.
 
+pub mod agents;
 pub mod auth;
 pub mod compact;
 pub mod compat;

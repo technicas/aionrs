@@ -126,8 +126,13 @@ fn truncate_result(text: &str) -> String {
 }
 
 fn render_subagent_snapshot(snapshot: &SubagentSnapshot) -> String {
+    let agent_line = snapshot
+        .agent_type
+        .as_deref()
+        .map(|agent_type| format!("\nAgent: {agent_type}"))
+        .unwrap_or_default();
     let mut content = format!(
-        "Task ID: {}\nType: subagent\nName: {}\nStatus: {}\nTurns: {}\nTokens: {} in / {} out\nElapsed: {}ms\nPrompt: {}",
+        "Task ID: {}\nType: subagent\nName: {}{agent_line}\nStatus: {}\nTurns: {}\nTokens: {} in / {} out\nElapsed: {}ms\nPrompt: {}",
         snapshot.id,
         snapshot.name,
         snapshot.status,

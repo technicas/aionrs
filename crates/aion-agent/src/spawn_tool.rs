@@ -10,6 +10,7 @@ use aion_types::tool::{JsonSchema, ToolResult};
 
 use crate::spawner::{AgentSpawner, SubAgentConfig};
 use crate::subagent::SubagentManager;
+use crate::subagent::agents::{AgentProfile, AgentRegistry};
 
 pub struct SpawnTool {
     spawner: Arc<AgentSpawner>,
@@ -36,7 +37,7 @@ impl SpawnTool {
     }
 
     async fn execute_inner(&self, input: Value, parent_call_id: Option<&str>) -> ToolResult {
-        let tasks = match parse_tasks(&input, &self.limits) {
+        let tasks = match parse_tasks(&input, &self.limits, self.spawner.agent_registry()) {
             Ok(tasks) => tasks,
             Err(e) => {
                 return ToolResult {
@@ -90,7 +91,12 @@ impl SpawnTool {
                 Ok(snapshots) => {
                     let lines: Vec<String> = snapshots
                         .iter()
-                        .map(|snapshot| format!("Started subagent {} ({})", snapshot.id, snapshot.name))
+                        .map(|snapshot| match &snapshot.agent_type {
+                            Some(agent_type) => {
+                                format!("Started subagent {} ({}) [{}]", snapshot.id, snapshot.name, agent_type)
+                            }
+                            None => format!("Started subagent {} ({})", snapshot.id, snapshot.name),
+                        })
                         .collect();
                     ToolResult {
                         content: lines.join("\n"),
@@ -104,15 +110,21 @@ impl SpawnTool {
             };
         }
 
+        let agent_types: Vec<Option<String>> = tasks.iter().map(|task| task.agent_type.clone()).collect();
         let results = self.spawner.spawn_parallel(tasks).await;
 
         let output: Vec<String> = results
             .iter()
-            .map(|r| {
+            .zip(agent_types)
+            .map(|(r, agent_type)| {
                 let status = if r.is_error { "ERROR" } else { "OK" };
+                let header = match agent_type {
+                    Some(agent_type) => format!("## {} [{}] [{}]", r.name, agent_type, status),
+                    None => format!("## {} [{}]", r.name, status),
+                };
                 format!(
-                    "## {} [{}]\n{}\n[turns: {} | tokens: {} in / {} out]",
-                    r.name, status, r.text, r.turns, r.usage.input_tokens, r.usage.output_tokens
+                    "{header}\n{}\n[turns: {} | tokens: {} in / {} out]",
+                    r.text, r.turns, r.usage.input_tokens, r.usage.output_tokens
                 )
             })
             .collect();
@@ -133,6 +145,11 @@ fn build_description(limits: &SubagentLimits) -> String {
          - Maximum {} sub-agents per call.\n\
          - Each sub-agent runs up to {} model turns with a {} token output limit \
          (override per task with max_turns / max_output_tokens).\n\
+         - Optional subagent_type (alias: agent), per task or as a top-level default: \
+         \"explore\" for read-only investigation (Read/Grep/Glob), \"verifier\" for read-only \
+         independent verification, \"general\" (default) for a general-purpose worker, or a \
+         configured agent name. An unknown type fails the whole call without starting any \
+         sub-agent.\n\
          - Every prompt must be a self-contained briefing: the goal, relevant file paths and \
          line references, constraints, and the expected output. Understand the problem and \
          decide the approach yourself first — do not delegate the thinking.\n\
@@ -198,10 +215,26 @@ impl Tool for SpawnTool {
                                 "minimum": min_output_tokens,
                                 "maximum": max_output_tokens,
                                 "description": "Optional output token limit for this task"
+                            },
+                            "subagent_type": {
+                                "type": "string",
+                                "description": "Optional sub-agent type: 'explore' (read-only investigation: Read/Grep/Glob), 'verifier' (read-only verification), 'general' (default general-purpose worker), or a configured agent name. Per-task value overrides the top-level value."
+                            },
+                            "agent": {
+                                "type": "string",
+                                "description": "Alias for subagent_type."
                             }
                         },
                         "required": ["name", "prompt"]
                     }
+                },
+                "subagent_type": {
+                    "type": "string",
+                    "description": "Default sub-agent type for tasks that do not set their own: 'explore', 'verifier', 'general', or a configured agent name."
+                },
+                "agent": {
+                    "type": "string",
+                    "description": "Alias for subagent_type."
                 },
                 "run_in_background": {
                     "type": "boolean",
@@ -245,8 +278,9 @@ impl Tool for SpawnTool {
     }
 }
 
-fn parse_tasks(input: &Value, limits: &SubagentLimits) -> Result<Vec<SubAgentConfig>, String> {
+fn parse_tasks(input: &Value, limits: &SubagentLimits, agents: &AgentRegistry) -> Result<Vec<SubAgentConfig>, String> {
     let tasks_arr = input["tasks"].as_array().ok_or("Missing or invalid 'tasks' array")?;
+    let top_type = select_type_name(input)?;
 
     let mut configs = Vec::new();
     for task in tasks_arr {
@@ -258,8 +292,11 @@ fn parse_tasks(input: &Value, limits: &SubagentLimits) -> Result<Vec<SubAgentCon
             .as_str()
             .ok_or("Each task must have a 'prompt' string")?
             .to_string();
-        let max_turns = parse_task_max_turns(task, limits)?;
-        let max_tokens = parse_task_max_output_tokens(task, limits)?;
+        let task_type = select_type_name(task)?;
+        let profile = agents.resolve_selection(task_type.or(top_type))?;
+        let agent_type = profile.map(|profile| profile.name.clone());
+        let max_turns = parse_task_max_turns(task, limits, profile)?;
+        let max_tokens = parse_task_max_output_tokens(task, limits, profile)?;
 
         configs.push(SubAgentConfig {
             name,
@@ -267,15 +304,55 @@ fn parse_tasks(input: &Value, limits: &SubagentLimits) -> Result<Vec<SubAgentCon
             max_turns,
             max_tokens,
             system_prompt: None,
+            agent_type,
         });
     }
 
     Ok(configs)
 }
 
-fn parse_task_max_turns(task: &Value, limits: &SubagentLimits) -> Result<usize, String> {
+fn parse_type_field<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Some(_) => Err(format!("'{key}' must be a string")),
+    }
+}
+
+/// Read `subagent_type` and its `agent` alias at one level, rejecting a
+/// disagreement and treating an empty string as unspecified.
+fn select_type_name(value: &Value) -> Result<Option<&str>, String> {
+    let primary = parse_type_field(value, "subagent_type")?;
+    let alias = parse_type_field(value, "agent")?;
+    match (primary, alias) {
+        (Some(primary), Some(alias)) => {
+            if !primary.eq_ignore_ascii_case(alias) {
+                return Err("'subagent_type' and 'agent' disagree".to_string());
+            }
+            Ok(Some(primary))
+        }
+        (Some(primary), None) => Ok(Some(primary)),
+        (None, Some(alias)) => Ok(Some(alias)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_task_max_turns(
+    task: &Value,
+    limits: &SubagentLimits,
+    profile: Option<&AgentProfile>,
+) -> Result<usize, String> {
     match task.get("max_turns") {
-        None | Some(Value::Null) => Ok(limits.max_turns),
+        None | Some(Value::Null) => Ok(profile
+            .map(|profile| profile.default_max_turns(limits))
+            .unwrap_or(limits.max_turns)),
         Some(value) => match value.as_u64() {
             Some(turns) if (1..=limits.max_turns as u64).contains(&turns) => Ok(turns as usize),
             _ => Err(format!(
@@ -286,10 +363,16 @@ fn parse_task_max_turns(task: &Value, limits: &SubagentLimits) -> Result<usize, 
     }
 }
 
-fn parse_task_max_output_tokens(task: &Value, limits: &SubagentLimits) -> Result<u32, String> {
+fn parse_task_max_output_tokens(
+    task: &Value,
+    limits: &SubagentLimits,
+    profile: Option<&AgentProfile>,
+) -> Result<u32, String> {
     let min = SubagentSettings::MIN_MAX_OUTPUT_TOKENS;
     match task.get("max_output_tokens") {
-        None | Some(Value::Null) => Ok(limits.max_output_tokens),
+        None | Some(Value::Null) => Ok(profile
+            .map(|profile| profile.default_max_output_tokens(limits))
+            .unwrap_or(limits.max_output_tokens)),
         Some(value) => match value.as_u64() {
             Some(tokens) if (u64::from(min)..=u64::from(limits.max_output_tokens)).contains(&tokens) => {
                 Ok(tokens as u32)

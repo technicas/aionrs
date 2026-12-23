@@ -277,7 +277,10 @@ async fn task_output_reads_incremental_output_and_exit_status() {
     let until_terminal = if is_command_terminal(&first) {
         first
     } else {
-        task_output_until_terminal(&f, &id, None).await
+        let mut combined = first;
+        combined.push('\n');
+        combined.push_str(&task_output_until_terminal(&f, &id, None).await);
+        combined
     };
     assert!(until_terminal.contains("cmd_output"), "{until_terminal}");
     assert!(
@@ -470,9 +473,32 @@ async fn task_output_subagent_running_returns_snapshot() {
     assert!(read.contains("Tokens: 0 in / 0 out"), "{read}");
     assert!(read.contains("Elapsed: "), "{read}");
     assert!(read.contains("Prompt: summarize src/a"), "{read}");
+    assert!(
+        !read.contains("Agent:"),
+        "untyped sub-agents omit the Agent line: {read}"
+    );
     assert!(!read.contains("Result:"), "{read}");
     assert!(!read.contains("Error:"), "{read}");
 
+    f.fx.manager.close_all_and_wait().await;
+}
+
+#[tokio::test]
+async fn task_output_subagent_snapshot_shows_agent_type() {
+    let f = plain_fixture(vec![Script::Text("typed result".to_string())]);
+    let mut config = task("worker-a", "inspect code");
+    config.agent_type = Some("explore".to_string());
+    let id = f.fx.manager.start_background(config, None).unwrap().id;
+    wait_for_requests(&f.fx.provider, 1).await;
+
+    let read = ok(f.output.execute(json!({"task_id": id, "wait_ms": 3000})).await);
+    assert!(
+        read.starts_with(&format!(
+            "Task ID: {id}\nType: subagent\nName: worker-a\nAgent: explore\nStatus: completed\n"
+        )),
+        "{read}"
+    );
+    assert!(read.contains("Result:\ntyped result"), "{read}");
     f.fx.manager.close_all_and_wait().await;
 }
 

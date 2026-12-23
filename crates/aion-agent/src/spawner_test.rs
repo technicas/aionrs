@@ -84,6 +84,7 @@ mod phase7_tests {
             max_turns: 5,
             max_tokens: 1024,
             system_prompt: Some("you are helpful".to_string()),
+            agent_type: None,
         };
         assert_eq!(config.name, "test-agent");
         assert_eq!(config.max_turns, 5);
@@ -325,6 +326,7 @@ mod approval_channel_tests {
             max_turns: 5,
             max_tokens: 1024,
             system_prompt: None,
+            agent_type: None,
         }
     }
 
@@ -573,5 +575,351 @@ mod approval_channel_tests {
             .expect("cancelling a pending approval emits tool_cancelled");
         assert_eq!(cancelled["reason"], "approval cancelled");
         assert!(!target.exists(), "pending tool must not run after close");
+    }
+}
+
+#[cfg(test)]
+mod agent_profile_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tokio::sync::mpsc;
+
+    use aion_config::agents::AgentConfig;
+    use aion_config::config::Config;
+    use aion_config::subagent::SubagentConfig as SubagentSettings;
+    use aion_config::subagent::SubagentLimits;
+    use aion_providers::{LlmProvider, ProviderError};
+    use aion_types::llm::{LlmEvent, LlmRequest};
+    use aion_types::message::StopReason;
+
+    use super::*;
+    use crate::output::null_sink::NullSink;
+    use crate::subagent::SubagentManager;
+    use crate::subagent::agents::AgentRegistry;
+    use crate::subagent::notifier::SubagentNotifier;
+    use crate::subagent::test_support::test_config;
+
+    struct RecordingProvider {
+        requests: Mutex<Vec<LlmRequest>>,
+    }
+
+    impl RecordingProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<LlmRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for RecordingProvider {
+        async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let (tx, rx) = mpsc::channel(4);
+            tx.try_send(LlmEvent::TextDelta("done".to_string())).unwrap();
+            tx.try_send(LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: Default::default(),
+            })
+            .unwrap();
+            Ok(rx)
+        }
+    }
+
+    fn limits() -> SubagentLimits {
+        let settings = SubagentSettings::default();
+        SubagentLimits::from(&settings)
+    }
+
+    fn typed_task(agent_type: Option<&str>) -> SubAgentConfig {
+        SubAgentConfig {
+            name: "worker".to_string(),
+            prompt: "do the task".to_string(),
+            max_turns: 5,
+            max_tokens: 1024,
+            system_prompt: None,
+            agent_type: agent_type.map(str::to_string),
+        }
+    }
+
+    fn config_with_agent(name: &str, agent: AgentConfig) -> Config {
+        let mut config = test_config();
+        config.system_prompt = Some("PARENT PROMPT".to_string());
+        config.agents.insert(name.to_string(), agent);
+        config
+    }
+
+    fn make_spawner(config: Config, policy: ToolPolicy) -> AgentSpawner {
+        AgentSpawner::new(RecordingProvider::new(), config, std::env::temp_dir(), policy)
+    }
+
+    fn make_spawner_with_provider(
+        provider: Arc<RecordingProvider>,
+        config: Config,
+        policy: ToolPolicy,
+    ) -> AgentSpawner {
+        let agents = Arc::new(AgentRegistry::from_config(&config).expect("valid agent config"));
+        AgentSpawner::new(provider, config, std::env::temp_dir(), policy).with_agents(agents)
+    }
+
+    fn tool_names(policy: &ToolPolicy) -> Vec<String> {
+        let registry = build_tool_registry(policy, &std::env::temp_dir(), &[], &[]);
+        let mut names = registry.tool_names();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn explore_child_registers_only_read_grep_glob() {
+        let registry = Arc::new(AgentRegistry::builtin());
+        let spawner = make_spawner(test_config(), ToolPolicy::Unrestricted).with_agents(registry);
+        let spec = spawner
+            .resolve_child_spec(&typed_task(Some("explore")))
+            .expect("explore spec");
+        assert_eq!(spec.agent_type.as_deref(), Some("explore"));
+        assert!(spec.profile.as_ref().is_some_and(|profile| profile.read_only));
+        assert_eq!(tool_names(&spec.tool_policy), vec!["Glob", "Grep", "Read"]);
+        for denied in ["Write", "Edit", "ExecCommand"] {
+            assert!(!spec.tool_policy.allows(denied), "explore must not allow {denied}");
+        }
+    }
+
+    #[test]
+    fn verifier_child_is_read_only() {
+        let registry = Arc::new(AgentRegistry::builtin());
+        let spawner = make_spawner(test_config(), ToolPolicy::Unrestricted).with_agents(registry);
+        let spec = spawner
+            .resolve_child_spec(&typed_task(Some("verifier")))
+            .expect("verifier spec");
+        assert_eq!(spec.agent_type.as_deref(), Some("verifier"));
+        assert_eq!(tool_names(&spec.tool_policy), vec!["Glob", "Grep", "Read"]);
+        assert!(
+            spec.system_prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt.contains("Independent verification"))
+        );
+    }
+
+    #[test]
+    fn typed_policy_intersects_parent_allow_and_deny() {
+        let registry = Arc::new(AgentRegistry::builtin());
+
+        let parent = ToolPolicy::allow_only(["Read", "Grep", "Write", "Glob"]);
+        let spawner = make_spawner(test_config(), parent).with_agents(Arc::clone(&registry));
+        let spec = spawner.resolve_child_spec(&typed_task(Some("explore"))).unwrap();
+        assert_eq!(tool_names(&spec.tool_policy), vec!["Glob", "Grep", "Read"]);
+
+        let parent = ToolPolicy::deny(["Grep"]);
+        let spawner = make_spawner(test_config(), parent).with_agents(registry);
+        let spec = spawner.resolve_child_spec(&typed_task(Some("explore"))).unwrap();
+        assert_eq!(tool_names(&spec.tool_policy), vec!["Glob", "Read"]);
+
+        // Custom allow lists are still intersected with the parent policy.
+        let config = config_with_agent(
+            "fixer",
+            AgentConfig {
+                tools: Some(vec!["Read".to_string(), "Edit".to_string(), "Write".to_string()]),
+                ..Default::default()
+            },
+        );
+        let agents = Arc::new(AgentRegistry::from_config(&config).unwrap());
+        let parent = ToolPolicy::deny(["Write", "Edit"]);
+        let spawner = make_spawner(config, parent).with_agents(agents);
+        let spec = spawner.resolve_child_spec(&typed_task(Some("fixer"))).unwrap();
+        assert_eq!(tool_names(&spec.tool_policy), vec!["Read"]);
+    }
+
+    #[test]
+    fn type_cannot_grant_tools_denied_by_parent() {
+        let config = config_with_agent(
+            "fixer",
+            AgentConfig {
+                tools: Some(vec![
+                    "Read".to_string(),
+                    "Write".to_string(),
+                    "Edit".to_string(),
+                    "ExecCommand".to_string(),
+                ]),
+                deny_tools: Some(vec!["ExecCommand".to_string()]),
+                ..Default::default()
+            },
+        );
+        let agents = Arc::new(AgentRegistry::from_config(&config).unwrap());
+        let spawner = make_spawner(config, ToolPolicy::allow_only(["Read", "Edit"])).with_agents(agents);
+        let spec = spawner.resolve_child_spec(&typed_task(Some("fixer"))).unwrap();
+        assert!(spec.tool_policy.allows("Read"));
+        assert!(spec.tool_policy.allows("Edit"));
+        assert!(!spec.tool_policy.allows("Write"), "parent allow-list wins");
+        assert!(!spec.tool_policy.allows("ExecCommand"), "custom deny_tools wins");
+        assert_eq!(tool_names(&spec.tool_policy), vec!["Edit", "Read"]);
+    }
+
+    #[tokio::test]
+    async fn typed_child_uses_type_model_override() {
+        let config = config_with_agent(
+            "fixer",
+            AgentConfig {
+                model: Some("override-model".to_string()),
+                system_prompt: Some("FIXER ROLE PROMPT".to_string()),
+                ..Default::default()
+            },
+        );
+        let provider = RecordingProvider::new();
+        let spawner = make_spawner_with_provider(Arc::clone(&provider), config, ToolPolicy::Unrestricted);
+        let spec = spawner.resolve_child_spec(&typed_task(Some("fixer"))).unwrap();
+        assert_eq!(spec.model.as_deref(), Some("override-model"));
+        assert_eq!(spec.agent_type.as_deref(), Some("fixer"));
+
+        let result = spawner.spawn_one(typed_task(Some("fixer"))).await;
+        assert!(!result.is_error, "{}", result.text);
+        let request = &provider.requests()[0];
+        assert_eq!(request.model, "override-model");
+        assert!(request.system.contains("PARENT PROMPT"), "{}", request.system);
+        assert!(request.system.contains("FIXER ROLE PROMPT"), "{}", request.system);
+
+        let builtin = AgentRegistry::builtin().resolve("explore").unwrap().clone();
+        assert!(builtin.model.is_none(), "explore inherits the parent model");
+    }
+
+    #[test]
+    fn typed_child_appends_role_prompt_to_parent_prompt() {
+        let registry = Arc::new(AgentRegistry::builtin());
+        let mut config = test_config();
+        config.system_prompt = Some("PARENT PROMPT".to_string());
+        let spawner = make_spawner(config, ToolPolicy::Unrestricted).with_agents(registry);
+
+        let explore = spawner.resolve_child_spec(&typed_task(Some("explore"))).unwrap();
+        let prompt = explore.system_prompt.as_deref().unwrap();
+        assert!(prompt.starts_with("PARENT PROMPT\n\n"), "{prompt}");
+        assert!(prompt.contains("# Read-only exploration"), "{prompt}");
+
+        let custom = config_with_agent(
+            "auditor",
+            AgentConfig {
+                read_only: Some(true),
+                system_prompt: Some("AUDIT ONLY THE GIVEN FILES".to_string()),
+                ..Default::default()
+            },
+        );
+        let agents = Arc::new(AgentRegistry::from_config(&custom).unwrap());
+        let spawner = make_spawner(custom, ToolPolicy::Unrestricted).with_agents(agents);
+        let spec = spawner.resolve_child_spec(&typed_task(Some("auditor"))).unwrap();
+        let prompt = spec.system_prompt.as_deref().unwrap();
+        assert!(prompt.starts_with("PARENT PROMPT"), "{prompt}");
+        assert!(prompt.contains("This agent is read-only:"), "{prompt}");
+        assert!(prompt.contains("AUDIT ONLY THE GIVEN FILES"), "{prompt}");
+    }
+
+    #[test]
+    fn typed_role_prompt_not_added_to_general() {
+        let registry = Arc::new(AgentRegistry::builtin());
+        let spawner = make_spawner(test_config(), ToolPolicy::Unrestricted).with_agents(registry);
+        let general = spawner.resolve_child_spec(&typed_task(Some("general"))).unwrap();
+        assert!(general.agent_type.is_none());
+        assert!(general.profile.is_none());
+        assert!(
+            general.system_prompt.is_none(),
+            "general inherits the parent prompt unchanged"
+        );
+    }
+
+    #[test]
+    fn general_child_matches_legacy_setup() {
+        let spawner = make_spawner(test_config(), ToolPolicy::Unrestricted);
+        let untyped = spawner.resolve_child_spec(&typed_task(None)).unwrap();
+        let explicit = spawner.resolve_child_spec(&typed_task(Some("GENERAL"))).unwrap();
+        for spec in [&untyped, &explicit] {
+            assert!(spec.agent_type.is_none());
+            assert!(spec.profile.is_none());
+            assert!(spec.model.is_none());
+            assert!(spec.system_prompt.is_none());
+            assert_eq!(spec.max_turns, 5);
+            assert_eq!(spec.max_tokens, 1024);
+            assert_eq!(
+                spec.tool_policy,
+                effective_child_tool_policy(&ToolPolicy::Unrestricted, &[])
+            );
+            assert_eq!(
+                tool_names(&spec.tool_policy),
+                vec!["Edit", "ExecCommand", "Glob", "Grep", "Read", "Write"]
+            );
+        }
+
+        // Explicit approval for ExecCommand still removes it for every type.
+        let mut config = test_config();
+        config.tools.exec_command_requires_explicit_approval = true;
+        let spawner = make_spawner(config, ToolPolicy::Unrestricted);
+        let spec = spawner.resolve_child_spec(&typed_task(None)).unwrap();
+        assert!(!spec.tool_policy.allows("ExecCommand"));
+    }
+
+    #[tokio::test]
+    async fn background_engine_applies_type_profile_and_prompt() {
+        let provider = RecordingProvider::new();
+        let mut typed = test_config();
+        typed.system_prompt = Some("PARENT PROMPT".to_string());
+        let agents = Arc::new(AgentRegistry::builtin());
+        let spawner = Arc::new(
+            AgentSpawner::new(
+                provider.clone(),
+                typed.clone(),
+                std::env::temp_dir(),
+                ToolPolicy::Unrestricted,
+            )
+            .with_agents(agents),
+        );
+        let notifier = Arc::new(SubagentNotifier::from_settings(&typed.subagent));
+        let sink: Arc<dyn OutputSink> = Arc::new(NullSink);
+        let manager = Arc::new(SubagentManager::new_with_notifier(spawner, sink, notifier));
+
+        let mut explore = typed_task(Some("explore"));
+        explore.max_turns = 50;
+        let snapshot = manager.start_background(explore, None).unwrap();
+        assert_eq!(snapshot.agent_type.as_deref(), Some("explore"));
+
+        let waited = manager
+            .wait(Some(vec![snapshot.id.clone()]), false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(waited[0].status, aion_protocol::events::SubagentStatus::Completed);
+        assert_eq!(waited[0].agent_type.as_deref(), Some("explore"));
+
+        let request = &provider.requests()[0];
+        assert!(request.system.contains("PARENT PROMPT"), "{}", request.system);
+        assert!(request.system.contains("# Read-only exploration"), "{}", request.system);
+        let mut tool_names: Vec<&str> = request.tools.iter().map(|tool| tool.name.as_str()).collect();
+        tool_names.sort();
+        assert_eq!(tool_names, vec!["Glob", "Grep", "Read"]);
+        manager.close_all_and_wait().await;
+    }
+
+    #[test]
+    fn type_max_turns_default_applies_when_task_omits_it() {
+        let registry = AgentRegistry::builtin();
+        let explore = registry.resolve("explore").unwrap();
+        assert_eq!(explore.default_max_turns(&limits()), 50);
+        let verifier = registry.resolve("verifier").unwrap();
+        assert_eq!(verifier.default_max_turns(&limits()), 50);
+        let general = registry.resolve("general").unwrap();
+        assert_eq!(general.default_max_turns(&limits()), 200);
+
+        let config = config_with_agent(
+            "fixer",
+            AgentConfig {
+                max_turns: Some(80),
+                max_output_tokens: Some(2048),
+                ..Default::default()
+            },
+        );
+        let registry = AgentRegistry::from_config(&config).unwrap();
+        let fixer = registry.resolve("fixer").unwrap();
+        assert_eq!(fixer.default_max_turns(&limits()), 80);
+        assert_eq!(fixer.default_max_output_tokens(&limits()), 2048);
     }
 }

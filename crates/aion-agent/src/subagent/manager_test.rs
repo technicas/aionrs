@@ -1165,3 +1165,79 @@ async fn lifecycle_updates_carry_result_and_error_excerpts() {
     );
     fx.manager.close_all_and_wait().await;
 }
+
+#[tokio::test]
+async fn background_batch_rejects_unknown_type_without_starting_any() {
+    use crate::subagent::test_support::{fixture, task, test_config};
+    let fx = fixture(vec![], test_config());
+    let mut typed = task("explorer", "p");
+    typed.agent_type = Some("explore".to_string());
+    let mut unknown = task("bad", "p");
+    unknown.agent_type = Some("researcher".to_string());
+
+    let error = fx
+        .manager
+        .start_background_batch(vec![typed, unknown], None)
+        .unwrap_err();
+    assert!(error.contains("Unknown subagent_type 'researcher'"), "{error}");
+    assert!(
+        fx.manager.list(true).is_empty(),
+        "no entry may be created for a rejected batch"
+    );
+    assert_eq!(fx.provider.request_count(), 0);
+}
+
+#[tokio::test]
+async fn entry_and_snapshot_keep_agent_type() {
+    use crate::subagent::test_support::{Script, fixture, task, test_config, wait_for_requests};
+    let fx = fixture(
+        vec![Script::Block, Script::Text("resumed done".to_string())],
+        test_config(),
+    );
+    let mut config = task("explorer", "find things");
+    config.agent_type = Some("explore".to_string());
+    let snapshot = fx.manager.start_background(config, None).unwrap();
+    assert_eq!(snapshot.agent_type.as_deref(), Some("explore"));
+    wait_for_requests(&fx.provider, 1).await;
+
+    let listed = fx.manager.list(false);
+    assert_eq!(listed[0].agent_type.as_deref(), Some("explore"));
+
+    // Interrupt, then SendMessage and resume reuse the same engine, so the
+    // type stays attached across continuations.
+    assert_eq!(
+        fx.manager.interrupt(&snapshot.id).await.unwrap(),
+        InterruptOutcome::Interrupted
+    );
+    assert_eq!(
+        fx.manager.send_message(&snapshot.id, "keep going").unwrap(),
+        SendOutcome::Resumed
+    );
+    wait_for_requests(&fx.provider, 2).await;
+    let waited = fx
+        .manager
+        .wait(
+            Some(vec![snapshot.id.clone()]),
+            false,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited[0].agent_type.as_deref(), Some("explore"));
+    assert_eq!(waited[0].status, aion_protocol::events::SubagentStatus::Completed);
+    assert_eq!(waited[0].result_text.as_deref(), Some("resumed done"));
+
+    assert_eq!(fx.manager.resume(&snapshot.id, None).unwrap(), ResumeOutcome::Resumed);
+    let waited = fx
+        .manager
+        .wait(
+            Some(vec![snapshot.id.clone()]),
+            false,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited[0].agent_type.as_deref(), Some("explore"));
+
+    fx.manager.close_all_and_wait().await;
+}

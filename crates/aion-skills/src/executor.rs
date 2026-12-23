@@ -92,6 +92,7 @@ pub async fn execute_fork(
         max_turns: 10,
         max_tokens: 16384,
         system_prompt: None,
+        agent_type: None,
     };
 
     let overrides = ForkOverrides {

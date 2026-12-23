@@ -626,6 +626,7 @@ mod tests {
                 &bootstrap.config().subagent,
             )),
             SubagentApprovalHandle::new(),
+            Arc::new(crate::subagent::agents::AgentRegistry::builtin()),
         );
 
         let names = registry.tool_names();
@@ -655,6 +656,7 @@ mod tests {
                 &bootstrap.config().subagent,
             )),
             SubagentApprovalHandle::new(),
+            Arc::new(crate::subagent::agents::AgentRegistry::builtin()),
         );
 
         let names = registry.tool_names();
@@ -871,6 +873,7 @@ mod tests {
             Vec::new(),
             test_notifier(),
             SubagentApprovalHandle::new(),
+            Arc::new(crate::subagent::agents::AgentRegistry::builtin()),
         );
         bootstrap.register_task_tools(
             &mut registry,
@@ -1402,6 +1405,7 @@ mod direct_skill_roots_tests {
                     max_turns: 4,
                     max_tokens: 1024,
                     system_prompt: None,
+                    agent_type: None,
                 },
                 None,
             )
@@ -1442,5 +1446,153 @@ mod direct_skill_roots_tests {
             "from spawned child",
             "approved child tool must execute after bootstrap wiring"
         );
+    }
+}
+
+#[cfg(test)]
+mod agent_config_bootstrap_tests {
+    use super::tests::test_config;
+    use super::*;
+    use aion_config::agents::AgentConfig;
+
+    use crate::output::null_sink::NullSink;
+    use crate::spawner::SubAgentConfig;
+
+    fn build_with_agents(agents: Vec<(&str, AgentConfig)>) -> AgentBootstrap {
+        let mut config = test_config();
+        config.agents = agents
+            .into_iter()
+            .map(|(name, agent)| (name.to_string(), agent))
+            .collect();
+        AgentBootstrap::new(config, "/tmp", Arc::new(NullSink))
+    }
+
+    #[tokio::test]
+    async fn spawn_tool_has_agent_registry() {
+        let built = build_with_agents(vec![(
+            "fixer",
+            AgentConfig {
+                description: Some("Custom fixer".to_string()),
+                ..Default::default()
+            },
+        )])
+        .provider(tests::dummy_provider())
+        .build()
+        .await
+        .expect("build with custom agent should succeed");
+        // The Spawn tool resolves the custom agent through the bootstrap registry.
+        let names = built.engine.tool_names();
+        assert!(names.iter().any(|name| name == "Spawn"), "{names:?}");
+
+        let mut config = tests::test_config();
+        config.agents.insert(
+            "fixer".to_string(),
+            AgentConfig {
+                description: Some("Custom fixer".to_string()),
+                ..Default::default()
+            },
+        );
+        let built = AgentBootstrap::new(config, "/tmp", Arc::new(NullSink))
+            .provider(tests::dummy_provider())
+            .build()
+            .await
+            .unwrap();
+        let snapshot = built
+            .subagent_manager
+            .start_background(
+                SubAgentConfig {
+                    name: "fixer-task".to_string(),
+                    prompt: "fix it".to_string(),
+                    max_turns: 4,
+                    max_tokens: 1024,
+                    system_prompt: None,
+                    agent_type: Some("fixer".to_string()),
+                },
+                None,
+            )
+            .expect("custom agent should resolve in the bootstrap-spawned manager");
+        assert_eq!(snapshot.agent_type.as_deref(), Some("fixer"));
+        built.subagent_manager.close_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn custom_agents_loaded_from_user_config() {
+        let built = build_with_agents(vec![(
+            "auditor",
+            AgentConfig {
+                description: Some("Read-only auditor".to_string()),
+                read_only: Some(true),
+                tools: Some(vec!["Read".to_string(), "Grep".to_string(), "Glob".to_string()]),
+                ..Default::default()
+            },
+        )])
+        .provider(tests::dummy_provider())
+        .build()
+        .await
+        .expect("valid custom agent config should build");
+        let snapshot = built
+            .subagent_manager
+            .start_background(
+                SubAgentConfig {
+                    name: "audit".to_string(),
+                    prompt: "audit it".to_string(),
+                    max_turns: 4,
+                    max_tokens: 1024,
+                    system_prompt: None,
+                    agent_type: Some("auditor".to_string()),
+                },
+                None,
+            )
+            .expect("auditor profile should be registered");
+        assert_eq!(snapshot.agent_type.as_deref(), Some("auditor"));
+        built.subagent_manager.close_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_custom_agent_config_fails_bootstrap() {
+        let error = build_with_agents(vec![(
+            "explore",
+            AgentConfig {
+                description: Some("redefines builtin".to_string()),
+                ..Default::default()
+            },
+        )])
+        .provider(tests::dummy_provider())
+        .build()
+        .await
+        .err()
+        .expect("reserved agent name must fail bootstrap");
+        let message = error.to_string();
+        assert!(
+            message.contains("Invalid [agents] configuration") && message.contains("reserved built-in agent name"),
+            "{message}"
+        );
+
+        let error = build_with_agents(vec![(
+            "fixer",
+            AgentConfig {
+                tools: Some(vec!["Bash".to_string()]),
+                ..Default::default()
+            },
+        )])
+        .build()
+        .await
+        .err()
+        .expect("unknown tool must fail bootstrap");
+        assert!(error.to_string().contains("unknown tool 'Bash'"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn spawn_tool_description_mentions_agent_types() {
+        let built = build_with_agents(vec![])
+            .provider(tests::dummy_provider())
+            .build()
+            .await
+            .unwrap();
+        // Accessing the engine tells us the Spawn tool is registered; the
+        // description itself is verified in spawn_tool_test. Here we ensure
+        // the built engine still registers Spawn when no custom agents exist.
+        assert!(built.engine.tool_names().iter().any(|name| name == "Spawn"));
+        let _ = built.engine;
     }
 }

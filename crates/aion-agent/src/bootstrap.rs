@@ -51,6 +51,7 @@ use crate::session::Session;
 use crate::skill_tool::SkillTool;
 use crate::spawn_tool::SpawnTool;
 use crate::spawner::AgentSpawner;
+use crate::subagent::agents::AgentRegistry;
 use crate::subagent::approval::SubagentApprovalHandle;
 use crate::subagent::{
     CloseAgentTool, InterruptAgentTool, ListAgentsTool, ResumeAgentTool, SUBAGENT_TOOL_NAMES, SendMessageTool,
@@ -310,6 +311,10 @@ impl AgentBootstrap {
 
     /// Build the fully-initialized engine.
     pub async fn build(mut self) -> Result<BootstrapResult> {
+        let agents = Arc::new(
+            AgentRegistry::from_config(&self.config)
+                .map_err(|error| anyhow::anyhow!("Invalid [agents] configuration: {error}"))?,
+        );
         let workspace = self.resolve_workspace_path();
         let provider = self.resolve_provider();
         let environment = self.resolve_environment(workspace)?;
@@ -335,6 +340,7 @@ impl AgentBootstrap {
             skills,
             Arc::clone(&notifier),
             self.subagent_approval_handle.clone(),
+            agents,
         );
         self.register_task_tools(
             &mut registry,
@@ -608,6 +614,7 @@ impl AgentBootstrap {
         prompt_usage
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_agent_tools(
         &self,
         registry: &mut ToolRegistry,
@@ -616,6 +623,7 @@ impl AgentBootstrap {
         skills: Vec<SkillMetadata>,
         notifier: Arc<SubagentNotifier>,
         approval_handle: SubagentApprovalHandle,
+        agents: Arc<AgentRegistry>,
     ) -> Arc<SubagentManager> {
         let skill_tool_requested = self.tool_policy.allows("Skill");
         // Direct-root hosts supply the complete skill selection; when it is
@@ -652,7 +660,8 @@ impl AgentBootstrap {
                 self.runtime_env.clone(),
                 self.tool_policy.clone(),
             )
-            .with_approval_handle(approval_handle),
+            .with_approval_handle(approval_handle)
+            .with_agents(agents),
         );
         let manager = Arc::new(SubagentManager::new_with_notifier(
             Arc::clone(&spawner),

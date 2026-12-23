@@ -117,6 +117,7 @@ async fn subagent_child_registry_excludes_spawn_and_lifecycle_tools() {
             max_turns: 5,
             max_tokens: 1024,
             system_prompt: None,
+            agent_type: None,
         })
         .await;
 

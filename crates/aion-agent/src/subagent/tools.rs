@@ -147,9 +147,10 @@ impl Tool for ListAgentsTool {
 
 fn format_list_line(snapshot: &SubagentSnapshot) -> String {
     format!(
-        "{} | {} | {} | {} | {}/{} | {}ms | {}",
+        "{} | {} | {} | {} | {} | {}/{} | {}ms | {}",
         snapshot.id,
         snapshot.name,
+        snapshot.agent_type.as_deref().unwrap_or("general"),
         snapshot.status,
         snapshot.turns,
         snapshot.input_tokens,

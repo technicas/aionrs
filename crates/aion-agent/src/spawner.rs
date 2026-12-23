@@ -20,6 +20,7 @@ use aion_types::message::TokenUsage;
 use crate::engine::AgentEngine;
 use crate::output::OutputSink;
 use crate::output::null_sink::NullSink;
+use crate::subagent::agents::{AgentProfile, AgentRegistry};
 use crate::subagent::approval::{
     DiscardProtocolEmitter, SubagentApprovalChannel, SubagentApprovalHandle, SubagentOriginEmitter,
 };
@@ -44,6 +45,21 @@ pub struct AgentSpawner {
     runtime_env: Vec<(String, String)>,
     tool_policy: ToolPolicy,
     approval_handle: SubagentApprovalHandle,
+    agents: Arc<AgentRegistry>,
+}
+
+/// Resolved setup for one child engine: type profile, narrowed policy,
+/// effective prompt/model/limits.
+pub(crate) struct ChildSpec {
+    /// Resolved profile name; `None` is the untyped `general` behavior.
+    pub(crate) agent_type: Option<String>,
+    pub(crate) profile: Option<AgentProfile>,
+    pub(crate) tool_policy: ToolPolicy,
+    pub(crate) max_turns: usize,
+    pub(crate) max_tokens: u32,
+    pub(crate) model: Option<String>,
+    /// Role-augmented prompt; `None` inherits the parent prompt as-is.
+    pub(crate) system_prompt: Option<String>,
 }
 
 /// Approval routing chosen for one child engine.
@@ -75,6 +91,7 @@ impl AgentSpawner {
             runtime_env,
             tool_policy,
             approval_handle: SubagentApprovalHandle::new(),
+            agents: Arc::new(AgentRegistry::builtin()),
         }
     }
 
@@ -83,6 +100,66 @@ impl AgentSpawner {
     pub(crate) fn with_approval_handle(mut self, handle: SubagentApprovalHandle) -> Self {
         self.approval_handle = handle;
         self
+    }
+
+    /// Install the session's agent registry (built-in types plus validated
+    /// user-defined `[agents]` profiles).
+    pub(crate) fn with_agents(mut self, agents: Arc<AgentRegistry>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    /// Registry used to resolve `subagent_type` values.
+    pub fn agent_registry(&self) -> &AgentRegistry {
+        &self.agents
+    }
+
+    /// Resolve the type profile and the effective child setup for one task.
+    /// A profile can only narrow the parent policy; read-only profiles force
+    /// `Write`/`Edit`/`ExecCommand` out of the registry and out of the policy.
+    pub(crate) fn resolve_child_spec(&self, sub: &SubAgentConfig) -> Result<ChildSpec, String> {
+        let profile = self.agents.resolve_selection(sub.agent_type.as_deref())?.cloned();
+        let allow = profile
+            .as_ref()
+            .and_then(|profile| profile.tools.clone())
+            .unwrap_or_default();
+        let mut deny: Vec<String> = self.denied_subagent_tools().into_iter().map(str::to_string).collect();
+        if let Some(profile) = &profile {
+            for tool in &profile.deny_tools {
+                if !deny.contains(tool) {
+                    deny.push(tool.clone());
+                }
+            }
+        }
+        let tool_policy = effective_child_tool_policy(&self.tool_policy, &allow).denying(deny);
+        let role_section = profile.as_ref().and_then(|profile| profile.prompt_section.as_deref());
+        let system_prompt = match role_section {
+            Some(section) => {
+                let base = sub
+                    .system_prompt
+                    .clone()
+                    .or_else(|| self.base_config.system_prompt.clone())
+                    .unwrap_or_default();
+                let base = base.trim_end();
+                Some(if base.is_empty() {
+                    section.to_string()
+                } else {
+                    format!("{base}\n\n{section}")
+                })
+            }
+            None => sub.system_prompt.clone(),
+        };
+        let agent_type = profile.as_ref().map(|profile| profile.name.clone());
+        let model = profile.as_ref().and_then(|profile| profile.model.clone());
+        Ok(ChildSpec {
+            agent_type,
+            profile,
+            tool_policy,
+            max_turns: sub.max_turns,
+            max_tokens: sub.max_tokens,
+            model,
+            system_prompt,
+        })
     }
 
     fn resolve_child_approval(&self, name: &str) -> ChildApproval {
@@ -141,19 +218,41 @@ impl AgentSpawner {
 
     /// Spawn a single sub-agent and wait for result.
     pub async fn spawn_one(&self, sub_config: SubAgentConfig) -> SubAgentResult {
+        let spec = match self.resolve_child_spec(&sub_config) {
+            Ok(spec) => spec,
+            Err(error) => {
+                return SubAgentResult {
+                    name: sub_config.name,
+                    text: format!("Sub-agent error: {error}"),
+                    usage: TokenUsage::default(),
+                    turns: 0,
+                    is_error: true,
+                };
+            }
+        };
         let mut config = self.base_config.clone();
-        config.max_turns = Some(sub_config.max_turns);
-        config.max_tokens = Some(sub_config.max_tokens);
-        if let Some(sp) = sub_config.system_prompt.clone() {
+        config.max_turns = Some(spec.max_turns);
+        config.max_tokens = Some(spec.max_tokens);
+        if let Some(model) = spec.model.clone() {
+            config.model = model;
+        }
+        if let Some(sp) = spec.system_prompt.clone() {
             config.system_prompt = Some(sp);
         }
         config.session.enabled = false;
         let approval = self.resolve_child_approval(&sub_config.name);
         self.apply_child_approval_to_config(&approval, &mut config);
 
-        tracing::info!(target: "aion_agent", cwd = %self.cwd.display(), "sub-agent spawned with workspace cwd");
+        let read_only = spec.profile.as_ref().is_some_and(|profile| profile.read_only);
+        tracing::info!(
+            target: "aion_agent",
+            cwd = %self.cwd.display(),
+            agent_type = spec.agent_type.as_deref().unwrap_or("general"),
+            read_only,
+            "sub-agent spawned with workspace cwd"
+        );
 
-        let child_policy = effective_child_tool_policy(&self.tool_policy, &[]).denying(self.denied_subagent_tools());
+        let child_policy = spec.tool_policy.clone();
         let tools = build_tool_registry(
             &child_policy,
             &self.cwd,
@@ -237,23 +336,30 @@ impl AgentSpawner {
     ///
     /// Mirrors `spawn_one`'s child setup (session disabled, auto-approve,
     /// narrowed policy, six-tool registry, NullSink) but keeps the engine
-    /// alive across multiple runs and wires cooperative cancellation.
+    /// alive across multiple runs and wires cooperative cancellation. The
+    /// caller resolves [`ChildSpec`] up front so unknown types fail the whole
+    /// batch before any entry starts.
     pub(crate) fn build_background_engine(
         &self,
-        name: &str,
-        max_turns: usize,
-        max_tokens: u32,
+        sub_config: &SubAgentConfig,
+        spec: &ChildSpec,
         cancel: Arc<crate::cancel::CancelFlag>,
         output: Arc<dyn OutputSink>,
     ) -> AgentEngine {
         let mut config = self.base_config.clone();
-        config.max_turns = Some(max_turns);
-        config.max_tokens = Some(max_tokens);
+        config.max_turns = Some(spec.max_turns);
+        config.max_tokens = Some(spec.max_tokens);
+        if let Some(model) = spec.model.clone() {
+            config.model = model;
+        }
+        if let Some(sp) = spec.system_prompt.clone() {
+            config.system_prompt = Some(sp);
+        }
         config.session.enabled = false;
-        let approval = self.resolve_child_approval(name);
+        let approval = self.resolve_child_approval(&sub_config.name);
         self.apply_child_approval_to_config(&approval, &mut config);
 
-        let child_policy = effective_child_tool_policy(&self.tool_policy, &[]).denying(self.denied_subagent_tools());
+        let child_policy = spec.tool_policy.clone();
         let tools = build_tool_registry(
             &child_policy,
             &self.cwd,
@@ -268,7 +374,7 @@ impl AgentSpawner {
             self.cwd.clone(),
             self.runtime_env.clone(),
         );
-        self.attach_child_approval(&approval, &mut engine, name);
+        self.attach_child_approval(&approval, &mut engine, &sub_config.name);
         engine.set_tool_policy(child_policy);
         engine.set_cancel_flag(cancel);
         engine
@@ -295,6 +401,7 @@ impl AgentSpawner {
             runtime_env: self.runtime_env.clone(),
             tool_policy: self.tool_policy.clone(),
             approval_handle: self.approval_handle.clone(),
+            agents: Arc::clone(&self.agents),
         }
     }
 }
