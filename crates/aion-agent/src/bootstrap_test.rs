@@ -24,6 +24,7 @@ mod tests {
     use crate::output::OutputSink;
     use crate::output::null_sink::NullSink;
     use crate::subagent::SubagentNotifier;
+    use crate::subagent::approval::SubagentApprovalHandle;
     use crate::tool_policy::ToolPolicy;
 
     fn test_notifier() -> Arc<SubagentNotifier> {
@@ -624,6 +625,7 @@ mod tests {
             Arc::new(crate::subagent::SubagentNotifier::from_settings(
                 &bootstrap.config().subagent,
             )),
+            SubagentApprovalHandle::new(),
         );
 
         let names = registry.tool_names();
@@ -652,6 +654,7 @@ mod tests {
             Arc::new(crate::subagent::SubagentNotifier::from_settings(
                 &bootstrap.config().subagent,
             )),
+            SubagentApprovalHandle::new(),
         );
 
         let names = registry.tool_names();
@@ -1151,6 +1154,144 @@ mod direct_skill_roots_tests {
         assert!(
             !names.contains(&"p5-1040-project"),
             "skill_roots after extra_skill_dirs switches to direct-root layout: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_shares_engine_approval_channel_with_spawner() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use aion_protocol::ToolApprovalManager;
+        use aion_protocol::commands::ApprovalScope;
+        use aion_protocol::events::ProtocolEvent;
+        use aion_protocol::writer::ProtocolEmitter;
+        use aion_providers::error::ProviderError;
+        use aion_providers::provider::LlmProvider;
+        use aion_types::llm::{LlmEvent, LlmRequest};
+        use aion_types::message::StopReason;
+        use async_trait::async_trait;
+        use tokio::sync::mpsc;
+
+        use crate::spawner::SubAgentConfig;
+
+        struct OneToolProvider {
+            target: String,
+            turn: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LlmProvider for OneToolProvider {
+            async fn stream(&self, _request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+                let (tx, rx) = mpsc::channel(8);
+                if self.turn.fetch_add(1, Ordering::SeqCst) == 0 {
+                    tx.try_send(LlmEvent::ToolUse {
+                        id: "call_boot_write".to_string(),
+                        name: "Write".to_string(),
+                        input: json!({
+                            "file_path": self.target,
+                            "content": "from spawned child",
+                        }),
+                        extra: None,
+                    })
+                    .unwrap();
+                    tx.try_send(LlmEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Default::default(),
+                    })
+                    .unwrap();
+                } else {
+                    tx.try_send(LlmEvent::TextDelta("done".to_string())).unwrap();
+                    tx.try_send(LlmEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: Default::default(),
+                    })
+                    .unwrap();
+                }
+                Ok(rx)
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingEmitter {
+            events: Mutex<Vec<serde_json::Value>>,
+        }
+
+        impl ProtocolEmitter for RecordingEmitter {
+            fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
+                self.events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+                Ok(())
+            }
+        }
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        let target = workspace.path().join("boot-approved.txt");
+        let provider: Arc<dyn LlmProvider> = Arc::new(OneToolProvider {
+            target: target.display().to_string(),
+            turn: AtomicUsize::new(0),
+        });
+        let mut built = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(provider)
+            .build()
+            .await
+            .expect("bootstrap build");
+
+        // Hosts attach the approval manager + protocol writer after bootstrap.
+        let approval_manager = Arc::new(ToolApprovalManager::new());
+        let emitter = Arc::new(RecordingEmitter::default());
+        built.engine.set_approval_manager(Arc::clone(&approval_manager));
+        built
+            .engine
+            .set_protocol_writer(Arc::clone(&emitter) as Arc<dyn ProtocolEmitter>);
+
+        let snapshot = built
+            .subagent_manager
+            .start_background(
+                SubAgentConfig {
+                    name: "boot-child".to_string(),
+                    prompt: "write the file".to_string(),
+                    max_turns: 4,
+                    max_tokens: 1024,
+                    system_prompt: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let request = loop {
+            let found = emitter.events.lock().unwrap().iter().find_map(|event| {
+                (event.get("type").and_then(|value| value.as_str()) == Some("tool_request")).then(|| event.clone())
+            });
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "tool_request not emitted");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let description = request["tool"]["description"].as_str().unwrap_or_default();
+        assert!(
+            description.starts_with("[subagent boot-child]"),
+            "bootstrap-spawned sub-agent must label its approval request: {description}"
+        );
+        approval_manager.approve("call_boot_write", ApprovalScope::Once);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let listed = built.subagent_manager.list(true);
+            if listed
+                .iter()
+                .any(|entry| entry.id == snapshot.id && entry.status.is_terminal())
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "sub-agent did not finish");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "from spawned child",
+            "approved child tool must execute after bootstrap wiring"
         );
     }
 }

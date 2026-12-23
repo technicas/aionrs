@@ -69,6 +69,7 @@ mod tests_set_config {
             current_session: None,
             output: Arc::new(NullOutput),
             approval_manager: None,
+            subagent_approval: Default::default(),
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
@@ -453,6 +454,7 @@ mod tests_phase6 {
             current_session: None,
             output: Arc::new(NullOutput),
             approval_manager: None,
+            subagent_approval: Default::default(),
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
@@ -747,6 +749,7 @@ mod tests_compact {
             current_session: None,
             output,
             approval_manager: None,
+            subagent_approval: Default::default(),
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
@@ -1839,6 +1842,7 @@ mod tests_plan_mode {
             current_session: None,
             output: Arc::new(NullOutput),
             approval_manager: None,
+            subagent_approval: Default::default(),
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
@@ -2067,6 +2071,7 @@ mod tests_handle_command {
             current_session: None,
             output: Arc::new(NullOutput),
             approval_manager: None,
+            subagent_approval: Default::default(),
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
@@ -3117,6 +3122,7 @@ mod tests_tool_policy_enforcement {
             current_session: None,
             output: Arc::new(NullOutput),
             approval_manager: None,
+            subagent_approval: Default::default(),
             ask_manager: None,
             protocol_writer: None,
             cancel_flag: None,
@@ -4832,5 +4838,39 @@ mod subagent_notification_tests {
         let alpha_pos = first_text.find("alpha").unwrap();
         let background_pos = first_text.find("b000000a").unwrap();
         assert!(alpha_pos < background_pos, "FIFO order must be kept: {first_text}");
+    }
+
+    struct NoopEmitter;
+    impl aion_protocol::writer::ProtocolEmitter for NoopEmitter {
+        fn emit(&self, _event: &aion_protocol::events::ProtocolEvent) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_publishes_subagent_approval_channel_only_when_both_parts_attached() {
+        use crate::subagent::approval::SubagentApprovalHandle;
+
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider,
+            test_config(None),
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        let handle = SubagentApprovalHandle::new();
+        engine.set_subagent_approval_handle(handle.clone());
+        assert!(handle.current().is_none());
+
+        let manager = Arc::new(aion_protocol::ToolApprovalManager::new());
+        engine.set_approval_manager(Arc::clone(&manager));
+        assert!(handle.current().is_none(), "manager alone must not publish a channel");
+
+        let writer: Arc<dyn aion_protocol::writer::ProtocolEmitter> = Arc::new(NoopEmitter);
+        engine.set_protocol_writer(writer);
+        let channel = handle.current().expect("manager + writer must publish the channel");
+        assert!(Arc::ptr_eq(&channel.approval_manager, &manager));
     }
 }

@@ -193,6 +193,7 @@ impl SubagentManager {
             ));
             let step_sink: Arc<dyn OutputSink> = Arc::new(SubagentStepSink::new(Arc::clone(&step_tracker)));
             let engine = self.spawner.build_background_engine(
+                &config.name,
                 config.max_turns,
                 config.max_tokens,
                 Arc::clone(&cancel),

@@ -1153,6 +1153,8 @@ max_sessions = 20                # auto-cleanup oldest
 # notify_parent = true           # notify the parent when a background sub-agent completes or fails
 # notify_excerpt_chars = 1000    # max result/error excerpt chars per notice (0-4000; message capped at 4 KiB)
 # notify_background_tasks = true # notify the conversation when a background command reaches a terminal state
+# approval_channel = "inherit"   # sub-agent approvals: "inherit" (bubble to parent channel) or "auto_approve"
+# approval_fallback = "auto_approve" # when no parent channel exists: "auto_approve" (CLI compatible) or "deny"
 
 # hook system: run shell commands at lifecycle events
 # Events: pre_tool_use, post_tool_use, post_tool_use_failure, stop,

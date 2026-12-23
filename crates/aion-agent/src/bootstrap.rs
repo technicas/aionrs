@@ -47,6 +47,7 @@ use crate::session::Session;
 use crate::skill_tool::SkillTool;
 use crate::spawn_tool::SpawnTool;
 use crate::spawner::AgentSpawner;
+use crate::subagent::approval::SubagentApprovalHandle;
 use crate::subagent::{
     CloseAgentTool, InterruptAgentTool, ListAgentsTool, ResumeAgentTool, SUBAGENT_TOOL_NAMES, SendMessageTool,
     SubagentManager, SubagentNotifier, WaitAgentTool,
@@ -110,6 +111,7 @@ pub struct AgentBootstrap {
     resume_session: Option<Session>,
     runtime_env: Vec<(String, String)>,
     tool_policy: ToolPolicy,
+    subagent_approval_handle: SubagentApprovalHandle,
 }
 
 struct BootstrapEnvironment {
@@ -154,6 +156,7 @@ impl AgentBootstrap {
             resume_session: None,
             runtime_env: Vec::new(),
             tool_policy: ToolPolicy::default(),
+            subagent_approval_handle: SubagentApprovalHandle::new(),
         }
     }
 
@@ -314,6 +317,7 @@ impl AgentBootstrap {
             &environment.workspace,
             skills,
             Arc::clone(&notifier),
+            self.subagent_approval_handle.clone(),
         );
         let plan_active_flag = self.register_plan_tools(&mut registry);
         self.register_tool_search(&mut registry);
@@ -578,6 +582,7 @@ impl AgentBootstrap {
         workspace: &Path,
         skills: Vec<SkillMetadata>,
         notifier: Arc<SubagentNotifier>,
+        approval_handle: SubagentApprovalHandle,
     ) -> Arc<SubagentManager> {
         let skill_tool_requested = self.tool_policy.allows("Skill");
         // Direct-root hosts supply the complete skill selection; when it is
@@ -606,13 +611,16 @@ impl AgentBootstrap {
             ));
         }
 
-        let spawner = Arc::new(AgentSpawner::new_with_env(
-            Arc::clone(provider),
-            self.config.clone(),
-            workspace.to_path_buf(),
-            self.runtime_env.clone(),
-            self.tool_policy.clone(),
-        ));
+        let spawner = Arc::new(
+            AgentSpawner::new_with_env(
+                Arc::clone(provider),
+                self.config.clone(),
+                workspace.to_path_buf(),
+                self.runtime_env.clone(),
+                self.tool_policy.clone(),
+            )
+            .with_approval_handle(approval_handle),
+        );
         let manager = Arc::new(SubagentManager::new_with_notifier(
             Arc::clone(&spawner),
             Arc::clone(&self.output),
@@ -657,6 +665,7 @@ impl AgentBootstrap {
         let runtime_env = self.runtime_env.clone();
         let ask_manager = self.ask_manager.clone();
         let plan_approval_manager = self.plan_approval_manager.clone();
+        let approval_handle = self.subagent_approval_handle.clone();
         let mut engine = if let Some(session) = self.resume_session {
             AgentEngine::resume_with_provider_and_env(
                 provider,
@@ -673,6 +682,7 @@ impl AgentBootstrap {
         engine.set_plan_active_flag(plan_active_flag);
         engine.set_tool_policy(self.tool_policy);
         engine.set_prompt_usage(prompt_usage);
+        engine.set_subagent_approval_handle(approval_handle);
         if let Some(ask_manager) = ask_manager {
             engine.set_ask_manager(ask_manager);
         }

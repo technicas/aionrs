@@ -1,5 +1,30 @@
 use serde::{Deserialize, Serialize};
 
+/// How a sub-agent obtains tool approvals when the parent runtime exposes an
+/// approval channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalChannelMode {
+    /// Bubble approval requests to the parent's approval channel when one is
+    /// available; otherwise use `approval_fallback`. Default.
+    #[default]
+    Inherit,
+    /// Always auto-approve sub-agent tool calls (the legacy behavior).
+    AutoApprove,
+}
+
+/// Behavior when a sub-agent needs approval but no parent approval channel is
+/// available (for example the terminal CLI or an older host).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalFallbackMode {
+    /// Keep the legacy auto-approve behavior so existing CLI usage works.
+    #[default]
+    AutoApprove,
+    /// Fail closed: deny any tool call that would require approval.
+    Deny,
+}
+
 /// Configuration for session-scoped sub-agents (`Spawn` and the background
 /// lifecycle tools).
 ///
@@ -48,6 +73,18 @@ pub struct SubagentConfig {
     /// the terminal state. Default true.
     #[serde(default = "default_notify_background_tasks")]
     pub notify_background_tasks: bool,
+
+    /// Where sub-agent tool approvals go. `inherit` bubbles approval requests
+    /// to the parent approval channel when one exists; `auto_approve` keeps
+    /// the legacy silent auto-approval. Default `inherit`.
+    #[serde(default)]
+    pub approval_channel: ApprovalChannelMode,
+
+    /// What a sub-agent does when approval is required but no parent approval
+    /// channel exists. `auto_approve` keeps CLI compatibility; `deny` fails
+    /// closed. Default `auto_approve`.
+    #[serde(default)]
+    pub approval_fallback: ApprovalFallbackMode,
 }
 
 impl Default for SubagentConfig {
@@ -60,6 +97,8 @@ impl Default for SubagentConfig {
             notify_parent: default_notify_parent(),
             notify_excerpt_chars: default_notify_excerpt_chars(),
             notify_background_tasks: default_notify_background_tasks(),
+            approval_channel: ApprovalChannelMode::default(),
+            approval_fallback: ApprovalFallbackMode::default(),
         }
     }
 }

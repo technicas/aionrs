@@ -103,6 +103,8 @@ be resumed; `CloseAgent` is permanent.
 | `notify_parent` | `true` | `true` / `false` | Queue a completion notice for the parent when a background sub-agent finishes (`completed` or `failed`) |
 | `notify_excerpt_chars` | 1000 | 0–4000 | Maximum result/error excerpt characters per notice (0 omits the excerpt) |
 | `notify_background_tasks` | `true` | `true` / `false` | Queue a notice for the conversation when a background `ExecCommand` task reaches a terminal state |
+| `approval_channel` | `inherit` | `inherit` / `auto_approve` | `inherit` bubbles sub-agent approval requests to the parent approval channel when one exists; `auto_approve` keeps silent auto-approval |
+| `approval_fallback` | `auto_approve` | `auto_approve` / `deny` | Behavior when approval is needed but no parent channel exists (`deny` fails closed) |
 
 ### Configuration
 
@@ -120,6 +122,8 @@ max_total = 32
 notify_parent = true
 notify_excerpt_chars = 1000
 notify_background_tasks = true
+approval_channel = "inherit"
+approval_fallback = "auto_approve"
 ```
 
 Exceeding `max_parallel` or `max_total` returns an explicit error and starts
@@ -127,7 +131,15 @@ nothing (no queueing, no automatic eviction).
 
 ### Behavior
 
-- Sub-agents auto-approve all tool calls (no confirmation prompts)
+- Sub-agent approvals follow `approval_channel`: with `inherit` and a parent
+  approval channel (host approval manager + protocol writer), a tool that needs
+  confirmation raises the request on the parent channel with a
+  `[subagent <name>]` description label; `permission_request` hooks run first.
+  Without a parent channel the `approval_fallback` setting decides between
+  legacy auto-approval (`auto_approve`) and fail-closed denial (`deny`).
+  `auto_approve` mode keeps the legacy silent behavior. Denied tools are still
+  excluded (`exec_command_requires_explicit_approval` keeps `ExecCommand`
+  unavailable to sub-agents).
 - Sub-agents cannot exceed the parent agent's runtime tool policy
 - Sub-agents run with the existing 6-tool registry (Read, Write, Edit,
   ExecCommand, Grep, Glob); they cannot call `Spawn` or the lifecycle tools

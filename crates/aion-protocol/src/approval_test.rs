@@ -135,4 +135,24 @@ mod explicit_approval_tests {
         assert!(matches!(rx.await, Ok(ToolApprovalResult::Approved)));
         assert!(mgr.is_auto_approved("mcp"));
     }
+
+    #[tokio::test]
+    async fn deny_all_resolves_requests_immediately_as_denied() {
+        let mgr = ToolApprovalManager::new();
+        mgr.set_deny_all(true);
+        let rx = mgr.request_approval_with_policy("call_denied", &ToolCategory::Edit, false);
+        match rx.await {
+            Ok(ToolApprovalResult::Denied { reason }) => {
+                assert!(reason.contains("denied"), "{reason}");
+            }
+            _ => panic!("deny_all must resolve as Denied"),
+        }
+        // No pending entry left behind by a deny-all request.
+        mgr.approve("call_denied", ApprovalScope::Once);
+
+        mgr.set_deny_all(false);
+        let rx = mgr.request_approval_with_policy("call_allowed", &ToolCategory::Edit, false);
+        mgr.approve("call_allowed", ApprovalScope::Once);
+        assert!(matches!(rx.await, Ok(ToolApprovalResult::Approved)));
+    }
 }

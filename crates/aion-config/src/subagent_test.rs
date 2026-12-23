@@ -110,4 +110,20 @@ max_total = 12
         let parent_off: SubagentConfig = toml::from_str("notify_parent = false\n").unwrap();
         assert!(parent_off.notify_background_tasks);
     }
+
+    #[test]
+    fn approval_modes_default_and_parse() {
+        let config = SubagentConfig::default();
+        assert_eq!(config.approval_channel, ApprovalChannelMode::Inherit);
+        assert_eq!(config.approval_fallback, ApprovalFallbackMode::AutoApprove);
+
+        let parsed: SubagentConfig =
+            toml::from_str("approval_channel = \"auto_approve\"\napproval_fallback = \"deny\"\n").unwrap();
+        assert_eq!(parsed.approval_channel, ApprovalChannelMode::AutoApprove);
+        assert_eq!(parsed.approval_fallback, ApprovalFallbackMode::Deny);
+
+        let inherit_deny: SubagentConfig = toml::from_str("approval_fallback = \"deny\"\n").unwrap();
+        assert_eq!(inherit_deny.approval_channel, ApprovalChannelMode::Inherit);
+        assert_eq!(inherit_deny.approval_fallback, ApprovalFallbackMode::Deny);
+    }
 }

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::oneshot;
 
@@ -33,6 +34,10 @@ pub struct ToolApprovalManager {
     pending: Mutex<HashMap<String, PendingApproval>>,
     auto_approved: Mutex<HashSet<String>>,
     session_mode: Mutex<SessionMode>,
+    /// When true every approval request fails closed immediately. Used by
+    /// runtimes without an interactive approval channel that choose to deny
+    /// instead of auto-approving.
+    deny_all: AtomicBool,
 }
 
 impl ToolApprovalManager {
@@ -41,7 +46,13 @@ impl ToolApprovalManager {
             pending: Mutex::new(HashMap::new()),
             auto_approved: Mutex::new(HashSet::new()),
             session_mode: Mutex::new(SessionMode::Default),
+            deny_all: AtomicBool::new(false),
         }
+    }
+
+    /// Make every subsequent approval request resolve immediately as denied.
+    pub fn set_deny_all(&self, deny: bool) {
+        self.deny_all.store(deny, Ordering::Release);
     }
 
     pub fn request_approval(&self, call_id: &str, category: &ToolCategory) -> oneshot::Receiver<ToolApprovalResult> {
@@ -59,6 +70,12 @@ impl ToolApprovalManager {
         force_prompt: bool,
     ) -> oneshot::Receiver<ToolApprovalResult> {
         let (tx, rx) = oneshot::channel();
+        if self.deny_all.load(Ordering::Acquire) {
+            let _ = tx.send(ToolApprovalResult::Denied {
+                reason: "approval channel unavailable; denied by fallback policy".to_string(),
+            });
+            return rx;
+        }
         if let Ok(mut pending) = self.pending.lock() {
             pending.insert(
                 call_id.to_string(),

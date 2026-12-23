@@ -26,6 +26,7 @@ use crate::plan::tools::EXIT_PLAN_MODE_TOOL_NAME;
 use crate::session::{Session, SessionManager};
 use crate::stream::StreamOutcome;
 use crate::subagent::SubagentNotifier;
+use crate::subagent::approval::SubagentApprovalHandle;
 use crate::tool_call::{
     DEFAULT_MAX_TOOL_CALL_FAILURE, DEFAULT_MAX_TOOL_CALL_MALFORMED, DeniedToolCall, ToolCallDenialReason,
     ToolCallFailureFingerprint, ToolCallMalformedFingerprint, merge_tool_results, tool_call_failure_fingerprint,
@@ -178,6 +179,9 @@ pub struct AgentEngine {
     output: Arc<dyn OutputSink>,
     /// Optional host approval manager for JSON stream tool approvals.
     approval_manager: Option<Arc<ToolApprovalManager>>,
+    /// Shared runtime slot that lets spawned sub-agents read the parent's
+    /// approval channel after the host attaches it.
+    subagent_approval: SubagentApprovalHandle,
     /// Optional host question manager for the `AskUserQuestion` tool.
     ask_manager: Option<Arc<QuestionManager>>,
     /// Optional host manager for `ExitPlanMode` plan approvals.
@@ -299,6 +303,7 @@ impl AgentEngine {
             current_session: None,
             output,
             approval_manager: None,
+            subagent_approval: SubagentApprovalHandle::new(),
             ask_manager: None,
             plan_approval_manager: None,
             workspace,
@@ -407,6 +412,7 @@ impl AgentEngine {
             current_session: Some(session),
             output,
             approval_manager: None,
+            subagent_approval: SubagentApprovalHandle::new(),
             ask_manager: None,
             plan_approval_manager: None,
             workspace,
@@ -493,6 +499,20 @@ impl AgentEngine {
 
     pub fn set_approval_manager(&mut self, mgr: Arc<ToolApprovalManager>) {
         self.approval_manager = Some(mgr);
+        self.publish_subagent_approval_channel();
+    }
+
+    /// Share the parent approval channel with sub-agents spawned by this
+    /// engine's runtime. The channel becomes available once both an approval
+    /// manager and a protocol writer are attached.
+    pub(crate) fn set_subagent_approval_handle(&mut self, handle: SubagentApprovalHandle) {
+        self.subagent_approval = handle;
+        self.publish_subagent_approval_channel();
+    }
+
+    fn publish_subagent_approval_channel(&self) {
+        self.subagent_approval
+            .publish(self.approval_manager.as_ref(), self.protocol_writer.as_ref());
     }
 
     pub fn set_ask_manager(&mut self, mgr: Arc<QuestionManager>) {
@@ -505,6 +525,7 @@ impl AgentEngine {
 
     pub fn set_protocol_writer(&mut self, writer: Arc<dyn ProtocolEmitter>) {
         self.protocol_writer = Some(writer);
+        self.publish_subagent_approval_channel();
     }
 
     /// Attach a cooperative cancellation flag. The engine checks it at safe

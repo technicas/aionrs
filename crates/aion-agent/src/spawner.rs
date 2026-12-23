@@ -4,7 +4,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use aion_config::config::Config;
-use aion_config::subagent::SubagentLimits;
+use aion_config::subagent::{ApprovalChannelMode, ApprovalFallbackMode, SubagentLimits};
+use aion_protocol::ToolApprovalManager;
+use aion_protocol::writer::ProtocolEmitter;
 use aion_providers::LlmProvider;
 use aion_tools::edit::EditTool;
 use aion_tools::exec_command::ExecCommandTool;
@@ -18,6 +20,9 @@ use aion_types::message::TokenUsage;
 use crate::engine::AgentEngine;
 use crate::output::OutputSink;
 use crate::output::null_sink::NullSink;
+use crate::subagent::approval::{
+    DiscardProtocolEmitter, SubagentApprovalChannel, SubagentApprovalHandle, SubagentOriginEmitter,
+};
 use crate::tool_policy::ToolPolicy;
 
 // Re-export from aion-types — single source of truth
@@ -38,6 +43,17 @@ pub struct AgentSpawner {
     cwd: PathBuf,
     runtime_env: Vec<(String, String)>,
     tool_policy: ToolPolicy,
+    approval_handle: SubagentApprovalHandle,
+}
+
+/// Approval routing chosen for one child engine.
+enum ChildApproval {
+    /// Legacy silent auto-approval.
+    AutoApprove,
+    /// Bubble approval requests to the parent channel.
+    Inherit(SubagentApprovalChannel),
+    /// No parent channel and fail-closed fallback configured.
+    Deny,
 }
 
 impl AgentSpawner {
@@ -58,6 +74,68 @@ impl AgentSpawner {
             cwd,
             runtime_env,
             tool_policy,
+            approval_handle: SubagentApprovalHandle::new(),
+        }
+    }
+
+    /// Share the parent engine's approval channel slot so children created
+    /// later see the manager/writer the host attaches after bootstrap.
+    pub(crate) fn with_approval_handle(mut self, handle: SubagentApprovalHandle) -> Self {
+        self.approval_handle = handle;
+        self
+    }
+
+    fn resolve_child_approval(&self, name: &str) -> ChildApproval {
+        if self.base_config.subagent.approval_channel == ApprovalChannelMode::AutoApprove {
+            return ChildApproval::AutoApprove;
+        }
+        if let Some(channel) = self.approval_handle.current() {
+            tracing::info!(
+                target: "aion_agent",
+                subagent = %name,
+                "subagent inherits parent approval channel"
+            );
+            return ChildApproval::Inherit(channel);
+        }
+        match self.base_config.subagent.approval_fallback {
+            ApprovalFallbackMode::AutoApprove => ChildApproval::AutoApprove,
+            ApprovalFallbackMode::Deny => {
+                tracing::info!(
+                    target: "aion_agent",
+                    subagent = %name,
+                    "subagent approval fallback deny (no parent channel)"
+                );
+                ChildApproval::Deny
+            }
+        }
+    }
+
+    /// Adjust the child config's auto-approve flag before engine construction.
+    fn apply_child_approval_to_config(&self, approval: &ChildApproval, config: &mut Config) {
+        match approval {
+            ChildApproval::AutoApprove => config.tools.auto_approve = true,
+            // Inherit keeps the parent's configured auto_approve value.
+            ChildApproval::Inherit(_) => {}
+            ChildApproval::Deny => config.tools.auto_approve = false,
+        }
+    }
+
+    /// Attach the approval manager and writer to the child engine.
+    fn attach_child_approval(&self, approval: &ChildApproval, engine: &mut AgentEngine, name: &str) {
+        match approval {
+            ChildApproval::AutoApprove => {}
+            ChildApproval::Inherit(channel) => {
+                engine.set_approval_manager(Arc::clone(&channel.approval_manager));
+                let writer: Arc<dyn ProtocolEmitter> =
+                    Arc::new(SubagentOriginEmitter::new(Arc::clone(&channel.writer), name));
+                engine.set_protocol_writer(writer);
+            }
+            ChildApproval::Deny => {
+                let manager = Arc::new(ToolApprovalManager::new());
+                manager.set_deny_all(true);
+                engine.set_approval_manager(manager);
+                engine.set_protocol_writer(Arc::new(DiscardProtocolEmitter));
+            }
         }
     }
 
@@ -70,11 +148,8 @@ impl AgentSpawner {
             config.system_prompt = Some(sp);
         }
         config.session.enabled = false;
-        // Sub-agents run in the background and have no approval channel: the
-        // engine is created without an approval_manager/protocol writer, so a
-        // confirmation request could never be answered. Keep auto-approval and
-        // rely on the workspace write boundary built below to limit blast radius.
-        config.tools.auto_approve = true;
+        let approval = self.resolve_child_approval(&sub_config.name);
+        self.apply_child_approval_to_config(&approval, &mut config);
 
         tracing::info!(target: "aion_agent", cwd = %self.cwd.display(), "sub-agent spawned with workspace cwd");
 
@@ -94,6 +169,7 @@ impl AgentSpawner {
             self.cwd.clone(),
             self.runtime_env.clone(),
         );
+        self.attach_child_approval(&approval, &mut engine, &sub_config.name);
         engine.set_tool_policy(child_policy);
         engine
             .run_subagent_start_hooks(None, &sub_config.name, "foreground")
@@ -164,6 +240,7 @@ impl AgentSpawner {
     /// alive across multiple runs and wires cooperative cancellation.
     pub(crate) fn build_background_engine(
         &self,
+        name: &str,
         max_turns: usize,
         max_tokens: u32,
         cancel: Arc<crate::cancel::CancelFlag>,
@@ -173,8 +250,8 @@ impl AgentSpawner {
         config.max_turns = Some(max_turns);
         config.max_tokens = Some(max_tokens);
         config.session.enabled = false;
-        // Same rationale as spawn_one: sub-agents have no approval channel.
-        config.tools.auto_approve = true;
+        let approval = self.resolve_child_approval(name);
+        self.apply_child_approval_to_config(&approval, &mut config);
 
         let child_policy = effective_child_tool_policy(&self.tool_policy, &[]).denying(self.denied_subagent_tools());
         let tools = build_tool_registry(
@@ -191,6 +268,7 @@ impl AgentSpawner {
             self.cwd.clone(),
             self.runtime_env.clone(),
         );
+        self.attach_child_approval(&approval, &mut engine, name);
         engine.set_tool_policy(child_policy);
         engine.set_cancel_flag(cancel);
         engine
@@ -216,6 +294,7 @@ impl AgentSpawner {
             cwd: self.cwd.clone(),
             runtime_env: self.runtime_env.clone(),
             tool_policy: self.tool_policy.clone(),
+            approval_handle: self.approval_handle.clone(),
         }
     }
 }
@@ -230,10 +309,8 @@ impl Spawner for AgentSpawner {
             config.system_prompt = Some(sp);
         }
         config.session.enabled = false;
-        // Same rationale as spawn_one: background sub-agents cannot answer
-        // approval prompts, so auto-approve stays and the write boundary
-        // enforces the workspace limit.
-        config.tools.auto_approve = true;
+        let approval = self.resolve_child_approval(&sub_config.name);
+        self.apply_child_approval_to_config(&approval, &mut config);
         if let Some(model) = overrides.model.clone() {
             config.model = model;
         }
@@ -255,6 +332,7 @@ impl Spawner for AgentSpawner {
             self.cwd.clone(),
             self.runtime_env.clone(),
         );
+        self.attach_child_approval(&approval, &mut engine, &sub_config.name);
         engine.set_initial_reasoning_effort(overrides.effort.clone());
         engine.set_tool_policy(child_policy);
         engine

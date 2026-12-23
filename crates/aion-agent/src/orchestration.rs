@@ -311,6 +311,32 @@ async fn execute_single(
     )
 }
 
+/// Cleans up a pending approval request if the execution future is dropped
+/// while waiting (for example a background sub-agent is interrupted during an
+/// approval prompt). Removes the pending entry and emits `ToolCancelled` so a
+/// host confirmation card does not stay dangling.
+struct ApprovalWaitGuard<'a> {
+    approval_manager: &'a ToolApprovalManager,
+    writer: &'a Arc<dyn ProtocolEmitter>,
+    msg_id: &'a str,
+    call_id: &'a str,
+    armed: bool,
+}
+
+impl Drop for ApprovalWaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.approval_manager.drop_pending(self.call_id);
+        let _ = self.writer.emit(&ProtocolEvent::ToolCancelled {
+            msg_id: self.msg_id.to_string(),
+            call_id: self.call_id.to_string(),
+            reason: "approval cancelled".to_string(),
+        });
+    }
+}
+
 /// Execute tool calls with JSON stream protocol approval flow
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_tool_calls_with_approval(
@@ -426,7 +452,16 @@ pub(crate) async fn execute_tool_calls_with_approval(
             });
 
             let rx = approval_manager.request_approval_with_policy(id, &category, requires_explicit_approval);
-            match rx.await {
+            let mut wait_guard = ApprovalWaitGuard {
+                approval_manager: approval_manager.as_ref(),
+                writer,
+                msg_id,
+                call_id: id,
+                armed: true,
+            };
+            let approval = rx.await;
+            wait_guard.armed = false;
+            match approval {
                 Ok(ToolApprovalResult::Approved) => { /* continue to execute */ }
                 Ok(ToolApprovalResult::Denied { reason }) => {
                     let _ = writer.emit(&ProtocolEvent::ToolCancelled {

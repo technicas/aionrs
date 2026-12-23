@@ -2,6 +2,7 @@
 // and lifecycle tools (ListAgents / SendMessage / WaitAgent / InterruptAgent /
 // ResumeAgent / CloseAgent).
 
+pub(crate) mod approval;
 mod manager;
 pub(crate) mod notifier;
 mod runtime;
