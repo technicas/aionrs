@@ -37,6 +37,9 @@ struct RoutingProvider {
     extraction_usage: TokenUsage,
     /// When set, the side-query reply waits for this gate before streaming.
     extraction_gate: Option<Arc<Notify>>,
+    /// When set, notified after the side-query stream has been closed (the
+    /// sender is dropped), i.e. the extraction task can now finish parsing.
+    extraction_done: Option<Arc<Notify>>,
     /// When set, summary requests on the session-notes path fail with
     /// `ProviderError::PromptTooLong`.
     ptl_on_notes_summary: bool,
@@ -54,6 +57,7 @@ impl RoutingProvider {
                 ..Default::default()
             },
             extraction_gate: None,
+            extraction_done: None,
             ptl_on_notes_summary: false,
             requests: Mutex::new(Vec::new()),
         }
@@ -61,6 +65,11 @@ impl RoutingProvider {
 
     fn with_extraction_gate(mut self, gate: Arc<Notify>) -> Self {
         self.extraction_gate = Some(gate);
+        self
+    }
+
+    fn with_extraction_done(mut self, done: Arc<Notify>) -> Self {
+        self.extraction_done = Some(done);
         self
     }
 
@@ -97,12 +106,17 @@ impl LlmProvider for RoutingProvider {
                 },
             ];
             let gate = self.extraction_gate.clone();
+            let done = self.extraction_done.clone();
             tokio::spawn(async move {
                 if let Some(gate) = gate {
                     gate.notified().await;
                 }
                 for event in events {
                     let _ = tx.send(event).await;
+                }
+                drop(tx);
+                if let Some(done) = done {
+                    done.notify_one();
                 }
             });
             return Ok(rx);
@@ -517,7 +531,7 @@ async fn autocompact_automatically_uses_fresh_notes() {
     assert!(metadata.notes_used);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn compact_command_polls_extraction_finished_while_idle() {
     let session_dir = TempDir::new().unwrap();
     let final_answer = format!("{}FINAL_ANSWER_MARKER", "y".repeat(8_000));
@@ -540,7 +554,12 @@ async fn compact_command_polls_extraction_finished_while_idle() {
         "extra notes context ".repeat(8)
     );
     let gate = Arc::new(Notify::new());
-    let provider = Arc::new(RoutingProvider::new(turns, &long_notes).with_extraction_gate(Arc::clone(&gate)));
+    let extraction_done = Arc::new(Notify::new());
+    let provider = Arc::new(
+        RoutingProvider::new(turns, &long_notes)
+            .with_extraction_gate(Arc::clone(&gate))
+            .with_extraction_done(Arc::clone(&extraction_done)),
+    );
     let sink = Arc::new(RecordingSink::default());
     let mut engine = build_engine_with(provider.clone(), session_dir.path(), sink.clone(), true, |sm| {
         sm.compact_keep_recent_tokens = 1_000;
@@ -564,9 +583,14 @@ async fn compact_command_polls_extraction_finished_while_idle() {
     assert_eq!(side_queries, 1, "extraction scheduled during the first run");
 
     // Let the background extraction finish while the engine is idle: its
-    // result sits uncollected in the in-flight receiver.
+    // result sits uncollected in the in-flight receiver. `extraction_done`
+    // fires after the side-query sender is dropped; on the current-thread
+    // runtime the yields let the spawned extraction task run its synchronous
+    // parse + oneshot send before `/compact` starts.
     gate.notify_one();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    extraction_done.notified().await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
     assert!(
         !notes_path.exists(),
         "idle period does not poll, so the notes file is not written yet"
@@ -752,4 +776,275 @@ async fn extraction_is_off_by_default_and_writes_no_file() {
         "no side-query when disabled"
     );
     assert_eq!(requests.len(), 9);
+}
+
+// ── Log-level guards for the notes-path fallback (P2-6 / P5-1481) ───────────
+
+const GUARD_SUMMARY_BODY: &str = "Primary request: verify the session-notes fallback log level. \
+Key details: the summary request falls back to the full conversation history and still passes the quality check. \
+Files touched: none in this test. Pending work: none; verify the fallback log event.";
+
+fn summary_turn(summary_body: &str) -> Turn {
+    Turn::Events(vec![
+        LlmEvent::TextDelta(format!("<summary>{summary_body}</summary>")),
+        LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage {
+                input_tokens: 500,
+                output_tokens: 120,
+                ..Default::default()
+            },
+        },
+    ])
+}
+
+#[derive(Default)]
+struct CapturedLogs {
+    events: Mutex<Vec<CapturedLogEvent>>,
+}
+
+struct CapturedLogEvent {
+    level: String,
+    message: String,
+    fields: std::collections::HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct FieldCollector {
+    fields: std::collections::HashMap<String, String>,
+}
+
+impl tracing::field::Visit for FieldCollector {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.fields.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.fields.insert(
+            field.name().to_string(),
+            format!("{value:?}").trim_matches('"').to_string(),
+        );
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.fields.insert(field.name().to_string(), value.to_string());
+    }
+}
+
+impl tracing::Subscriber for CapturedLogs {
+    fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        // Thread-local subscribers: never cache interest globally.
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut collector = FieldCollector::default();
+        event.record(&mut collector);
+        let message = collector.fields.get("message").cloned().unwrap_or_default();
+        self.events.lock().unwrap().push(CapturedLogEvent {
+            level: event.metadata().level().to_string(),
+            message,
+            fields: collector.fields,
+        });
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+impl CapturedLogs {
+    /// `(LEVEL, reason)` pairs of every "autocompact session notes fallback" event.
+    fn notes_fallback_events(&self) -> Vec<(String, String)> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.message == "autocompact session notes fallback")
+            .map(|event| {
+                (
+                    event.level.clone(),
+                    event.fields.get("reason").cloned().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn boundary_metadata(session: &aion_agent::session::Session) -> aion_types::compact::CompactMetadata {
+    let ContentBlock::Text { text } = &session.messages[0].content[0] else {
+        panic!("expected boundary text");
+    };
+    serde_json::from_str(
+        text.strip_prefix("[Conversation compacted]\n")
+            .expect("boundary prefix"),
+    )
+    .expect("metadata json")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn compact_disabled_logs_notes_fallback_at_debug_level() {
+    let session_dir = TempDir::new().unwrap();
+    let mut turns = eight_tool_turns();
+    turns.push(final_turn("FINAL_DISABLED", 0));
+    turns.push(summary_turn(GUARD_SUMMARY_BODY));
+    let provider = Arc::new(RoutingProvider::new(turns, "## Task\nSHOULD_NOT_RUN"));
+    let sink = Arc::new(RecordingSink::default());
+    let mut engine = build_engine(provider.clone(), session_dir.path(), sink, false);
+
+    let logs = Arc::new(CapturedLogs::default());
+    let guard = tracing::subscriber::set_default(logs.clone());
+    engine
+        .run("FIRST_PROMPT_MARKER please do the long task", "msg-1")
+        .await
+        .expect("first run succeeds");
+    engine.run("/compact", "msg-2").await.expect("/compact succeeds");
+    drop(guard);
+
+    let fallback = logs.notes_fallback_events();
+    assert!(
+        !fallback
+            .iter()
+            .any(|(level, reason)| level == "INFO" && reason == "disabled"),
+        "disabled notes fallback must not log at INFO: {fallback:?}"
+    );
+    assert!(
+        fallback
+            .iter()
+            .any(|(level, reason)| level == "DEBUG" && reason == "disabled"),
+        "disabled notes fallback must log at DEBUG: {fallback:?}"
+    );
+    assert!(
+        provider.requests().iter().all(|r| !is_side_query(r)),
+        "disabled session memory must not start an extraction side-query"
+    );
+    let session = SessionManager::new(session_dir.path().to_path_buf(), 5)
+        .load("sm-sess-1")
+        .expect("session state");
+    assert_eq!(
+        session.messages.len(),
+        2,
+        "/compact must still succeed via full history"
+    );
+    assert!(!boundary_metadata(&session).notes_used);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn compact_without_notes_logs_fallback_at_info_level() {
+    let session_dir = TempDir::new().unwrap();
+    let turns = vec![
+        final_turn("FIRST ANSWER", 0),
+        final_turn("SECOND ANSWER", 0),
+        summary_turn(GUARD_SUMMARY_BODY),
+    ];
+    let provider = Arc::new(RoutingProvider::new(turns, "## Task\nSHOULD_NOT_RUN"));
+    let sink = Arc::new(RecordingSink::default());
+    let mut engine = build_engine(provider.clone(), session_dir.path(), sink, true);
+
+    let logs = Arc::new(CapturedLogs::default());
+    let guard = tracing::subscriber::set_default(logs.clone());
+    engine
+        .run("FIRST_PROMPT_MARKER first turn", "msg-1")
+        .await
+        .expect("first run succeeds");
+    engine
+        .run("SECOND_PROMPT_MARKER second turn", "msg-2")
+        .await
+        .expect("second run succeeds");
+    engine.run("/compact", "msg-3").await.expect("/compact succeeds");
+    drop(guard);
+
+    let fallback = logs.notes_fallback_events();
+    assert!(
+        fallback
+            .iter()
+            .any(|(level, reason)| level == "INFO" && reason == "no_notes"),
+        "missing notes must still log the fallback at INFO: {fallback:?}"
+    );
+    assert!(
+        !fallback
+            .iter()
+            .any(|(level, reason)| level == "DEBUG" && reason == "no_notes"),
+        "only the disabled reason is downgraded to DEBUG: {fallback:?}"
+    );
+    assert!(provider.requests().iter().all(|r| !is_side_query(r)));
+    let session = SessionManager::new(session_dir.path().to_path_buf(), 5)
+        .load("sm-sess-1")
+        .expect("session state");
+    assert_eq!(session.messages.len(), 2);
+    assert!(!boundary_metadata(&session).notes_used);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn autocompact_disabled_logs_notes_fallback_at_debug_level() {
+    let session_dir = TempDir::new().unwrap();
+    let first_turn = Turn::Events(vec![
+        LlmEvent::TextDelta("FIRST ANSWER".to_string()),
+        LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage {
+                input_tokens: 170_000,
+                output_tokens: 40,
+                ..Default::default()
+            },
+        },
+    ]);
+    let turns = vec![
+        first_turn,
+        summary_turn(GUARD_SUMMARY_BODY),
+        final_turn("AFTER_COMPACT", 0),
+    ];
+    let provider = Arc::new(RoutingProvider::new(turns, "## Task\nSHOULD_NOT_RUN"));
+    let sink = Arc::new(RecordingSink::default());
+    let mut engine = build_engine(provider.clone(), session_dir.path(), sink.clone(), false);
+
+    let logs = Arc::new(CapturedLogs::default());
+    let guard = tracing::subscriber::set_default(logs.clone());
+    engine
+        .run("FIRST_PROMPT_MARKER please do the long task", "msg-1")
+        .await
+        .expect("first run succeeds");
+    let second = engine
+        .run("SECOND_PROMPT_MARKER continue", "msg-2")
+        .await
+        .expect("second run succeeds");
+    drop(guard);
+    assert_eq!(second.text, "AFTER_COMPACT");
+
+    let fallback = logs.notes_fallback_events();
+    assert!(
+        !fallback
+            .iter()
+            .any(|(level, reason)| level == "INFO" && reason == "disabled"),
+        "disabled autocompact fallback must not log at INFO: {fallback:?}"
+    );
+    assert!(
+        fallback
+            .iter()
+            .any(|(level, reason)| level == "DEBUG" && reason == "disabled"),
+        "disabled autocompact fallback must log at DEBUG: {fallback:?}"
+    );
+    let infos = sink.infos.lock().unwrap();
+    assert!(
+        infos
+            .iter()
+            .any(|msg| msg.contains("Autocompact: summarized") && !msg.contains("(session notes)")),
+        "full-history autocompact must not report session notes: {infos:?}"
+    );
+    let session = SessionManager::new(session_dir.path().to_path_buf(), 5)
+        .load("sm-sess-1")
+        .expect("session state");
+    assert!(!boundary_metadata(&session).notes_used);
 }
