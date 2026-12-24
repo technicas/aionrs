@@ -221,7 +221,10 @@ you), and `delete` to remove one. Do not use Write/Edit or shell commands on the
 memory directory.
 
 Before saving, read existing memories to avoid duplicates. \
-Verify file/function names from memory still exist before recommending them.";
+Verify file/function names from memory still exist before recommending them.
+Some memories may be pre-loaded at the start of a request inside a \
+`<recalled_memories>` block; treat them as already read and do not call \
+`Memory read` again for the same file.";
 
 // ===========================================================================
 // Public API

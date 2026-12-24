@@ -212,6 +212,7 @@ mod tests {
                 max_sessions: 1,
             },
             compact: CompactConfig::default(),
+            memory: Default::default(),
             plan: PlanConfig::default(),
             subagent: Default::default(),
             agents: Default::default(),

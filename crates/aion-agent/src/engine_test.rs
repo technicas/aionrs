@@ -88,6 +88,7 @@ mod tests_set_config {
             workspace: Default::default(),
             plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
+            memory_recall: Default::default(),
             commands: crate::commands::default_registry(),
         }
     }
@@ -475,6 +476,7 @@ mod tests_phase6 {
             workspace: Default::default(),
             plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
+            memory_recall: Default::default(),
             commands: crate::commands::default_registry(),
         }
     }
@@ -772,6 +774,7 @@ mod tests_compact {
             workspace: Default::default(),
             plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
+            memory_recall: Default::default(),
             commands: crate::commands::default_registry(),
         }
     }
@@ -2144,6 +2147,7 @@ mod tests_plan_mode {
             workspace: Default::default(),
             plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
+            memory_recall: Default::default(),
             commands: crate::commands::default_registry(),
         }
     }
@@ -2375,6 +2379,7 @@ mod tests_handle_command {
             workspace: Default::default(),
             plan_directory: Default::default(),
             cache_detector: CacheBreakDetector::new(),
+            memory_recall: Default::default(),
             commands: default_registry(),
         }
     }
@@ -3428,6 +3433,7 @@ mod tests_tool_policy_enforcement {
             workspace: Default::default(),
             plan_directory: Default::default(),
             cache_detector: CacheBreakDetector::new(),
+            memory_recall: Default::default(),
             commands: default_registry(),
         }
     }

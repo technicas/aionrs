@@ -255,6 +255,11 @@ memory directory, keeping the `MEMORY.md` index in sync.
 - **Confined to the memory directory**: `..`, absolute paths, path separators,
   and symlinks escaping the directory are rejected. `Write` / `Edit` keep their
   own workspace + `write_allow_paths` boundary.
+- **Query-based recall (opt-in)**: when `[memory.recall] enabled = true`, a
+  lightweight side-query may prepend up to `max_selected` memories as a
+  `<recalled_memories>` block on the user message. Treat those as already read
+  (no need to call `Memory read` again); files read here are not recalled again
+  in the same conversation. Disabled by default.
 
 ## AskUserQuestion
 

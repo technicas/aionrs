@@ -743,6 +743,26 @@ export AIONRS_MEMORY_DIR=/custom/path
 3. Agent reads/writes memory files with the `Memory` tool (`list`, `read`, `write`, `delete`), which only touches files inside the memory directory
 4. The `Memory` tool maintains the `MEMORY.md` index as memories are added, updated, or removed; `Write`/`Edit` keep their workspace boundary and are not used for memory
 
+### Query-Based Recall (opt-in)
+
+Off by default (`[memory.recall] enabled = false`, user-level config only). When enabled, at the start of each user turn (before the main model call) a lightweight side-query receives the candidate memory list (filenames + types + descriptions, no bodies) and the user's request text, with no conversation history and no tools. The model may select up to `max_selected` filenames; the engine validates them against the candidate whitelist, reads the files, and prepends a `<recalled_memories>` block to the user's message.
+
+- Memories already shown in this conversation — previously injected in `<recalled_memories>` or read successfully with `Memory read` — are excluded from later candidate lists. The shown set is rebuilt from history on resume and after compaction.
+- Any failure (timeout, provider error, unparseable reply, whitelist miss, read error) skips injection without affecting the main turn. After an empty or invalid selection, the next 3 user turns skip the side-query.
+- The side-query is not counted in usage totals and emits no output events; only tracing logs (`memory recall completed` / `memory recall failed` / `memory recall skipped`) record counts, never memory bodies or the user request text.
+- Queries shorter than 8 characters are skipped.
+
+```toml
+[memory.recall]
+enabled = false             # opt-in; false restores the previous behavior
+max_selected = 5            # 1-10
+max_candidates = 50         # 4-200
+max_body_chars = 2000       # 200-8000 per memory body
+max_total_chars = 8000      # 500-20000 for the whole block
+timeout_ms = 5000           # 500-30000
+max_calls_per_session = 12  # 0-50 (0 = unlimited)
+```
+
 ---
 
 ## Plan Mode

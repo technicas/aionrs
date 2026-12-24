@@ -235,6 +235,9 @@ impl AgentSpawner {
             }
         };
         let mut config = self.base_config.clone();
+        // Sub-agents and forks have no memory directory and must not trigger
+        // query-based memory recall.
+        config.memory_dir = None;
         config.max_turns = Some(spec.max_turns);
         config.max_tokens = Some(spec.max_tokens);
         if let Some(model) = spec.model.clone() {
@@ -352,6 +355,9 @@ impl AgentSpawner {
         output: Arc<dyn OutputSink>,
     ) -> AgentEngine {
         let mut config = self.base_config.clone();
+        // Sub-agents and forks have no memory directory and must not trigger
+        // query-based memory recall.
+        config.memory_dir = None;
         config.max_turns = Some(spec.max_turns);
         config.max_tokens = Some(spec.max_tokens);
         if let Some(model) = spec.model.clone() {
@@ -400,6 +406,9 @@ impl AgentSpawner {
         output: Arc<dyn OutputSink>,
     ) -> AgentEngine {
         let mut config = self.base_config.clone();
+        // Sub-agents and forks have no memory directory and must not trigger
+        // query-based memory recall.
+        config.memory_dir = None;
         config.system_prompt = Some(snapshot.system_prompt.clone());
         config.model = snapshot.model.clone();
         config.max_turns = Some(sub_config.max_turns);
@@ -488,6 +497,9 @@ impl AgentSpawner {
 impl Spawner for AgentSpawner {
     async fn spawn_fork(&self, sub_config: SubAgentConfig, overrides: ForkOverrides) -> SubAgentResult {
         let mut config = self.base_config.clone();
+        // Sub-agents and forks have no memory directory and must not trigger
+        // query-based memory recall.
+        config.memory_dir = None;
         config.max_turns = Some(sub_config.max_turns);
         config.max_tokens = Some(sub_config.max_tokens);
         if let Some(sp) = sub_config.system_prompt.clone() {

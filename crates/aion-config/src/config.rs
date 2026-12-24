@@ -11,6 +11,7 @@ use crate::file_cache::FileCacheConfig;
 use crate::hooks::HooksConfig;
 use crate::logging::LoggingConfig;
 use crate::lsp::LspConfig;
+use crate::memory::MemoryConfig;
 use crate::plan::PlanConfig;
 use crate::shell::ShellConfig;
 use crate::subagent::SubagentConfig;
@@ -99,6 +100,10 @@ pub struct ConfigFile {
 
     #[serde(default)]
     pub compact: CompactConfig,
+
+    /// Persistent memory settings. Only the user-level config is honored.
+    #[serde(default)]
+    pub memory: MemoryConfig,
 
     #[serde(default)]
     pub plan: PlanConfig,
@@ -372,6 +377,8 @@ pub struct Config {
     pub tools: ToolsConfig,
     pub session: SessionConfig,
     pub compact: CompactConfig,
+    /// Persistent memory settings (including query-based recall).
+    pub memory: MemoryConfig,
     pub plan: PlanConfig,
     pub subagent: SubagentConfig,
     /// Custom user-defined sub-agent profiles (empty unless the user-level
@@ -542,6 +549,7 @@ impl Config {
             tools,
             session: merged.session,
             compact: merged.compact,
+            memory: merged.memory.clamped(),
             plan: merged.plan,
             subagent: merged.subagent.clamped(),
             agents: merged.agents,
@@ -921,6 +929,18 @@ pub(crate) fn merge_config_files(global: ConfigFile, project: ConfigFile) -> Con
             global.compact
         };
 
+    // Persistent memory: only the user-level config may configure it, the
+    // same trust model as [subagent]. A repository's .aionrs.toml must not be
+    // able to change recall behavior.
+    if project.memory != MemoryConfig::default() {
+        tracing::warn!(
+            target: "aion_config",
+            "[memory] settings in the project config are ignored; configure them in the user-level config"
+        );
+    }
+    let memory = global.memory;
+
+    // Persistent memory settings (`[memory.recall]`).
     let logging = LoggingConfig::merge(global.logging, project.logging);
 
     let shell = if project.shell.default != ShellConfig::default().default {
@@ -936,6 +956,7 @@ pub(crate) fn merge_config_files(global: ConfigFile, project: ConfigFile) -> Con
         tools,
         session,
         compact,
+        memory,
         plan,
         subagent,
         agents,
@@ -1197,6 +1218,18 @@ allow_list = ["Read", "Grep", "Glob"]
 # micro_gap_seconds = 3600       # gap threshold for time-based microcompact
 # compactable_tools = ["Read", "ExecCommand", "Grep", "Glob", "Write", "Edit"]
 # enabled = true
+
+# Query-based memory recall (user-level config only). Disabled by default:
+# when enabled = true a lightweight side-query selects up to max_selected
+# memories for the current request and prepends them as <recalled_memories>.
+# [memory.recall]
+# enabled = false
+# max_selected = 5               # 1-10
+# max_candidates = 50            # 4-200
+# max_body_chars = 2000          # 200-8000
+# max_total_chars = 8000         # 500-20000
+# timeout_ms = 5000              # 500-30000
+# max_calls_per_session = 12     # 0-50 (0 = unlimited)
 
 # File state cache (dedup repeated reads, staleness detection)
 # [file_cache]

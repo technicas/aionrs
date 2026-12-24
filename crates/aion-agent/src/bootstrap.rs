@@ -359,12 +359,14 @@ impl AgentBootstrap {
 
         let has_mcp = mcp.has_mcp();
         let mcp_managers = mcp.managers;
+        let memory_dir = environment.memory_dir.clone();
         let mut engine = self.into_engine(
             provider.clone(),
             registry,
             plan_active_flag,
             environment.workspace,
             prompt_usage,
+            memory_dir,
         );
         engine.set_fork_snapshot_slot(fork_slot);
         engine.set_subagent_notifier(notifier);
@@ -733,6 +735,7 @@ impl AgentBootstrap {
         plan_active_flag: Arc<AtomicBool>,
         workspace: PathBuf,
         prompt_usage: PromptUsage,
+        memory_dir: Option<PathBuf>,
     ) -> AgentEngine {
         let runtime_env = self.runtime_env.clone();
         let ask_manager = self.ask_manager.clone();
@@ -754,6 +757,7 @@ impl AgentBootstrap {
         engine.set_plan_active_flag(plan_active_flag);
         engine.set_tool_policy(self.tool_policy);
         engine.set_prompt_usage(prompt_usage);
+        engine.set_memory_recall_dir(memory_dir);
         engine.set_subagent_approval_handle(approval_handle);
         if let Some(ask_manager) = ask_manager {
             engine.set_ask_manager(ask_manager);

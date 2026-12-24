@@ -86,6 +86,7 @@ mod tests {
             tools: ToolsConfig::default(),
             session: SessionConfig::default(),
             compact: CompactConfig::default(),
+            memory: Default::default(),
             plan: PlanConfig::default(),
             subagent: Default::default(),
             agents: Default::default(),

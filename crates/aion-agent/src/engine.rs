@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::mem::replace;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,8 @@ use crate::context_usage::{
     estimate_tool_definitions_tokens,
 };
 use crate::error::AgentError;
+use crate::memory_recall::{MemoryRecallContext, MemoryRecallState, query_text, recall_for_request};
+use crate::memory_tool::MEMORY_TOOL_NAME;
 use crate::orchestration::{ExecutionControl, execute_tool_calls_with_approval_cancel, execute_tool_calls_with_cancel};
 use crate::output::{InfoLevel, OutputSink, OutputSinkHookObserver};
 use crate::plan::approval::PlanSubmitContext;
@@ -53,7 +55,7 @@ use aion_types::skill_types::{ContextModifier, PlanModeTransition, effort_to_str
 use aion_types::tool::ToolDef;
 use anyhow::{Error as AnyhowError, Result as AnyhowResult};
 use chrono::Utc;
-use serde_json::to_string;
+use serde_json::{Value, to_string};
 use tokio::sync::mpsc::Receiver;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 use uuid::Uuid;
@@ -228,6 +230,8 @@ pub struct AgentEngine {
     // Diagnostics and command handling.
     /// Prompt cache break detector for diagnostics.
     cache_detector: CacheBreakDetector,
+    /// Query-based memory recall: config, memory directory, and session state.
+    memory_recall: MemoryRecallContext,
     /// Slash command registry used before normal model execution.
     commands: CommandRegistry,
 }
@@ -345,6 +349,11 @@ impl AgentEngine {
             plan_state: PlanState::default(),
             plan_active_flag: None,
             cache_detector: CacheBreakDetector::new(),
+            memory_recall: MemoryRecallContext {
+                config: config.memory.recall.clone(),
+                memory_dir: config.memory_dir.clone(),
+                state: MemoryRecallState::default(),
+            },
             commands: default_registry(),
         };
         engine.refresh_local_context_estimate();
@@ -456,8 +465,14 @@ impl AgentEngine {
             plan_state: PlanState::default(),
             plan_active_flag: None,
             cache_detector: CacheBreakDetector::new(),
+            memory_recall: MemoryRecallContext {
+                config: config.memory.recall.clone(),
+                memory_dir: config.memory_dir.clone(),
+                state: MemoryRecallState::default(),
+            },
             commands: default_registry(),
         };
+        engine.memory_recall.state.rebuild_from_messages(&engine.messages);
         if engine.context_state.context_usage == 0 {
             engine.refresh_local_context_estimate();
         }
@@ -498,6 +513,11 @@ impl AgentEngine {
     /// Replace bootstrap-derived prompt category metadata.
     pub(crate) fn set_prompt_usage(&mut self, prompt_usage: PromptUsage) {
         self.prompt_usage = prompt_usage;
+    }
+
+    /// Set the resolved memory directory used by query-based recall.
+    pub(crate) fn set_memory_recall_dir(&mut self, memory_dir: Option<PathBuf>) {
+        self.memory_recall.memory_dir = memory_dir;
     }
 
     /// Get the current session ID (if sessions are enabled and initialized)
@@ -586,6 +606,7 @@ impl AgentEngine {
     /// Seed a forked engine with the parent's completed conversation history.
     pub fn seed_fork_context(&mut self, messages: Vec<Message>) {
         self.messages = messages;
+        self.memory_recall.state.rebuild_from_messages(&self.messages);
         self.refresh_local_context_estimate();
         self.compact_state.last_input_tokens = self.context_state.context_usage;
     }
@@ -644,6 +665,69 @@ impl AgentEngine {
 
     pub fn clear_cancel_flag(&mut self) {
         self.cancel_flag = None;
+    }
+
+    /// Run the optional query-based memory recall side-query for this user
+    /// turn and prepend the rendered `<recalled_memories>` block when one is
+    /// produced. Never fails the turn and never emits output events.
+    async fn maybe_recall_memory(&mut self, query: &str, content_blocks: &mut Vec<ContentBlock>) {
+        let provider = Arc::clone(&self.provider);
+        let cancel = self.cancel_flag.clone();
+        let Some(block) = recall_for_request(
+            provider.as_ref(),
+            &self.model,
+            self.memory_recall.memory_dir.as_deref(),
+            &self.memory_recall.config,
+            &mut self.memory_recall.state,
+            query,
+            cancel.as_deref(),
+        )
+        .await
+        else {
+            return;
+        };
+        content_blocks.insert(0, ContentBlock::Text { text: block });
+    }
+
+    /// Mark memories the model read successfully with the `Memory` tool as
+    /// already shown so they are not recalled again in this conversation.
+    fn record_memory_reads(&mut self, tool_calls: &[ContentBlock], tool_results: &[ContentBlock]) {
+        let mut read_filenames: HashMap<&str, String> = HashMap::new();
+        for call in tool_calls {
+            let ContentBlock::ToolUse { id, name, input, .. } = call else {
+                continue;
+            };
+            if name != MEMORY_TOOL_NAME {
+                continue;
+            }
+            if input.get("action").and_then(Value::as_str) != Some("read") {
+                continue;
+            }
+            let Some(filename) = input.get("filename").and_then(Value::as_str) else {
+                continue;
+            };
+            let filename = filename.trim();
+            if !filename.is_empty() {
+                read_filenames.insert(id.as_str(), filename.to_string());
+            }
+        }
+        if read_filenames.is_empty() {
+            return;
+        }
+        for result in tool_results {
+            let ContentBlock::ToolResult {
+                tool_use_id, is_error, ..
+            } = result
+            else {
+                continue;
+            };
+            if *is_error {
+                continue;
+            }
+            if let Some(filename) = read_filenames.get(tool_use_id.as_str()) {
+                self.memory_recall.state.mark_shown(filename);
+            }
+        }
     }
 
     fn is_cancelled(&self) -> bool {
@@ -898,8 +982,10 @@ impl AgentEngine {
                 .take()
                 .unwrap_or_else(|| Uuid::now_v7().to_string()),
         );
+        let recall_query = query_text(&content_blocks);
         self.apply_user_prompt_hooks(&mut content_blocks).await?;
         self.inject_subagent_notices_at_run_start(&mut content_blocks).await;
+        self.maybe_recall_memory(&recall_query, &mut content_blocks).await;
         self.output.emit_stream_start(msg_id);
 
         let user_tokens = estimate_content_tokens(&content_blocks);
@@ -1074,6 +1160,7 @@ impl AgentEngine {
                 all_tool_results_error,
                 plan_submitted_ids,
             } = self.execute_tool_round(&tool_calls).await?;
+            self.record_memory_reads(&tool_calls, &tool_results);
 
             // Apply any context modifiers from skill executions before the next turn.
             self.apply_context_modifiers(&tool_modifiers);
@@ -1776,6 +1863,7 @@ impl AgentEngine {
                 self.context_state.record_microcompact();
                 self.sync_compact_watermark();
                 self.save_session();
+                self.memory_recall.state.rebuild_from_messages(&self.messages);
                 let freed = result.estimated_tokens_freed as u64;
                 let after = compact_tokens_before.saturating_sub(freed);
                 self.run_post_compact_hooks("auto", "microcompact", compact_tokens_before, after, Some(freed), None)
@@ -1824,6 +1912,7 @@ impl AgentEngine {
                         messages_summarized, before_tokens
                     ));
                     self.messages = result.messages;
+                    self.memory_recall.state.rebuild_from_messages(&self.messages);
                     self.context_state.record_compact();
                     self.refresh_local_context_estimate();
                     self.save_session();
@@ -2067,6 +2156,7 @@ impl AgentEngine {
             }
             Ok(CommandResult::ContextChanged) => {
                 self.refresh_local_context_estimate();
+                self.memory_recall.state.rebuild_from_messages(&self.messages);
                 self.save_session();
                 if command.name == "compact" {
                     let messages_summarized = self

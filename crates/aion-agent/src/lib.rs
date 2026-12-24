@@ -12,6 +12,7 @@ pub mod context_usage;
 pub mod elicitation;
 pub mod engine;
 pub mod error;
+pub mod memory_recall;
 pub mod memory_tool;
 pub mod orchestration;
 pub mod output;

@@ -9,6 +9,7 @@ pub mod file_cache;
 pub mod hooks;
 pub mod logging;
 pub mod lsp;
+pub mod memory;
 pub mod plan;
 pub mod schema;
 mod secure_fs;

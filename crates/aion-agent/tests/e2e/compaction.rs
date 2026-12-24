@@ -54,6 +54,7 @@ fn openai_config(api_key: &str) -> Config {
             max_sessions: 1,
         },
         compact: aion_config::compact::CompactConfig::default(),
+        memory: Default::default(),
         plan: aion_config::plan::PlanConfig::default(),
         subagent: Default::default(),
         agents: Default::default(),
