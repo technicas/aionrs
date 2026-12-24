@@ -1215,6 +1215,8 @@ allow_list = ["Read", "Grep", "Glob"]
 # emergency_buffer = 3000        # tokens from limit for emergency block
 # max_failures = 3               # consecutive failures before circuit-breaker trips
 # micro_keep_recent = 5          # keep N most recent tool results
+# micro_enabled = false          # opt-in microcompact (off by default, see #271)
+# micro_time_only = false        # with micro_enabled=true, use only the time trigger (evaluation)
 # micro_gap_seconds = 3600       # gap threshold for time-based microcompact
 # compactable_tools = ["Read", "ExecCommand", "Grep", "Glob", "Write", "Edit"]
 # enabled = true

@@ -257,6 +257,72 @@ fn tc_2_3_12_microcompact_off_by_default() {
     );
 }
 
+// ── P5-1387: micro_time_only evaluation switch ──────────────────────────────
+
+fn count_heavy_messages() -> Vec<Message> {
+    let mut msgs = Vec::new();
+    for i in 0..12 {
+        let id = format!("t{i}");
+        msgs.push(assistant(vec![tool_use(&id, "Read")]));
+        msgs.push(user(vec![tool_result(&id, "data")]));
+    }
+    msgs
+}
+
+#[test]
+fn tc_time_only_suppresses_count_trigger() {
+    let msgs = count_heavy_messages();
+    let combined = CompactConfig {
+        micro_enabled: true,
+        ..Default::default()
+    };
+    assert!(
+        should_microcompact(&msgs, &combined),
+        "count trigger fires with micro_enabled alone"
+    );
+
+    let time_only = CompactConfig {
+        micro_enabled: true,
+        micro_time_only: true,
+        ..Default::default()
+    };
+    assert!(
+        !should_microcompact(&msgs, &time_only),
+        "time-only mode must ignore the count trigger"
+    );
+}
+
+#[test]
+fn tc_time_only_still_fires_on_idle_gap() {
+    let old_ts = Utc::now() - Duration::seconds(7200);
+    let msgs = vec![assistant_at(vec![text("thinking")], old_ts)];
+    let time_only = CompactConfig {
+        micro_enabled: true,
+        micro_time_only: true,
+        ..Default::default()
+    };
+    assert!(should_microcompact(&msgs, &time_only));
+}
+
+#[test]
+fn tc_time_only_respects_micro_enabled_and_default_off() {
+    let old_ts = Utc::now() - Duration::seconds(7200);
+    let msgs = vec![assistant_at(vec![text("thinking")], old_ts)];
+    assert!(
+        !should_microcompact(&msgs, &CompactConfig::default()),
+        "default stays off"
+    );
+    let enabled_only_key = CompactConfig {
+        micro_enabled: false,
+        micro_time_only: true,
+        ..Default::default()
+    };
+    assert!(
+        !should_microcompact(&msgs, &enabled_only_key),
+        "micro_time_only without micro_enabled stays off"
+    );
+}
+
 // ── TC-2.3-08: Token estimation after clearing ──────────────────────────────
 
 #[test]

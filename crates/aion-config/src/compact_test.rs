@@ -16,6 +16,7 @@ mod tests {
         assert_eq!(cfg.micro_gap_seconds, 3600);
         assert!(cfg.enabled);
         assert!(!cfg.micro_enabled, "microcompact is off by default (#271)");
+        assert!(!cfg.micro_time_only, "time-only trigger is off by default");
         assert_eq!(cfg.autocompact_threshold_pct, None);
         assert_eq!(
             cfg.compactable_tools,
@@ -50,13 +51,43 @@ enabled = false
             !cfg.micro_enabled,
             "an old config without the key keeps microcompact off"
         );
+        assert!(
+            !cfg.micro_time_only,
+            "an old config without the key keeps the combined triggers"
+        );
     }
 
     #[test]
     fn toml_micro_enabled_opt_in() {
         let cfg: CompactConfig = toml::from_str("micro_enabled = true").unwrap();
         assert!(cfg.micro_enabled);
+        assert!(
+            !cfg.micro_time_only,
+            "existing opt-in keeps both time and count triggers"
+        );
         assert!(cfg.enabled, "the system switch stays independent");
+    }
+
+    #[test]
+    fn toml_micro_time_only_opt_in() {
+        let cfg: CompactConfig = toml::from_str(
+            r#"
+micro_enabled = true
+micro_time_only = true
+"#,
+        )
+        .unwrap();
+        assert!(cfg.micro_enabled);
+        assert!(cfg.micro_time_only);
+        assert_eq!(cfg.micro_gap_seconds, 3600);
+        assert_eq!(cfg.micro_keep_recent, 5);
+    }
+
+    #[test]
+    fn toml_micro_time_only_without_micro_enabled_stays_off() {
+        let cfg: CompactConfig = toml::from_str("micro_time_only = true").unwrap();
+        assert!(!cfg.micro_enabled);
+        assert!(cfg.micro_time_only);
     }
 
     #[test]
@@ -75,6 +106,7 @@ context_window = 128000
         assert_eq!(cfg.micro_gap_seconds, 3600);
         assert!(cfg.enabled);
         assert!(!cfg.micro_enabled);
+        assert!(!cfg.micro_time_only);
     }
 
     #[test]
@@ -90,6 +122,7 @@ context_window = 128000
         assert_eq!(cfg.micro_gap_seconds, default.micro_gap_seconds);
         assert_eq!(cfg.enabled, default.enabled);
         assert_eq!(cfg.micro_enabled, default.micro_enabled);
+        assert_eq!(cfg.micro_time_only, default.micro_time_only);
     }
 
     #[test]

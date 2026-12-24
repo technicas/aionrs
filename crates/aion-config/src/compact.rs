@@ -46,6 +46,16 @@ pub struct CompactConfig {
     #[serde(default = "default_micro_gap_seconds")]
     pub micro_gap_seconds: u64,
 
+    /// Restrict microcompact to the time trigger only (evaluation switch).
+    ///
+    /// Default: false. Only takes effect together with `micro_enabled`: when
+    /// both are true the count trigger is ignored and microcompact fires
+    /// solely when the last assistant message is older than
+    /// `micro_gap_seconds`. Every other combination keeps the existing
+    /// behavior (off when `micro_enabled` is false; time or count otherwise).
+    #[serde(default)]
+    pub micro_time_only: bool,
+
     /// Tool names whose results are eligible for microcompact content clearing.
     #[serde(default = "default_compactable_tools")]
     pub compactable_tools: Vec<String>,
@@ -86,6 +96,7 @@ impl Default for CompactConfig {
             micro_keep_recent: default_micro_keep_recent(),
             micro_enabled: false,
             micro_gap_seconds: default_micro_gap_seconds(),
+            micro_time_only: false,
             compactable_tools: default_compactable_tools(),
             autocompact_threshold_pct: None,
             enabled: default_true(),

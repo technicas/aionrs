@@ -35,9 +35,16 @@ pub struct MicrocompactResult {
 ///   `config.micro_gap_seconds`.
 /// - **Count**: total compactable, model-consumed tool results exceed
 ///   `config.micro_keep_recent * 2`.
+///
+/// When `config.micro_time_only` is also set, only the time trigger is
+/// consulted and the count trigger is ignored (evaluation switch, off by
+/// default).
 pub fn should_microcompact(messages: &[Message], config: &CompactConfig) -> bool {
     if !config.enabled || !config.micro_enabled {
         return false;
+    }
+    if config.micro_time_only {
+        return time_trigger(messages, config);
     }
     time_trigger(messages, config) || count_trigger(messages, config)
 }

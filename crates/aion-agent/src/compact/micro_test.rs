@@ -653,6 +653,99 @@ mod tests {
         assert!(should_microcompact(&msgs, &config));
     }
 
+    fn many_compactable_results(count: usize) -> Vec<Message> {
+        let mut msgs = Vec::new();
+        for i in 0..count {
+            msgs.push(assistant_msg(vec![tool_use_block(&format!("t{i}"), "Read")]));
+            msgs.push(user_msg(vec![tool_result_block(&format!("t{i}"), "data")]));
+        }
+        msgs
+    }
+
+    #[test]
+    fn time_only_mode_triggers_on_gap_even_below_count_threshold() {
+        let old_ts = Utc::now() - Duration::seconds(7200);
+        let msgs = vec![assistant_msg_at(vec![text_block("hi")], old_ts)];
+        let config = CompactConfig {
+            micro_enabled: true,
+            micro_time_only: true,
+            micro_gap_seconds: 3600,
+            ..default_config()
+        };
+        assert!(!count_trigger(&msgs, &config), "count trigger must not be active");
+        assert!(should_microcompact(&msgs, &config));
+    }
+
+    #[test]
+    fn time_only_mode_ignores_count_trigger_when_gap_not_reached() {
+        // 12 compactable results would exceed keep_recent * 2 = 10; the latest
+        // assistant message has no timestamp so the time trigger cannot fire.
+        let msgs = many_compactable_results(12);
+        let time_only = CompactConfig {
+            micro_enabled: true,
+            micro_time_only: true,
+            micro_gap_seconds: 3600,
+            ..default_config()
+        };
+        assert!(!should_microcompact(&msgs, &time_only));
+
+        // Same messages with the combined triggers keep the existing behavior.
+        let combined = CompactConfig {
+            micro_enabled: true,
+            micro_time_only: false,
+            micro_gap_seconds: 3600,
+            ..default_config()
+        };
+        assert!(should_microcompact(&msgs, &combined));
+    }
+
+    #[test]
+    fn time_only_mode_requires_micro_enabled() {
+        let old_ts = Utc::now() - Duration::seconds(7200);
+        let msgs = vec![assistant_msg_at(vec![text_block("hi")], old_ts)];
+        let config = CompactConfig {
+            micro_enabled: false,
+            micro_time_only: true,
+            micro_gap_seconds: 3600,
+            ..default_config()
+        };
+        assert!(!should_microcompact(&msgs, &config));
+    }
+
+    #[test]
+    fn time_only_mode_still_respects_system_enabled() {
+        let old_ts = Utc::now() - Duration::seconds(7200);
+        let msgs = vec![assistant_msg_at(vec![text_block("hi")], old_ts)];
+        let config = CompactConfig {
+            enabled: false,
+            micro_enabled: true,
+            micro_time_only: true,
+            micro_gap_seconds: 3600,
+            ..default_config()
+        };
+        assert!(!should_microcompact(&msgs, &config));
+    }
+
+    #[test]
+    fn time_only_mode_boundary_uses_gap_threshold() {
+        let config = CompactConfig {
+            micro_enabled: true,
+            micro_time_only: true,
+            micro_gap_seconds: 600,
+            ..default_config()
+        };
+        let below = vec![assistant_msg_at(
+            vec![text_block("hi")],
+            Utc::now() - Duration::seconds(599),
+        )];
+        let at = vec![assistant_msg_at(
+            vec![text_block("hi")],
+            Utc::now() - Duration::seconds(601),
+        )];
+        assert!(!should_microcompact(&below, &config));
+        assert!(should_microcompact(&at, &config));
+    }
+
     #[test]
     fn keep_recent_floored_at_one() {
         // Even with keep_recent=0, we never clear everything.
