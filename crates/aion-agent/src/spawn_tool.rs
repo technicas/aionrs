@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -18,8 +18,10 @@ pub struct SpawnTool {
     manager: Option<Arc<SubagentManager>>,
     limits: SubagentLimits,
     description: String,
-    /// Parent engine's published fork snapshot slot (set by bootstrap).
-    fork_slot: Option<Arc<RwLock<Option<ForkSnapshot>>>>,
+    /// Parent engine's published fork snapshot slot (set by bootstrap). Held as
+    /// a weak reference so the tool does not form a strong cycle with the
+    /// snapshot's cloned tool registry; the engine keeps the only strong handle.
+    fork_slot: Option<Weak<RwLock<Option<ForkSnapshot>>>>,
     /// True on the guard instance installed in a fork engine's tool registry:
     /// its definition stays identical to the parent's Spawn tool, but any call
     /// is rejected without touching the parent manager.
@@ -47,7 +49,7 @@ impl SpawnTool {
 
     /// Attach the shared slot the parent engine publishes fork snapshots to.
     pub(crate) fn with_fork_slot(mut self, slot: Arc<RwLock<Option<ForkSnapshot>>>) -> Self {
-        self.fork_slot = Some(slot);
+        self.fork_slot = Some(Arc::downgrade(&slot));
         self
     }
 
@@ -117,6 +119,7 @@ impl SpawnTool {
             let snapshot = self
                 .fork_slot
                 .as_ref()
+                .and_then(Weak::upgrade)
                 .and_then(|slot| slot.read().ok().and_then(|guard| guard.clone()));
             let Some(snapshot) = snapshot else {
                 return ToolResult {

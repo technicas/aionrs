@@ -5515,4 +5515,55 @@ mod fork_engine_tests {
             result.content
         );
     }
+
+    #[tokio::test]
+    async fn dropping_parent_engine_releases_fork_snapshot_and_spawn_tool() {
+        let workspace = tempfile::tempdir().unwrap();
+        let slot: Arc<RwLock<Option<ForkSnapshot>>> = Arc::new(RwLock::new(None));
+        let slot_weak = Arc::downgrade(&slot);
+
+        let mut tools = ToolRegistry::new();
+        let (probe, probe_calls) = stub("Read", "read a file", false);
+        let probe_weak = Arc::downgrade(&probe_calls);
+        drop(probe_calls);
+        tools.register(probe);
+        let spawner = AgentSpawner::new(
+            CapturingProvider::new(),
+            test_config(),
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        tools.register(Box::new(
+            SpawnTool::new(Arc::new(spawner)).with_fork_slot(Arc::clone(&slot)),
+        ));
+
+        let mut engine = build_engine(CapturingProvider::new(), test_config(), tools, workspace.path());
+        engine.set_fork_snapshot_slot(Arc::clone(&slot));
+        engine.messages = vec![Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "parent history".to_string(),
+            }],
+        )];
+        engine.publish_fork_snapshot();
+        assert!(slot.read().unwrap().is_some(), "snapshot must be published");
+
+        drop(slot);
+        let live = slot_weak
+            .upgrade()
+            .expect("engine must hold the only strong slot handle");
+        assert!(live.read().unwrap().is_some());
+        drop(live);
+
+        drop(engine);
+
+        assert!(
+            slot_weak.upgrade().is_none(),
+            "slot and its snapshot must be released after the parent engine drops"
+        );
+        assert!(
+            probe_weak.upgrade().is_none(),
+            "snapshot tool registry must be released after the parent engine drops"
+        );
+    }
 }

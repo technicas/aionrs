@@ -232,6 +232,21 @@ pub struct AgentEngine {
     commands: CommandRegistry,
 }
 
+impl Drop for AgentEngine {
+    /// Clear the published fork snapshot so a dropped engine never leaves its
+    /// last snapshot (full message history and tool registry) alive through a
+    /// slot handle that outlives it.
+    fn drop(&mut self) {
+        let Some(slot) = self.fork_snapshot_slot.as_ref() else {
+            return;
+        };
+        match slot.write() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+    }
+}
+
 /// Maximum time `run_session_end_hooks` waits for advisory `session_end`
 /// hooks so process exit is never blocked indefinitely.
 pub const SESSION_END_GRACE_MS: u64 = 3_000;

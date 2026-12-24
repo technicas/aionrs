@@ -319,11 +319,18 @@ mod tests {
         }
     }
 
-    fn fork_tool(fx: &Fixture, snapshot: Option<crate::subagent::fork::ForkSnapshot>) -> SpawnTool {
+    fn fork_tool(
+        fx: &Fixture,
+        snapshot: Option<crate::subagent::fork::ForkSnapshot>,
+    ) -> (
+        SpawnTool,
+        std::sync::Arc<std::sync::RwLock<Option<crate::subagent::fork::ForkSnapshot>>>,
+    ) {
         let slot = std::sync::Arc::new(std::sync::RwLock::new(snapshot));
-        SpawnTool::new(Arc::clone(&fx.spawner))
+        let tool = SpawnTool::new(Arc::clone(&fx.spawner))
             .with_manager(Arc::clone(&fx.manager))
-            .with_fork_slot(slot)
+            .with_fork_slot(std::sync::Arc::clone(&slot));
+        (tool, slot)
     }
 
     fn close_all(fx: &Fixture) -> impl std::future::Future<Output = ()> + '_ {
@@ -333,7 +340,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_fork_defaults_to_background() {
         let fx = fixture(vec![], test_config());
-        let tool = fork_tool(&fx, Some(fork_snapshot()));
+        let (tool, _slot) = fork_tool(&fx, Some(fork_snapshot()));
         let result = tool
             .execute(json!({"tasks": [{"name": "forker", "prompt": "do fork work", "subagent_type": "fork"}]}))
             .await;
@@ -352,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_fork_explicit_foreground_errors() {
         let fx = fixture(vec![], test_config());
-        let tool = fork_tool(&fx, Some(fork_snapshot()));
+        let (tool, _slot) = fork_tool(&fx, Some(fork_snapshot()));
         let result = tool
             .execute(json!({
                 "run_in_background": false,
@@ -371,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_mixed_fork_and_general_runs_all_background() {
         let fx = fixture(vec![], test_config());
-        let tool = fork_tool(&fx, Some(fork_snapshot()));
+        let (tool, _slot) = fork_tool(&fx, Some(fork_snapshot()));
         let result = tool
             .execute(json!({
                 "tasks": [
@@ -397,7 +404,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_fork_without_snapshot_errors() {
         let fx = fixture(vec![], test_config());
-        let no_snapshot = fork_tool(&fx, None);
+        let (no_snapshot, _slot) = fork_tool(&fx, None);
         let result = no_snapshot
             .execute(json!({"tasks": [{"name": "forker", "prompt": "p", "subagent_type": "fork"}]}))
             .await;
@@ -416,9 +423,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spawn_fork_dropped_slot_errors_like_missing_snapshot() {
+        let fx = fixture(vec![], test_config());
+        let slot = std::sync::Arc::new(std::sync::RwLock::new(Some(fork_snapshot())));
+        let tool = SpawnTool::new(Arc::clone(&fx.spawner))
+            .with_manager(Arc::clone(&fx.manager))
+            .with_fork_slot(std::sync::Arc::clone(&slot));
+        drop(slot);
+
+        let result = tool
+            .execute(json!({"tasks": [{"name": "forker", "prompt": "p", "subagent_type": "fork"}]}))
+            .await;
+        assert!(result.is_error);
+        assert_eq!(result.content, "fork is only available from a live parent context");
+        assert!(fx.manager.list(true).is_empty());
+        assert_eq!(fx.provider.request_count(), 0);
+    }
+
+    #[tokio::test]
     async fn spawn_fork_result_includes_type() {
         let fx = fixture(vec![], test_config());
-        let tool = fork_tool(&fx, Some(fork_snapshot()));
+        let (tool, _slot) = fork_tool(&fx, Some(fork_snapshot()));
         // Top-level type default and the `agent` alias both select fork.
         let result = tool
             .execute(json!({
