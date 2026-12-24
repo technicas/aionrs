@@ -47,6 +47,30 @@ pub struct HooksConfig {
     /// window, see `AgentEngine::run_session_end_hooks`).
     #[serde(default)]
     pub session_end: Vec<HookDef>,
+    /// Runs after a manual or automatic compaction succeeded; advisory and
+    /// non-blocking.
+    #[serde(default)]
+    pub post_compact: Vec<HookDef>,
+    /// Runs after a tool call was denied (approval, terminal user, hook, or
+    /// pre-tool-use block); advisory and non-blocking.
+    #[serde(default)]
+    pub permission_denied: Vec<HookDef>,
+    /// Runs when a pending background/sub-agent notice is injected into a
+    /// parent run; advisory and non-blocking.
+    #[serde(default)]
+    pub notification: Vec<HookDef>,
+    /// Runs after a solo task-board `TaskCreate` succeeds; advisory and
+    /// non-blocking.
+    #[serde(default)]
+    pub task_created: Vec<HookDef>,
+    /// Runs after a solo task-board `TaskUpdate` completes a task; advisory
+    /// and non-blocking.
+    #[serde(default)]
+    pub task_completed: Vec<HookDef>,
+    /// Runs when a turn ends in failure or interruption; advisory and
+    /// non-blocking.
+    #[serde(default)]
+    pub stop_failure: Vec<HookDef>,
 }
 
 /// A single hook definition
@@ -96,10 +120,16 @@ pub enum HookEvent {
     PermissionRequest,
     TurnEnd,
     SessionEnd,
+    PostCompact,
+    PermissionDenied,
+    Notification,
+    TaskCreated,
+    TaskCompleted,
+    StopFailure,
 }
 
 impl HookEvent {
-    pub const ALL: [HookEvent; 12] = [
+    pub const ALL: [HookEvent; 18] = [
         HookEvent::PreToolUse,
         HookEvent::PostToolUse,
         HookEvent::PostToolUseFailure,
@@ -112,6 +142,12 @@ impl HookEvent {
         HookEvent::PermissionRequest,
         HookEvent::TurnEnd,
         HookEvent::SessionEnd,
+        HookEvent::PostCompact,
+        HookEvent::PermissionDenied,
+        HookEvent::Notification,
+        HookEvent::TaskCreated,
+        HookEvent::TaskCompleted,
+        HookEvent::StopFailure,
     ];
 
     /// Snake-case event name, also passed as the `HOOK_EVENT` env variable.
@@ -129,6 +165,12 @@ impl HookEvent {
             Self::PermissionRequest => "permission_request",
             Self::TurnEnd => "turn_end",
             Self::SessionEnd => "session_end",
+            Self::PostCompact => "post_compact",
+            Self::PermissionDenied => "permission_denied",
+            Self::Notification => "notification",
+            Self::TaskCreated => "task_created",
+            Self::TaskCompleted => "task_completed",
+            Self::StopFailure => "stop_failure",
         }
     }
 
@@ -145,19 +187,30 @@ impl HookEvent {
     pub fn uses_tool_matching(self) -> bool {
         matches!(
             self,
-            Self::PreToolUse | Self::PostToolUse | Self::PostToolUseFailure | Self::PermissionRequest
+            Self::PreToolUse
+                | Self::PostToolUse
+                | Self::PostToolUseFailure
+                | Self::PermissionRequest
+                | Self::PermissionDenied
         )
     }
 
     /// The subject a `matcher` glob is matched against, if the event has one.
     pub fn subject(self) -> &'static str {
         match self {
-            Self::PreToolUse | Self::PostToolUse | Self::PostToolUseFailure | Self::PermissionRequest => "tool name",
+            Self::PreToolUse
+            | Self::PostToolUse
+            | Self::PostToolUseFailure
+            | Self::PermissionRequest
+            | Self::PermissionDenied => "tool name",
             Self::SessionStart => "session source",
-            Self::PreCompact => "compact trigger",
+            Self::PreCompact | Self::PostCompact => "compact trigger",
             Self::SubagentStart | Self::SubagentStop => "subagent mode",
             Self::TurnEnd => "turn status",
             Self::SessionEnd => "session end reason",
+            Self::Notification => "notification type",
+            Self::TaskCreated | Self::TaskCompleted => "task id",
+            Self::StopFailure => "stop status",
             Self::Stop | Self::UserPromptSubmit => "none",
         }
     }
@@ -176,6 +229,12 @@ impl HookEvent {
             Self::PermissionRequest => &config.permission_request,
             Self::TurnEnd => &config.turn_end,
             Self::SessionEnd => &config.session_end,
+            Self::PostCompact => &config.post_compact,
+            Self::PermissionDenied => &config.permission_denied,
+            Self::Notification => &config.notification,
+            Self::TaskCreated => &config.task_created,
+            Self::TaskCompleted => &config.task_completed,
+            Self::StopFailure => &config.stop_failure,
         }
     }
 }
@@ -204,6 +263,29 @@ pub struct HookContext {
     pub turn_turns: Option<usize>,
     /// `session_end`: why the session ended (for example `exit`).
     pub session_end_reason: Option<String>,
+    /// `post_compact`: compaction strategy (`microcompact` | `autocompact`).
+    pub compact_strategy: Option<String>,
+    pub compact_tokens_before: Option<u64>,
+    pub compact_tokens_after: Option<u64>,
+    pub compact_freed_tokens: Option<u64>,
+    pub compact_messages_summarized: Option<usize>,
+    /// `permission_denied`: why the call was rejected and who rejected it.
+    pub permission_denied_reason: Option<String>,
+    pub permission_denied_source: Option<String>,
+    /// `notification`: notification kind and injected text.
+    pub notification_type: Option<String>,
+    pub notification_text: Option<String>,
+    /// `task_created` / `task_completed`: parsed task-board fields.
+    pub task_id: Option<String>,
+    pub task_status: Option<String>,
+    pub task_subject: Option<String>,
+    pub task_owner: Option<String>,
+    pub task_blocked: Option<String>,
+    pub task_blocked_by: Option<String>,
+    /// `stop_failure`: stop status, error kind and error message.
+    pub stop_status: Option<String>,
+    pub stop_error_kind: Option<String>,
+    pub stop_error_message: Option<String>,
 }
 
 impl HookContext {
@@ -292,17 +374,112 @@ impl HookContext {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_compact(
+        trigger: &str,
+        strategy: &str,
+        before_tokens: u64,
+        after_tokens: u64,
+        freed_tokens: Option<u64>,
+        messages_summarized: Option<usize>,
+        session_id: Option<&str>,
+    ) -> Self {
+        Self {
+            compact_trigger: Some(trigger.to_string()),
+            compact_strategy: Some(strategy.to_string()),
+            compact_tokens_before: Some(before_tokens),
+            compact_tokens_after: Some(after_tokens),
+            compact_freed_tokens: freed_tokens,
+            compact_messages_summarized: messages_summarized,
+            session_id: session_id.map(str::to_string),
+            ..Self::default()
+        }
+    }
+
+    pub fn permission_denied(
+        tool_name: &str,
+        tool_input: &serde_json::Value,
+        category: &str,
+        source: &str,
+        reason: &str,
+    ) -> Self {
+        Self {
+            tool_name: Some(tool_name.to_string()),
+            tool_input: Some(tool_input.clone()),
+            permission_category: Some(category.to_string()),
+            permission_denied_source: Some(source.to_string()),
+            permission_denied_reason: Some(reason.to_string()),
+            ..Self::default()
+        }
+    }
+
+    pub fn notification(notification_type: &str, text: &str, session_id: Option<&str>) -> Self {
+        Self {
+            notification_type: Some(notification_type.to_string()),
+            notification_text: Some(text.to_string()),
+            session_id: session_id.map(str::to_string),
+            ..Self::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_created(
+        task_id: &str,
+        status: &str,
+        subject: &str,
+        owner: &str,
+        blocked: bool,
+        blocked_by: &str,
+        session_id: Option<&str>,
+    ) -> Self {
+        Self {
+            task_id: Some(task_id.to_string()),
+            task_status: Some(status.to_string()),
+            task_subject: Some(subject.to_string()),
+            task_owner: Some(owner.to_string()),
+            task_blocked: Some(blocked.to_string()),
+            task_blocked_by: Some(blocked_by.to_string()),
+            session_id: session_id.map(str::to_string),
+            ..Self::default()
+        }
+    }
+
+    pub fn task_completed(task_id: &str, status: &str, subject: &str, owner: &str, session_id: Option<&str>) -> Self {
+        Self {
+            task_id: Some(task_id.to_string()),
+            task_status: Some(status.to_string()),
+            task_subject: Some(subject.to_string()),
+            task_owner: Some(owner.to_string()),
+            session_id: session_id.map(str::to_string),
+            ..Self::default()
+        }
+    }
+
+    pub fn stop_failure(status: &str, error_kind: &str, error_message: &str, session_id: Option<&str>) -> Self {
+        Self {
+            stop_status: Some(status.to_string()),
+            stop_error_kind: Some(error_kind.to_string()),
+            stop_error_message: Some(error_message.to_string()),
+            session_id: session_id.map(str::to_string),
+            ..Self::default()
+        }
+    }
+
     fn subject(&self, event: HookEvent) -> Option<&str> {
         match event {
             HookEvent::PreToolUse
             | HookEvent::PostToolUse
             | HookEvent::PostToolUseFailure
-            | HookEvent::PermissionRequest => self.tool_name.as_deref(),
+            | HookEvent::PermissionRequest
+            | HookEvent::PermissionDenied => self.tool_name.as_deref(),
             HookEvent::SessionStart => self.session_source.as_deref(),
-            HookEvent::PreCompact => self.compact_trigger.as_deref(),
+            HookEvent::PreCompact | HookEvent::PostCompact => self.compact_trigger.as_deref(),
             HookEvent::SubagentStart | HookEvent::SubagentStop => self.subagent_mode.as_deref(),
             HookEvent::TurnEnd => self.turn_status.as_deref(),
             HookEvent::SessionEnd => self.session_end_reason.as_deref(),
+            HookEvent::Notification => self.notification_type.as_deref(),
+            HookEvent::TaskCreated | HookEvent::TaskCompleted => self.task_id.as_deref(),
+            HookEvent::StopFailure => self.stop_status.as_deref(),
             HookEvent::Stop | HookEvent::UserPromptSubmit => None,
         }
     }
@@ -569,6 +746,12 @@ impl HookEngine {
             permission_request,
             turn_end,
             session_end,
+            post_compact,
+            permission_denied,
+            notification,
+            task_created,
+            task_completed,
+            stop_failure,
         } = additional;
         merge_vec(&mut self.config.pre_tool_use, pre_tool_use);
         merge_vec(&mut self.config.post_tool_use, post_tool_use);
@@ -582,6 +765,12 @@ impl HookEngine {
         merge_vec(&mut self.config.permission_request, permission_request);
         merge_vec(&mut self.config.turn_end, turn_end);
         merge_vec(&mut self.config.session_end, session_end);
+        merge_vec(&mut self.config.post_compact, post_compact);
+        merge_vec(&mut self.config.permission_denied, permission_denied);
+        merge_vec(&mut self.config.notification, notification);
+        merge_vec(&mut self.config.task_created, task_created);
+        merge_vec(&mut self.config.task_completed, task_completed);
+        merge_vec(&mut self.config.stop_failure, stop_failure);
     }
 
     fn build_env(&self, event: HookEvent, hook: &HookDef, ctx: &HookContext) -> HashMap<String, String> {
@@ -673,6 +862,90 @@ impl HookEngine {
             HookEvent::SessionEnd => {
                 if let Some(reason) = ctx.session_end_reason.as_deref() {
                     insert("SESSION_END_REASON", reason);
+                }
+            }
+            HookEvent::PostCompact => {
+                if let Some(trigger) = ctx.compact_trigger.as_deref() {
+                    insert("COMPACT_TRIGGER", trigger);
+                }
+                if let Some(strategy) = ctx.compact_strategy.as_deref() {
+                    insert("COMPACT_STRATEGY", strategy);
+                }
+                if let Some(tokens) = ctx.compact_tokens_before {
+                    insert("CONTEXT_TOKENS_BEFORE", &tokens.to_string());
+                }
+                if let Some(tokens) = ctx.compact_tokens_after {
+                    insert("CONTEXT_TOKENS_AFTER", &tokens.to_string());
+                }
+                if let Some(freed) = ctx.compact_freed_tokens {
+                    insert("COMPACT_FREED_TOKENS", &freed.to_string());
+                }
+                if let Some(summarized) = ctx.compact_messages_summarized {
+                    insert("COMPACT_MESSAGES_SUMMARIZED", &summarized.to_string());
+                }
+            }
+            HookEvent::PermissionDenied => {
+                if let Some(category) = ctx.permission_category.as_deref() {
+                    insert("PERMISSION_CATEGORY", category);
+                }
+                if let Some(source) = ctx.permission_denied_source.as_deref() {
+                    insert("PERMISSION_DENIED_SOURCE", source);
+                }
+                if let Some(reason) = ctx.permission_denied_reason.as_deref() {
+                    insert("PERMISSION_DENIED_REASON", reason);
+                }
+            }
+            HookEvent::Notification => {
+                if let Some(notification_type) = ctx.notification_type.as_deref() {
+                    insert("NOTIFICATION_TYPE", notification_type);
+                }
+                if let Some(text) = ctx.notification_text.as_deref() {
+                    insert("NOTIFICATION_TEXT", text);
+                }
+            }
+            HookEvent::TaskCreated => {
+                if let Some(task_id) = ctx.task_id.as_deref() {
+                    insert("TASK_ID", task_id);
+                }
+                if let Some(status) = ctx.task_status.as_deref() {
+                    insert("TASK_STATUS", status);
+                }
+                if let Some(subject) = ctx.task_subject.as_deref() {
+                    insert("TASK_SUBJECT", subject);
+                }
+                if let Some(owner) = ctx.task_owner.as_deref() {
+                    insert("TASK_OWNER", owner);
+                }
+                if let Some(blocked) = ctx.task_blocked.as_deref() {
+                    insert("TASK_BLOCKED", blocked);
+                }
+                if let Some(blocked_by) = ctx.task_blocked_by.as_deref() {
+                    insert("TASK_BLOCKED_BY", blocked_by);
+                }
+            }
+            HookEvent::TaskCompleted => {
+                if let Some(task_id) = ctx.task_id.as_deref() {
+                    insert("TASK_ID", task_id);
+                }
+                if let Some(status) = ctx.task_status.as_deref() {
+                    insert("TASK_STATUS", status);
+                }
+                if let Some(subject) = ctx.task_subject.as_deref() {
+                    insert("TASK_SUBJECT", subject);
+                }
+                if let Some(owner) = ctx.task_owner.as_deref() {
+                    insert("TASK_OWNER", owner);
+                }
+            }
+            HookEvent::StopFailure => {
+                if let Some(status) = ctx.stop_status.as_deref() {
+                    insert("STOP_STATUS", status);
+                }
+                if let Some(kind) = ctx.stop_error_kind.as_deref() {
+                    insert("STOP_ERROR_KIND", kind);
+                }
+                if let Some(message) = ctx.stop_error_message.as_deref() {
+                    insert("STOP_ERROR_MESSAGE", message);
                 }
             }
             HookEvent::PreToolUse | HookEvent::Stop => {}
@@ -881,6 +1154,12 @@ pub(crate) fn append_hooks(target: &mut HooksConfig, other: HooksConfig) {
     target.permission_request.extend(other.permission_request);
     target.turn_end.extend(other.turn_end);
     target.session_end.extend(other.session_end);
+    target.post_compact.extend(other.post_compact);
+    target.permission_denied.extend(other.permission_denied);
+    target.notification.extend(other.notification);
+    target.task_created.extend(other.task_created);
+    target.task_completed.extend(other.task_completed);
+    target.stop_failure.extend(other.stop_failure);
 }
 
 /// Warn once at config load about tool filters that have no effect on

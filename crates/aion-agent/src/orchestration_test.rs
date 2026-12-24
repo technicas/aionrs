@@ -1857,3 +1857,201 @@ mod duplicate_call_id_tests {
         }));
     }
 }
+
+#[cfg(test)]
+mod terminal_hook_tests {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use aion_config::hooks::{HookDef, HookEngine, HooksConfig};
+    use aion_config::shell::{ShellKind, default_shell};
+    use aion_protocol::events::ToolCategory;
+    use aion_tools::Tool;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::message::ContentBlock;
+    use aion_types::tool::ToolResult;
+    use serde_json::json;
+
+    use super::*;
+    use crate::confirm::{ConfirmResult, ToolConfirmer};
+
+    fn hook(name: &str, command: &str) -> HookDef {
+        HookDef {
+            name: name.to_string(),
+            tool_match: Vec::new(),
+            file_match: Vec::new(),
+            matcher: None,
+            command: command.to_string(),
+            timeout_ms: 5_000,
+        }
+    }
+
+    fn marker_envs_command(path: &Path, vars: &[&str]) -> String {
+        let p = path.display();
+        match default_shell().kind {
+            ShellKind::PowerShell => {
+                let joined = vars
+                    .iter()
+                    .map(|var| format!("$env:{var}"))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                format!("Set-Content -Path '{p}' -Value \"{joined}\"")
+            }
+            ShellKind::Cmd => {
+                let joined = vars.iter().map(|var| format!("%{var}%")).collect::<Vec<_>>().join("|");
+                format!("echo {joined}>\"{p}\"")
+            }
+            _ => {
+                let joined = vars.iter().map(|var| format!("${var}")).collect::<Vec<_>>().join("|");
+                format!("printf '%s' \"{joined}\" > '{p}'")
+            }
+        }
+    }
+
+    fn read_marker(path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok().map(|text| text.trim().to_string())
+    }
+
+    struct ExecOnlyTool;
+
+    #[async_trait::async_trait]
+    impl Tool for ExecOnlyTool {
+        fn name(&self) -> &str {
+            "exec_tool"
+        }
+
+        fn description(&self) -> &str {
+            "exec-only test tool"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            json!({ "type": "object", "properties": { "command": { "type": "string" } } })
+        }
+
+        fn is_concurrency_safe(&self, _input: &serde_json::Value) -> bool {
+            false
+        }
+
+        async fn execute(&self, _input: serde_json::Value) -> ToolResult {
+            ToolResult {
+                content: "ran".to_string(),
+                is_error: false,
+            }
+        }
+
+        fn category(&self) -> ToolCategory {
+            ToolCategory::Exec
+        }
+    }
+
+    fn registry() -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(ExecOnlyTool));
+        registry
+    }
+
+    fn tool_call(id: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: "exec_tool".to_string(),
+            input: json!({ "command": "echo hi" }),
+            extra: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_permission_request_hook_deny_fires_permission_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pd-terminal-hook.txt");
+        let mut deny_hook = hook("deny", "exit 1");
+        deny_hook.tool_match = vec!["exec_tool".to_string()];
+        let hook_engine = HookEngine::new(
+            HooksConfig {
+                permission_request: vec![deny_hook],
+                permission_denied: vec![hook(
+                    "pd",
+                    &marker_envs_command(
+                        &marker,
+                        &["TOOL_NAME", "PERMISSION_DENIED_SOURCE", "PERMISSION_DENIED_REASON"],
+                    ),
+                )],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        );
+        let confirmer = Arc::new(Mutex::new(ToolConfirmer::new(false, vec![])));
+        let registry = registry();
+
+        let result = confirm_call(&registry, &confirmer, &tool_call("call_1"), Some(&hook_engine))
+            .await
+            .expect("hook denial is not a quit");
+        let Some(ContentBlock::ToolResult { content, is_error, .. }) = result else {
+            panic!("expected denied tool result");
+        };
+        assert!(is_error);
+        assert!(content.starts_with("Tool denied: Blocked by hook 'deny'"), "{content}");
+        let written = read_marker(&marker).expect("permission_denied hook must run");
+        let parts: Vec<&str> = written.split('|').collect();
+        assert_eq!(parts[0], "exec_tool");
+        assert_eq!(parts[1], "permission_request_hook");
+        assert!(parts[2].contains("Blocked by hook 'deny'"), "{written}");
+    }
+
+    #[tokio::test]
+    async fn terminal_user_deny_fires_permission_denied_with_source_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pd-terminal-user.txt");
+        let hook_engine = HookEngine::new(
+            HooksConfig {
+                permission_denied: vec![hook(
+                    "pd",
+                    &marker_envs_command(
+                        &marker,
+                        &["TOOL_NAME", "PERMISSION_DENIED_SOURCE", "PERMISSION_DENIED_REASON"],
+                    ),
+                )],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        );
+        let confirmer = Arc::new(Mutex::new(ToolConfirmer::new(false, vec![])));
+        confirmer.lock().unwrap().set_forced_result(ConfirmResult::Denied);
+        let registry = registry();
+
+        let result = confirm_call(&registry, &confirmer, &tool_call("call_2"), Some(&hook_engine))
+            .await
+            .expect("denial is not a quit");
+        let Some(ContentBlock::ToolResult { content, is_error, .. }) = result else {
+            panic!("expected denied tool result");
+        };
+        assert!(is_error);
+        assert_eq!(content, "Tool execution denied by user");
+        assert_eq!(
+            read_marker(&marker).as_deref(),
+            Some("exec_tool|user|Tool execution denied by user")
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_quit_does_not_fire_permission_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pd-terminal-quit.txt");
+        let hook_engine = HookEngine::new(
+            HooksConfig {
+                permission_denied: vec![hook("pd", &marker_envs_command(&marker, &["TOOL_NAME"]))],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        );
+        let confirmer = Arc::new(Mutex::new(ToolConfirmer::new(false, vec![])));
+        confirmer.lock().unwrap().set_forced_result(ConfirmResult::Quit);
+        let registry = registry();
+
+        let outcome = confirm_call(&registry, &confirmer, &tool_call("call_3"), Some(&hook_engine)).await;
+        assert!(matches!(outcome, Err(ExecutionControl::Quit)));
+        assert!(
+            read_marker(&marker).is_none(),
+            "quit aborts the turn and must not fire permission_denied"
+        );
+    }
+}

@@ -420,6 +420,12 @@ mod lifecycle_tests {
             HookEvent::PermissionRequest => config.permission_request = hooks,
             HookEvent::TurnEnd => config.turn_end = hooks,
             HookEvent::SessionEnd => config.session_end = hooks,
+            HookEvent::PostCompact => config.post_compact = hooks,
+            HookEvent::PermissionDenied => config.permission_denied = hooks,
+            HookEvent::Notification => config.notification = hooks,
+            HookEvent::TaskCreated => config.task_created = hooks,
+            HookEvent::TaskCompleted => config.task_completed = hooks,
+            HookEvent::StopFailure => config.stop_failure = hooks,
         }
         config
     }
@@ -440,6 +446,22 @@ mod lifecycle_tests {
             }
             HookEvent::TurnEnd => HookContext::turn_end("completed", Some(2), Some("sess-1")),
             HookEvent::SessionEnd => HookContext::session_end("exit", Some("sess-1")),
+            HookEvent::PostCompact => {
+                HookContext::post_compact("auto", "autocompact", 1000, 400, None, Some(3), Some("sess-1"))
+            }
+            HookEvent::PermissionDenied => {
+                HookContext::permission_denied("Write", &json!({ "file_path": "a.rs" }), "edit", "approval", "denied")
+            }
+            HookEvent::Notification => HookContext::notification("background_notice", "notice text", Some("sess-1")),
+            HookEvent::TaskCreated => {
+                HookContext::task_created("t1", "pending", "subject", "-", false, "", Some("sess-1"))
+            }
+            HookEvent::TaskCompleted => {
+                HookContext::task_completed("t1", "completed", "subject", "owner", Some("sess-1"))
+            }
+            HookEvent::StopFailure => {
+                HookContext::stop_failure("failed", "provider_error", "provider down", Some("sess-1"))
+            }
         }
     }
 
@@ -501,8 +523,38 @@ command = "echo turn-end"
 name = "session-end"
 matcher = "exit"
 command = "echo session-end"
+
+[[post_compact]]
+name = "post-compact"
+matcher = "auto|manual"
+command = "echo post-compact"
+
+[[permission_denied]]
+name = "permission-denied"
+tool_match = ["Write"]
+command = "echo permission-denied"
+
+[[notification]]
+name = "notification"
+matcher = "background_notice"
+command = "echo notification"
+
+[[task_created]]
+name = "task-created"
+matcher = "t*"
+command = "echo task-created"
+
+[[task_completed]]
+name = "task-completed"
+matcher = "t*"
+command = "echo task-completed"
+
+[[stop_failure]]
+name = "stop-failure"
+matcher = "failed|interrupted"
+command = "echo stop-failure"
 "#;
-        let config: HooksConfig = toml::from_str(toml_text).expect("all ten events must parse");
+        let config: HooksConfig = toml::from_str(toml_text).expect("all eighteen events must parse");
         assert_eq!(config.pre_tool_use[0].name, "pre");
         assert_eq!(config.post_tool_use[0].name, "post");
         assert_eq!(config.post_tool_use_failure[0].tool_match, vec!["Write"]);
@@ -515,7 +567,13 @@ command = "echo session-end"
         assert_eq!(config.permission_request[0].tool_match, vec!["ExecCommand"]);
         assert_eq!(config.turn_end[0].matcher.as_deref(), Some("completed|failed"));
         assert_eq!(config.session_end[0].matcher.as_deref(), Some("exit"));
-        assert_eq!(HookEvent::ALL.len(), 12);
+        assert_eq!(config.post_compact[0].matcher.as_deref(), Some("auto|manual"));
+        assert_eq!(config.permission_denied[0].tool_match, vec!["Write"]);
+        assert_eq!(config.notification[0].matcher.as_deref(), Some("background_notice"));
+        assert_eq!(config.task_created[0].matcher.as_deref(), Some("t*"));
+        assert_eq!(config.task_completed[0].matcher.as_deref(), Some("t*"));
+        assert_eq!(config.stop_failure[0].matcher.as_deref(), Some("failed|interrupted"));
+        assert_eq!(HookEvent::ALL.len(), 18);
         for event in HookEvent::ALL {
             assert_eq!(event.hooks(&config).len(), 1, "event {} missing", event.as_str());
         }
@@ -555,7 +613,7 @@ command = "echo stop"
     #[test]
     fn parse_unknown_event_is_ignored() {
         let toml_text = r#"
-[[notification]]
+[[unknown_future_event]]
 name = "n"
 command = "echo n"
 
@@ -1269,5 +1327,361 @@ mod tool_input_key_tests {
                 "{tool} pattern extraction"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod new_event_tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn hook(name: &str) -> HookDef {
+        HookDef {
+            name: name.to_string(),
+            tool_match: Vec::new(),
+            file_match: Vec::new(),
+            matcher: None,
+            command: "echo ok".to_string(),
+            timeout_ms: 5_000,
+        }
+    }
+
+    #[test]
+    fn all_reports_eighteen_events() {
+        assert_eq!(HookEvent::ALL.len(), 18);
+        let names: Vec<&str> = HookEvent::ALL.iter().map(|event| event.as_str()).collect();
+        for expected in [
+            "post_compact",
+            "permission_denied",
+            "notification",
+            "task_created",
+            "task_completed",
+            "stop_failure",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 18, "event names must be unique: {names:?}");
+    }
+
+    #[test]
+    fn new_events_are_advisory() {
+        for event in [
+            HookEvent::PostCompact,
+            HookEvent::PermissionDenied,
+            HookEvent::Notification,
+            HookEvent::TaskCreated,
+            HookEvent::TaskCompleted,
+            HookEvent::StopFailure,
+        ] {
+            assert!(!event.is_blocking(), "{} must be advisory", event.as_str());
+        }
+    }
+
+    #[test]
+    fn only_permission_denied_uses_tool_matching_among_new_events() {
+        assert!(HookEvent::PermissionDenied.uses_tool_matching());
+        for event in [
+            HookEvent::PostCompact,
+            HookEvent::Notification,
+            HookEvent::TaskCreated,
+            HookEvent::TaskCompleted,
+            HookEvent::StopFailure,
+        ] {
+            assert!(
+                !event.uses_tool_matching(),
+                "{} must not use tool matching",
+                event.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn new_event_subjects() {
+        assert_eq!(HookEvent::PostCompact.subject(), "compact trigger");
+        assert_eq!(HookEvent::PermissionDenied.subject(), "tool name");
+        assert_eq!(HookEvent::Notification.subject(), "notification type");
+        assert_eq!(HookEvent::TaskCreated.subject(), "task id");
+        assert_eq!(HookEvent::TaskCompleted.subject(), "task id");
+        assert_eq!(HookEvent::StopFailure.subject(), "stop status");
+    }
+
+    #[test]
+    fn build_env_exposes_post_compact_variables() {
+        let engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+        let ctx = HookContext::post_compact("auto", "microcompact", 1000, 400, Some(600), None, Some("sess-1"));
+        let env = engine.build_env(HookEvent::PostCompact, &hook("pc"), &ctx);
+        assert_eq!(env.get("HOOK_EVENT").map(String::as_str), Some("post_compact"));
+        assert_eq!(env.get("COMPACT_TRIGGER").map(String::as_str), Some("auto"));
+        assert_eq!(env.get("COMPACT_STRATEGY").map(String::as_str), Some("microcompact"));
+        assert_eq!(env.get("CONTEXT_TOKENS_BEFORE").map(String::as_str), Some("1000"));
+        assert_eq!(env.get("CONTEXT_TOKENS_AFTER").map(String::as_str), Some("400"));
+        assert_eq!(env.get("COMPACT_FREED_TOKENS").map(String::as_str), Some("600"));
+        assert!(!env.contains_key("COMPACT_MESSAGES_SUMMARIZED"));
+        assert_eq!(env.get("SESSION_ID").map(String::as_str), Some("sess-1"));
+
+        let autocompact = HookContext::post_compact("manual", "autocompact", 2000, 500, None, Some(9), None);
+        let env = engine.build_env(HookEvent::PostCompact, &hook("pc"), &autocompact);
+        assert_eq!(env.get("COMPACT_TRIGGER").map(String::as_str), Some("manual"));
+        assert_eq!(env.get("COMPACT_STRATEGY").map(String::as_str), Some("autocompact"));
+        assert_eq!(env.get("COMPACT_MESSAGES_SUMMARIZED").map(String::as_str), Some("9"));
+        assert!(!env.contains_key("COMPACT_FREED_TOKENS"));
+        assert!(!env.contains_key("SESSION_ID"));
+    }
+
+    #[test]
+    fn build_env_exposes_permission_denied_variables_and_tool_fields() {
+        let engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+        let ctx = HookContext::permission_denied(
+            "Write",
+            &json!({ "file_path": "src/a.rs", "content": "x" }),
+            "edit",
+            "approval",
+            "user rejected",
+        );
+        let env = engine.build_env(HookEvent::PermissionDenied, &hook("pd"), &ctx);
+        assert_eq!(env.get("HOOK_EVENT").map(String::as_str), Some("permission_denied"));
+        assert_eq!(env.get("TOOL_NAME").map(String::as_str), Some("Write"));
+        assert_eq!(env.get("TOOL_INPUT_FILE_PATH").map(String::as_str), Some("src/a.rs"));
+        assert!(env.get("TOOL_INPUT").is_some_and(|input| input.contains("src/a.rs")));
+        assert_eq!(env.get("PERMISSION_CATEGORY").map(String::as_str), Some("edit"));
+        assert_eq!(
+            env.get("PERMISSION_DENIED_SOURCE").map(String::as_str),
+            Some("approval")
+        );
+        assert_eq!(
+            env.get("PERMISSION_DENIED_REASON").map(String::as_str),
+            Some("user rejected")
+        );
+    }
+
+    #[test]
+    fn build_env_exposes_notification_variables() {
+        let engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+        let ctx = HookContext::notification("background_notice", "task sa_1 finished", Some("sess-2"));
+        let env = engine.build_env(HookEvent::Notification, &hook("nt"), &ctx);
+        assert_eq!(
+            env.get("NOTIFICATION_TYPE").map(String::as_str),
+            Some("background_notice")
+        );
+        assert_eq!(
+            env.get("NOTIFICATION_TEXT").map(String::as_str),
+            Some("task sa_1 finished")
+        );
+        assert_eq!(env.get("SESSION_ID").map(String::as_str), Some("sess-2"));
+        assert!(!env.contains_key("TOOL_NAME"));
+    }
+
+    #[test]
+    fn build_env_exposes_task_created_and_completed_variables() {
+        let engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+        let created = HookContext::task_created("t2", "pending", "ship it", "worker-a", true, "t1", Some("s"));
+        let env = engine.build_env(HookEvent::TaskCreated, &hook("tc"), &created);
+        assert_eq!(env.get("TASK_ID").map(String::as_str), Some("t2"));
+        assert_eq!(env.get("TASK_STATUS").map(String::as_str), Some("pending"));
+        assert_eq!(env.get("TASK_SUBJECT").map(String::as_str), Some("ship it"));
+        assert_eq!(env.get("TASK_OWNER").map(String::as_str), Some("worker-a"));
+        assert_eq!(env.get("TASK_BLOCKED").map(String::as_str), Some("true"));
+        assert_eq!(env.get("TASK_BLOCKED_BY").map(String::as_str), Some("t1"));
+        assert_eq!(env.get("SESSION_ID").map(String::as_str), Some("s"));
+
+        let completed = HookContext::task_completed("t2", "completed", "ship it", "worker-a", None);
+        let env = engine.build_env(HookEvent::TaskCompleted, &hook("td"), &completed);
+        assert_eq!(env.get("TASK_ID").map(String::as_str), Some("t2"));
+        assert_eq!(env.get("TASK_STATUS").map(String::as_str), Some("completed"));
+        assert_eq!(env.get("TASK_SUBJECT").map(String::as_str), Some("ship it"));
+        assert_eq!(env.get("TASK_OWNER").map(String::as_str), Some("worker-a"));
+        assert!(!env.contains_key("TASK_BLOCKED"));
+        assert!(!env.contains_key("TASK_BLOCKED_BY"));
+    }
+
+    #[test]
+    fn build_env_exposes_stop_failure_variables() {
+        let engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+        let ctx = HookContext::stop_failure("failed", "provider_error", "provider down", Some("sess-3"));
+        let env = engine.build_env(HookEvent::StopFailure, &hook("sf"), &ctx);
+        assert_eq!(env.get("STOP_STATUS").map(String::as_str), Some("failed"));
+        assert_eq!(env.get("STOP_ERROR_KIND").map(String::as_str), Some("provider_error"));
+        assert_eq!(env.get("STOP_ERROR_MESSAGE").map(String::as_str), Some("provider down"));
+        assert_eq!(env.get("SESSION_ID").map(String::as_str), Some("sess-3"));
+        assert!(!env.contains_key("TURN_STATUS"));
+    }
+
+    #[test]
+    fn build_env_omits_missing_new_event_variables_and_truncates_long_values() {
+        let engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+
+        let empty = HookContext::default();
+        for event in [
+            HookEvent::PostCompact,
+            HookEvent::PermissionDenied,
+            HookEvent::Notification,
+            HookEvent::TaskCreated,
+            HookEvent::TaskCompleted,
+            HookEvent::StopFailure,
+        ] {
+            let env = engine.build_env(event, &hook("empty"), &empty);
+            assert_eq!(env.get("HOOK_EVENT").map(String::as_str), Some(event.as_str()));
+            for key in [
+                "COMPACT_STRATEGY",
+                "PERMISSION_DENIED_SOURCE",
+                "NOTIFICATION_TEXT",
+                "TASK_ID",
+                "STOP_ERROR_MESSAGE",
+            ] {
+                assert!(!env.contains_key(key), "{} must omit {key}", event.as_str());
+            }
+        }
+
+        let long_text = "x".repeat(MAX_HOOK_TEXT_BYTES * 2);
+        let notification = HookContext::notification("background_notice", &long_text, None);
+        let env = engine.build_env(HookEvent::Notification, &hook("big"), &notification);
+        let value = env.get("NOTIFICATION_TEXT").expect("notification text");
+        assert!(value.len() <= MAX_HOOK_TEXT_BYTES, "len={}", value.len());
+        assert!(value.ends_with("...[truncated]"));
+
+        let denied = HookContext::permission_denied("Spawn", &json!({}), "exec", "pre_tool_use_hook", &long_text);
+        let env = engine.build_env(HookEvent::PermissionDenied, &hook("big"), &denied);
+        let reason = env.get("PERMISSION_DENIED_REASON").expect("reason");
+        assert!(reason.len() <= MAX_HOOK_TEXT_BYTES);
+        assert!(reason.ends_with("...[truncated]"));
+
+        let stopped = HookContext::stop_failure("failed", "api_error", &long_text, None);
+        let env = engine.build_env(HookEvent::StopFailure, &hook("big"), &stopped);
+        let message = env.get("STOP_ERROR_MESSAGE").expect("message");
+        assert!(message.len() <= MAX_HOOK_TEXT_BYTES);
+        assert!(message.ends_with("...[truncated]"));
+    }
+
+    #[test]
+    fn merge_and_append_hooks_cover_new_events() {
+        let mut engine = HookEngine::new(HooksConfig::default(), std::env::temp_dir());
+        let additional = HooksConfig {
+            post_compact: vec![hook("pc-a")],
+            permission_denied: vec![hook("pd-a")],
+            notification: vec![hook("nt-a")],
+            task_created: vec![hook("tc-a")],
+            task_completed: vec![hook("td-a")],
+            stop_failure: vec![hook("sf-a")],
+            ..Default::default()
+        };
+        engine.merge_hooks(additional.clone());
+        engine.merge_hooks(additional);
+        assert_eq!(engine.config.post_compact.len(), 1);
+        assert_eq!(engine.config.permission_denied.len(), 1);
+        assert_eq!(engine.config.notification.len(), 1);
+        assert_eq!(engine.config.task_created.len(), 1);
+        assert_eq!(engine.config.task_completed.len(), 1);
+        assert_eq!(engine.config.stop_failure.len(), 1);
+
+        let mut target = HooksConfig {
+            post_compact: vec![hook("user-pc")],
+            ..Default::default()
+        };
+        let other = HooksConfig {
+            post_compact: vec![hook("project-pc")],
+            permission_denied: vec![hook("project-pd")],
+            notification: vec![hook("project-nt")],
+            task_created: vec![hook("project-tc")],
+            task_completed: vec![hook("project-td")],
+            stop_failure: vec![hook("project-sf")],
+            ..Default::default()
+        };
+        append_hooks(&mut target, other);
+        let names: Vec<&str> = target.post_compact.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["user-pc", "project-pc"]);
+        assert_eq!(target.permission_denied.len(), 1);
+        assert_eq!(target.notification.len(), 1);
+        assert_eq!(target.task_created.len(), 1);
+        assert_eq!(target.task_completed.len(), 1);
+        assert_eq!(target.stop_failure.len(), 1);
+    }
+
+    #[derive(Default)]
+    struct WarnLogs {
+        events: Mutex<Vec<HashMap<String, String>>>,
+    }
+
+    #[derive(Default)]
+    struct FieldCollector {
+        fields: HashMap<String, String>,
+    }
+
+    impl tracing::field::Visit for FieldCollector {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.fields.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.fields.insert(
+                field.name().to_string(),
+                format!("{value:?}").trim_matches('"').to_string(),
+            );
+        }
+    }
+
+    impl tracing::Subscriber for WarnLogs {
+        fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = FieldCollector::default();
+            event.record(&mut collector);
+            self.events.lock().unwrap().push(collector.fields);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn warn_ignored_filters_flags_non_tool_new_events_only() {
+        let mut post_compact = hook("bad-post-compact");
+        post_compact.tool_match = vec!["Read".to_string()];
+        let mut notification = hook("bad-notification");
+        notification.file_match = vec!["*.rs".to_string()];
+        let mut permission_denied = hook("good-permission-denied");
+        permission_denied.tool_match = vec!["Write".to_string()];
+        let config = HooksConfig {
+            post_compact: vec![post_compact],
+            notification: vec![notification],
+            permission_denied: vec![permission_denied],
+            ..Default::default()
+        };
+
+        let logs = Arc::new(WarnLogs::default());
+        let guard = tracing::subscriber::set_default(logs.clone());
+        warn_ignored_filters(&config);
+        drop(guard);
+
+        let events = logs.events.lock().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        let warned_events: Vec<&str> = events
+            .iter()
+            .filter_map(|fields| fields.get("event").map(String::as_str))
+            .collect();
+        assert!(warned_events.contains(&"post_compact"), "{events:?}");
+        assert!(warned_events.contains(&"notification"), "{events:?}");
+        assert!(!warned_events.contains(&"permission_denied"), "{events:?}");
     }
 }

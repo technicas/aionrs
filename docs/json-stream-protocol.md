@@ -496,11 +496,11 @@ output, hook commands, or hook output text.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `event` | string | Hook event name (`pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `permission_request`, `stop`, `session_start`, `user_prompt_submit`, `pre_compact`, `subagent_start`, `subagent_stop`, `turn_end`, `session_end`) |
+| `event` | string | Hook event name (`pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `permission_request`, `stop`, `session_start`, `user_prompt_submit`, `pre_compact`, `subagent_start`, `subagent_stop`, `turn_end`, `session_end`, `post_compact`, `permission_denied`, `notification`, `task_created`, `task_completed`, `stop_failure`) |
 | `hook` | string | Hook `name` from config |
 | `action` | string | `ran` \| `blocked` \| `failed` \| `timed_out` |
 | `level` | string | `info` (successful run) or `warn` (blocked / failed / timed out) |
-| `tool` | string? | Tool name for tool-scoped events (`*_tool_use`, `permission_request`); omitted otherwise |
+| `tool` | string? | Tool name for tool-scoped events (`pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `permission_request`, `permission_denied`); omitted otherwise |
 
 Hosts also receive the same notice in-process via
 `OutputSink::emit_hook_event`. The event is informational only; there is no

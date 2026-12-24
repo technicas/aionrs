@@ -22,6 +22,7 @@ use aion_protocol::{ToolApprovalManager, ToolApprovalResult};
 use aion_providers::error::ProviderError;
 use aion_providers::provider::LlmProvider;
 use aion_tools::registry::ToolRegistry;
+use aion_tools::task_board::{TaskBoard, TaskCreateTool, TaskListTool, TaskUpdateTool};
 use aion_types::llm::{LlmEvent, LlmRequest};
 use aion_types::message::{ContentBlock, Role, StopReason, TokenUsage};
 
@@ -88,6 +89,41 @@ fn write_env_pair_marker(path: &Path, first: &str, second: &str) -> String {
         ShellKind::Cmd => format!("echo %{first}% %{second}%>\"{p}\""),
         _ => format!("printf '%s %s' \"${first}\" \"${second}\" > '{p}'"),
     }
+}
+
+fn write_env_list_marker(path: &Path, vars: &[&str]) -> String {
+    let p = path.display();
+    match default_shell().kind {
+        ShellKind::PowerShell => {
+            let joined = vars
+                .iter()
+                .map(|var| format!("$env:{var}"))
+                .collect::<Vec<_>>()
+                .join("|");
+            format!("Set-Content -Path '{p}' -Value \"{joined}\"")
+        }
+        ShellKind::Cmd => {
+            let joined = vars.iter().map(|var| format!("%{var}%")).collect::<Vec<_>>().join("|");
+            format!("echo {joined}>\"{p}\"")
+        }
+        _ => {
+            let joined = vars.iter().map(|var| format!("${var}")).collect::<Vec<_>>().join("|");
+            format!("printf '%s' \"{joined}\" > '{p}'")
+        }
+    }
+}
+
+fn append_literal_command(path: &Path, text: &str) -> String {
+    let p = path.display();
+    match default_shell().kind {
+        ShellKind::PowerShell => format!("Add-Content -Path '{p}' -Value '{text}'"),
+        ShellKind::Cmd => format!("echo {text}>>\"{p}\""),
+        _ => format!("printf '%s\\n' '{text}' >> '{p}'"),
+    }
+}
+
+fn marker_or_panic(path: &Path, label: &str) -> String {
+    read_marker(path).unwrap_or_else(|| panic!("{label}: marker {} was not written", path.display()))
 }
 
 fn write_literal_marker(path: &Path, text: &str) -> String {
@@ -976,4 +1012,613 @@ async fn hook_runs_emit_metadata_only_hook_events_to_output_sink() {
     let debug = format!("{events:?}");
     assert!(!debug.contains("secret-hook-output"));
     assert!(!debug.contains("secret-tool-hook"));
+}
+
+// ---------------------------------------------------------------------------
+// permission_denied (approval path, hook deny, pre_tool_use block)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn permission_denied_fires_for_approval_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("permission-denied-approval.txt");
+    let mut config = test_config();
+    config.tools.auto_approve = false;
+    config.hooks.permission_denied = vec![hook(
+        "pd",
+        &write_env_list_marker(
+            &marker,
+            &[
+                "TOOL_NAME",
+                "PERMISSION_CATEGORY",
+                "PERMISSION_DENIED_SOURCE",
+                "PERMISSION_DENIED_REASON",
+            ],
+        ),
+    )];
+    let provider = Arc::new(RecordingProvider::new(tool_turn_then_text("exec_tool")));
+    let (mut engine, emitter, approval_manager) = exec_tool_engine(provider.clone(), config);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let am = approval_manager.clone();
+    let flag = done.clone();
+    tokio::spawn(async move {
+        while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            am.resolve(
+                "call-1",
+                ToolApprovalResult::Denied {
+                    reason: "not today".to_string(),
+                },
+            );
+        }
+    });
+
+    let result = engine.run("go", "m1").await.expect("run should complete after denial");
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(result.text, "done");
+    let written = marker_or_panic(&marker, "permission_denied approval");
+    assert_eq!(written, "exec_tool|exec|approval|not today");
+    assert!(
+        request_contains_text(&provider.requests()[1], "not today"),
+        "denial result must still reach the model"
+    );
+    let types = event_types(&emitter.events());
+    assert!(types.iter().any(|t| t == "tool_cancelled"));
+    assert!(!types.iter().any(|t| t == "tool_running"));
+}
+
+#[tokio::test]
+async fn permission_denied_fires_for_permission_request_hook_deny_on_approval_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("permission-denied-hook.txt");
+    let mut config = test_config();
+    config.tools.auto_approve = false;
+    config.hooks.permission_request = vec![hook_for_tools("deny-exec", &["exec_tool"], "exit 1")];
+    config.hooks.permission_denied = vec![hook(
+        "pd",
+        &write_env_list_marker(
+            &marker,
+            &["TOOL_NAME", "PERMISSION_DENIED_SOURCE", "PERMISSION_DENIED_REASON"],
+        ),
+    )];
+    let provider = Arc::new(RecordingProvider::new(tool_turn_then_text("exec_tool")));
+    let (mut engine, _emitter, _approval) = exec_tool_engine(provider.clone(), config);
+
+    let result = engine
+        .run("go", "m1")
+        .await
+        .expect("run should complete after hook denial");
+    assert_eq!(result.text, "done");
+    let written = marker_or_panic(&marker, "permission_denied hook deny");
+    let parts: Vec<&str> = written.split('|').collect();
+    assert_eq!(parts[0], "exec_tool");
+    assert_eq!(parts[1], "permission_request_hook");
+    assert!(parts[2].contains("Blocked by hook 'deny-exec'"), "{written}");
+    let model_text = provider.requests()[1]
+        .messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(model_text.contains("Blocked by hook 'deny-exec'"), "{model_text}");
+}
+
+#[tokio::test]
+async fn permission_denied_fires_for_pre_tool_use_hook_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("permission-denied-pre.txt");
+    let mut config = test_config();
+    config.hooks.pre_tool_use = vec![hook_for_tools("block-it", &["ok_tool"], "exit 1")];
+    config.hooks.permission_denied = vec![
+        hook(
+            "pd",
+            &write_env_list_marker(
+                &marker,
+                &["TOOL_NAME", "PERMISSION_DENIED_SOURCE", "PERMISSION_DENIED_REASON"],
+            ),
+        ),
+        hook("noisy", &echo_command("permission-denied-stdout-leak")),
+    ];
+    let provider = Arc::new(RecordingProvider::new(tool_turn_then_text("ok_tool")));
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(MockTool::new("ok_tool", "tool-should-not-run", false)));
+    let mut engine = make_engine_with_config(provider.clone(), config, registry, dir.path());
+
+    let result = engine.run("go", "m1").await.expect("run should complete after block");
+    assert_eq!(result.text, "done");
+    let written = marker_or_panic(&marker, "permission_denied pre_tool_use block");
+    let parts: Vec<&str> = written.split('|').collect();
+    assert_eq!(parts[0], "ok_tool");
+    assert_eq!(parts[1], "pre_tool_use_hook");
+    assert!(parts[2].contains("blocked execution"), "{written}");
+    let request = &provider.requests()[1];
+    assert!(request_contains_text(request, "Blocked by hook"));
+    assert!(!request_contains_text(request, "tool-should-not-run"));
+    assert!(
+        !request_contains_text(request, "permission-denied-stdout-leak"),
+        "permission_denied hook stdout must not be injected"
+    );
+}
+
+#[tokio::test]
+async fn permission_denied_not_fired_for_approved_or_auto_approve() {
+    let dir = tempfile::tempdir().unwrap();
+    let approved_marker = dir.path().join("pd-approved.txt");
+
+    // Auto-approve path: no approval and no denial.
+    let mut auto_config = test_config();
+    auto_config.hooks.permission_denied = vec![hook("pd", &write_env_list_marker(&approved_marker, &["TOOL_NAME"]))];
+    let provider = Arc::new(RecordingProvider::new(tool_turn_then_text("ok_tool")));
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(MockTool::new("ok_tool", "fine", false)));
+    let mut auto_engine = make_engine_with_config(provider, auto_config, registry, dir.path());
+    auto_engine.run("go", "m-auto").await.unwrap();
+    assert!(
+        read_marker(&approved_marker).is_none(),
+        "auto-approve must not fire permission_denied"
+    );
+
+    // Explicit approval granted: no denial.
+    let mut config = test_config();
+    config.tools.auto_approve = false;
+    config.hooks.permission_denied = vec![hook("pd", &write_env_list_marker(&approved_marker, &["TOOL_NAME"]))];
+    let provider = Arc::new(RecordingProvider::new(tool_turn_then_text("exec_tool")));
+    let (mut engine, _emitter, approval_manager) = exec_tool_engine(provider, config);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let am = approval_manager.clone();
+    let flag = done.clone();
+    tokio::spawn(async move {
+        while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            am.resolve("call-1", ToolApprovalResult::Approved);
+        }
+    });
+    engine.run("go", "m-approved").await.unwrap();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        read_marker(&approved_marker).is_none(),
+        "approved call must not fire permission_denied"
+    );
+}
+
+#[tokio::test]
+async fn permission_denied_hook_failure_does_not_change_denial() {
+    let mut config = test_config();
+    config.tools.auto_approve = false;
+    config.hooks.permission_denied = vec![hook("fails", "exit 1")];
+    let provider = Arc::new(RecordingProvider::new(tool_turn_then_text("exec_tool")));
+    let (mut engine, emitter, approval_manager) = exec_tool_engine(provider.clone(), config);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let am = approval_manager.clone();
+    let flag = done.clone();
+    tokio::spawn(async move {
+        while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            am.resolve(
+                "call-1",
+                ToolApprovalResult::Denied {
+                    reason: "denied regardless".to_string(),
+                },
+            );
+        }
+    });
+
+    let result = engine.run("go", "m-pd-fail").await.expect("run should still complete");
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(result.text, "done");
+    assert!(request_contains_text(&provider.requests()[1], "denied regardless"));
+    assert!(!event_types(&emitter.events()).iter().any(|t| t == "tool_running"));
+}
+
+// ---------------------------------------------------------------------------
+// task_created / task_completed (solo task-board tools)
+// ---------------------------------------------------------------------------
+
+fn task_board_registry(board: Arc<Mutex<TaskBoard>>) -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(TaskCreateTool::new(Arc::clone(&board))));
+    registry.register(Box::new(TaskUpdateTool::new(Arc::clone(&board))));
+    registry.register(Box::new(TaskListTool::new(board)));
+    registry
+}
+
+fn task_turn_then_text(id: &str, name: &str, input: Value) -> Vec<Vec<LlmEvent>> {
+    vec![
+        vec![tool_use_event(id, name, input), done_event(StopReason::ToolUse, 80, 30)],
+        final_text_turn("done"),
+    ]
+}
+
+#[tokio::test]
+async fn task_created_fires_after_task_create_success_and_after_post_tool_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("task-created.txt");
+    let order_marker = dir.path().join("task-order.txt");
+    let board = Arc::new(Mutex::new(TaskBoard::new()));
+    let mut config = test_config();
+    config.hooks.post_tool_use = vec![hook_for_tools(
+        "post",
+        &["TaskCreate"],
+        &append_literal_command(&order_marker, "post_tool_use"),
+    )];
+    config.hooks.task_created = vec![
+        hook(
+            "created",
+            &write_env_list_marker(
+                &marker,
+                &[
+                    "TASK_ID",
+                    "TASK_STATUS",
+                    "TASK_SUBJECT",
+                    "TASK_OWNER",
+                    "TASK_BLOCKED",
+                    "TASK_BLOCKED_BY",
+                ],
+            ),
+        ),
+        hook("order", &append_literal_command(&order_marker, "task_created")),
+    ];
+    let provider = Arc::new(RecordingProvider::new(task_turn_then_text(
+        "call-task",
+        "TaskCreate",
+        json!({ "subject": "ship docs", "owner": "alice" }),
+    )));
+    let mut engine = make_engine_with_config(provider, config, task_board_registry(Arc::clone(&board)), dir.path());
+
+    let result = engine.run("create a task", "m-task-create").await.unwrap();
+    assert_eq!(result.text, "done");
+    let written = marker_or_panic(&marker, "task_created");
+    let parts: Vec<&str> = written.split('|').collect();
+    assert_eq!(parts.len(), 6, "{written}");
+    assert_eq!(parts[0], "t1");
+    assert_eq!(parts[1], "pending");
+    assert_eq!(parts[2], "ship docs");
+    assert_eq!(parts[3], "alice");
+    assert_eq!(parts[4], "false");
+    assert_eq!(parts[5], "", "empty blocked_by");
+    let order = marker_or_panic(&order_marker, "task order");
+    let lines: Vec<&str> = order.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    assert_eq!(lines, vec!["post_tool_use", "task_created"]);
+    assert_eq!(board.lock().unwrap().tasks().len(), 1);
+}
+
+#[tokio::test]
+async fn task_completed_fires_when_task_update_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("task-completed.txt");
+    let board = Arc::new(Mutex::new(TaskBoard::new()));
+    board
+        .lock()
+        .unwrap()
+        .create("ship docs", None, Some("alice"), &[], None)
+        .unwrap();
+    let mut config = test_config();
+    config.hooks.task_completed = vec![hook(
+        "completed",
+        &write_env_list_marker(&marker, &["TASK_ID", "TASK_STATUS", "TASK_SUBJECT", "TASK_OWNER"]),
+    )];
+    let provider = Arc::new(RecordingProvider::new(task_turn_then_text(
+        "call-update",
+        "TaskUpdate",
+        json!({ "task_id": "t1", "status": "completed" }),
+    )));
+    let mut engine = make_engine_with_config(provider, config, task_board_registry(Arc::clone(&board)), dir.path());
+
+    let result = engine.run("complete it", "m-task-complete").await.unwrap();
+    assert_eq!(result.text, "done");
+    let written = marker_or_panic(&marker, "task_completed");
+    assert_eq!(written, "t1|completed|ship docs|alice");
+}
+
+#[tokio::test]
+async fn task_completed_not_fired_for_pending_in_progress_deleted() {
+    for status in ["pending", "in_progress", "deleted"] {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("task-completed-no.txt");
+        let board = Arc::new(Mutex::new(TaskBoard::new()));
+        board
+            .lock()
+            .unwrap()
+            .create("ship docs", None, None, &[], None)
+            .unwrap();
+        let mut config = test_config();
+        config.hooks.task_completed = vec![hook("completed", &write_env_list_marker(&marker, &["TASK_STATUS"]))];
+        let provider = Arc::new(RecordingProvider::new(task_turn_then_text(
+            "call-update",
+            "TaskUpdate",
+            json!({ "task_id": "t1", "status": status }),
+        )));
+        let mut engine = make_engine_with_config(provider, config, task_board_registry(Arc::clone(&board)), dir.path());
+        engine.run("update it", "m-task-status").await.unwrap();
+        assert!(
+            read_marker(&marker).is_none(),
+            "status {status} must not fire task_completed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_hooks_not_fired_on_tool_error_or_other_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let created_marker = dir.path().join("task-created-none.txt");
+    let completed_marker = dir.path().join("task-completed-none.txt");
+    let board = Arc::new(Mutex::new(TaskBoard::new()));
+    let mut config = test_config();
+    config.hooks.task_created = vec![hook("created", &write_env_list_marker(&created_marker, &["TASK_ID"]))];
+    config.hooks.task_completed = vec![hook(
+        "completed",
+        &write_env_list_marker(&completed_marker, &["TASK_ID"]),
+    )];
+
+    // TaskCreate error (missing required subject).
+    let provider = Arc::new(RecordingProvider::new(task_turn_then_text(
+        "call-bad-create",
+        "TaskCreate",
+        json!({}),
+    )));
+    let mut registry = task_board_registry(Arc::clone(&board));
+    registry.register(Box::new(MockTool::new("ok_tool", "fine", false)));
+    let mut engine = make_engine_with_config(provider, config.clone(), registry, dir.path());
+    engine.run("bad create", "m-err").await.unwrap();
+    assert!(
+        read_marker(&created_marker).is_none(),
+        "failed TaskCreate must not fire"
+    );
+
+    // TaskUpdate error (unknown task id) with status=completed.
+    let provider = Arc::new(RecordingProvider::new(task_turn_then_text(
+        "call-bad-update",
+        "TaskUpdate",
+        json!({ "task_id": "t99", "status": "completed" }),
+    )));
+    let mut engine = make_engine_with_config(
+        provider,
+        config.clone(),
+        task_board_registry(Arc::clone(&board)),
+        dir.path(),
+    );
+    engine.run("bad update", "m-err2").await.unwrap();
+    assert!(
+        read_marker(&completed_marker).is_none(),
+        "failed TaskUpdate must not fire task_completed"
+    );
+
+    // Other tools do not fire task hooks.
+    let provider = Arc::new(RecordingProvider::new(tool_turn_then_text("ok_tool")));
+    let mut registry = task_board_registry(Arc::clone(&board));
+    registry.register(Box::new(MockTool::new("ok_tool", "fine", false)));
+    let mut engine = make_engine_with_config(provider, config, registry, dir.path());
+    engine.run("other tool", "m-other").await.unwrap();
+    assert!(read_marker(&created_marker).is_none());
+    assert!(read_marker(&completed_marker).is_none());
+}
+
+#[tokio::test]
+async fn task_hook_failure_does_not_affect_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = Arc::new(Mutex::new(TaskBoard::new()));
+    let mut config = test_config();
+    config.hooks.task_created = vec![hook("fails", "exit 1")];
+    let provider = Arc::new(RecordingProvider::new(task_turn_then_text(
+        "call-task-fail-hook",
+        "TaskCreate",
+        json!({ "subject": "still works" }),
+    )));
+    let mut engine = make_engine_with_config(
+        provider.clone(),
+        config,
+        task_board_registry(Arc::clone(&board)),
+        dir.path(),
+    );
+
+    let result = engine.run("create", "m-task-hook-fail").await.unwrap();
+    assert_eq!(result.text, "done");
+    assert_eq!(board.lock().unwrap().tasks().len(), 1, "task still created");
+    assert!(request_contains_text(&provider.requests()[1], "Created t1"));
+}
+
+// ---------------------------------------------------------------------------
+// stop_failure
+// ---------------------------------------------------------------------------
+
+struct StopFailureProvider;
+
+#[async_trait]
+impl LlmProvider for StopFailureProvider {
+    async fn stream(&self, _: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+        Err(ProviderError::Connection("stop failure probe".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn stop_failure_fires_for_failed_turn_end_without_turn_end_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stop-failure-failed.txt");
+    let mut config = test_config();
+    config.hooks.stop_failure = vec![hook_with_matcher(
+        "on-failed",
+        "failed",
+        &write_env_list_marker(&marker, &["STOP_STATUS", "STOP_ERROR_KIND", "STOP_ERROR_MESSAGE"]),
+    )];
+    let provider: Arc<dyn LlmProvider> = Arc::new(StopFailureProvider);
+    let mut engine = make_engine_with_config(provider, config, ToolRegistry::new(), dir.path());
+
+    let err = engine
+        .run("hello", "m-stop-fail")
+        .await
+        .expect_err("provider error must fail the run");
+    assert!(!matches!(err, AgentError::Interrupted), "{err:?}");
+    let written = marker_or_panic(&marker, "stop_failure failed");
+    let parts: Vec<&str> = written.split('|').collect();
+    assert_eq!(parts[0], "failed");
+    assert_eq!(parts[1], "provider_error");
+    assert!(parts[2].contains("stop failure probe"), "{written}");
+}
+
+#[tokio::test]
+async fn stop_failure_fires_for_interrupted_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stop-failure-interrupted.txt");
+    let mut config = test_config();
+    config.hooks.stop_failure = vec![hook_with_matcher(
+        "on-interrupted",
+        "interrupted",
+        &write_env_list_marker(&marker, &["STOP_STATUS", "STOP_ERROR_KIND", "STOP_ERROR_MESSAGE"]),
+    )];
+    let provider = Arc::new(RecordingProvider::new(vec![]));
+    let mut engine = make_engine_with_config(provider, config, ToolRegistry::new(), dir.path());
+    let cancel = Arc::new(aion_agent::cancel::CancelFlag::new());
+    cancel.cancel();
+    engine.set_cancel_flag(Arc::clone(&cancel));
+
+    let err = engine
+        .run("hello", "m-stop-int")
+        .await
+        .expect_err("cancelled run must fail");
+    assert!(matches!(err, AgentError::Interrupted));
+    let written = marker_or_panic(&marker, "stop_failure interrupted");
+    assert_eq!(written, "interrupted|interrupted|Agent execution interrupted");
+}
+
+#[tokio::test]
+async fn stop_failure_not_fired_for_completed_or_user_prompt_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stop-failure-none.txt");
+    let mut config = test_config();
+    config.hooks.stop_failure = vec![hook("on-failure", &write_env_list_marker(&marker, &["STOP_STATUS"]))];
+    let provider = Arc::new(RecordingProvider::new(vec![final_text_turn("ok")]));
+    let mut engine = make_engine_with_config(provider, config.clone(), ToolRegistry::new(), dir.path());
+    engine.run("hello", "m-ok").await.unwrap();
+    assert!(
+        read_marker(&marker).is_none(),
+        "completed turn must not fire stop_failure"
+    );
+
+    config.hooks.user_prompt_submit = vec![hook("guard", "exit 1")];
+    let provider = Arc::new(RecordingProvider::new(vec![]));
+    let mut engine = make_engine_with_config(provider, config, ToolRegistry::new(), dir.path());
+    let err = engine.run("hello", "m-blocked").await.expect_err("prompt blocked");
+    assert!(matches!(err, AgentError::UserPromptBlocked { .. }));
+    assert!(
+        read_marker(&marker).is_none(),
+        "UserPromptBlocked must not fire stop_failure"
+    );
+}
+
+#[tokio::test]
+async fn stop_failure_is_advisory_and_never_changes_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config();
+    config.hooks.stop_failure = vec![hook("fails", "exit 1"), hook("slow", "exit 2")];
+    let provider: Arc<dyn LlmProvider> = Arc::new(StopFailureProvider);
+    let mut engine = make_engine_with_config(provider, config, ToolRegistry::new(), dir.path());
+    let err = engine.run("hello", "m-advisory").await.expect_err("provider error");
+    assert!(
+        err.to_string().contains("stop failure probe"),
+        "hook failure must not replace the original error: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Sub-agent inheritance and boundaries
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn subagent_inherits_new_hook_events() {
+    // stop_failure in a foreground sub-agent.
+    let dir = tempfile::tempdir().unwrap();
+    let stop_marker = dir.path().join("sub-stop-failure.txt");
+    let mut config = test_config();
+    config.hooks.stop_failure = vec![hook(
+        "child-stop-failure",
+        &write_env_list_marker(&stop_marker, &["STOP_STATUS", "STOP_ERROR_KIND"]),
+    )];
+    let provider: Arc<dyn LlmProvider> = Arc::new(StopFailureProvider);
+    let spawner = AgentSpawner::new(provider, config, dir.path().to_path_buf(), ToolPolicy::Unrestricted);
+    let result = spawner
+        .spawn_one(SubAgentConfig {
+            name: "worker".to_string(),
+            prompt: "do work".to_string(),
+            max_turns: 5,
+            max_tokens: 512,
+            system_prompt: None,
+            agent_type: None,
+        })
+        .await;
+    assert!(result.is_error, "provider error must surface as sub-agent error");
+    let written = marker_or_panic(&stop_marker, "subagent stop_failure");
+    assert_eq!(written, "failed|provider_error");
+
+    // permission_denied in a foreground sub-agent (pre_tool_use block).
+    let perm_dir = tempfile::tempdir().unwrap();
+    let perm_marker = perm_dir.path().join("sub-permission-denied.txt");
+    let mut config = test_config();
+    config.hooks.pre_tool_use = vec![hook_for_tools("block-read", &["Read"], "exit 1")];
+    config.hooks.permission_denied = vec![hook(
+        "child-pd",
+        &write_env_list_marker(&perm_marker, &["TOOL_NAME", "PERMISSION_DENIED_SOURCE"]),
+    )];
+    let provider = Arc::new(RecordingProvider::new(vec![
+        vec![
+            tool_use_event("call-read", "Read", json!({ "file_path": "missing.txt" })),
+            done_event(StopReason::ToolUse, 50, 20),
+        ],
+        final_text_turn("child done"),
+    ]));
+    let spawner = AgentSpawner::new(
+        provider,
+        config,
+        perm_dir.path().to_path_buf(),
+        ToolPolicy::Unrestricted,
+    );
+    let result = spawner
+        .spawn_one(SubAgentConfig {
+            name: "reader".to_string(),
+            prompt: "read".to_string(),
+            max_turns: 5,
+            max_tokens: 512,
+            system_prompt: None,
+            agent_type: None,
+        })
+        .await;
+    assert!(!result.is_error, "unexpected error: {}", result.text);
+    assert_eq!(
+        marker_or_panic(&perm_marker, "subagent permission_denied"),
+        "Read|pre_tool_use_hook"
+    );
+}
+
+#[tokio::test]
+async fn task_hooks_not_triggered_in_subagent() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("sub-task-hook.txt");
+    let mut config = test_config();
+    config.hooks.task_created = vec![hook("child-created", &write_env_list_marker(&marker, &["TASK_ID"]))];
+    let provider = Arc::new(RecordingProvider::new(vec![
+        vec![
+            tool_use_event("call-task", "TaskCreate", json!({ "subject": "should not exist" })),
+            done_event(StopReason::ToolUse, 50, 20),
+        ],
+        final_text_turn("child done"),
+    ]));
+    let spawner = AgentSpawner::new(provider, config, dir.path().to_path_buf(), ToolPolicy::Unrestricted);
+    let result = spawner
+        .spawn_one(SubAgentConfig {
+            name: "worker".to_string(),
+            prompt: "try task".to_string(),
+            max_turns: 5,
+            max_tokens: 512,
+            system_prompt: None,
+            agent_type: None,
+        })
+        .await;
+    assert!(!result.is_error, "unexpected error: {}", result.text);
+    assert!(
+        read_marker(&marker).is_none(),
+        "sub-agents have no task-board tools and must not fire task_created"
+    );
 }

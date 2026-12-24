@@ -183,6 +183,12 @@ level, tool name — never payloads, commands or output text); see
 | `subagent_stop` | After a sub-agent run ends | No | mode: `foreground`, `background` |
 | `turn_end` | When a model run finishes naturally (returns `completed`, `interrupted`, or `failed`) | No (advisory) | turn status: `completed`, `interrupted`, `failed` |
 | `session_end` | When the host session exits (aionrs CLI natural exit; hosts call `AgentEngine::run_session_end_hooks`) | No (advisory; bounded by a 3 s grace window) | reason: `exit` |
+| `post_compact` | After a compaction pass succeeds: microcompact, autocompact, or `/compact` | No (advisory) | trigger: `auto`, `manual` |
+| `permission_denied` | After a tool call is denied (approval denial, terminal user denial, `permission_request` hook denial, or `pre_tool_use` block) | No (advisory) | tool name |
+| `notification` | When a pending background/sub-agent notice is injected into the parent run | No (advisory) | notification type: `background_notice` |
+| `task_created` | After a solo task-board `TaskCreate` succeeds | No (advisory) | task id |
+| `task_completed` | After a solo task-board `TaskUpdate` sets `status = completed` | No (advisory) | task id |
+| `stop_failure` | When a model run ends as `failed` or `interrupted` | No (advisory) | stop status: `failed`, `interrupted` |
 
 Notes:
 - `pre_tool_use` runs after tool approval; `permission_request` runs before the
@@ -211,6 +217,51 @@ Notes:
 - `subagent_stop` status values: `completed`, `failed`, `interrupted`,
   `closed`. Foreground sub-agents leave `SUBAGENT_ID` unset; background
   sub-agents receive their `sa_…` id.
+- The six lifecycle events `post_compact`, `permission_denied`,
+  `notification`, `task_created`, `task_completed`, and `stop_failure` are all
+  advisory and non-blocking: they never block or change tool execution,
+  compaction, notification injection, task-board updates, or the turn result.
+  Their stdout is only logged and is **never injected** into the model
+  context. Their default timeout is 30 seconds; consider a shorter
+  `timeout_ms` (for example 5000) for these observers.
+- `post_compact` fires after a successful compaction. A pass that runs
+  microcompact and then autocompact fires once per strategy; `/compact` fires
+  after `session_start(compact)` with `trigger=manual`. A no-op or failed
+  compaction does not fire it. Microcompact reports `COMPACT_FREED_TOKENS`
+  (estimated); autocompact/manual report `CONTEXT_TOKENS_BEFORE`,
+  `CONTEXT_TOKENS_AFTER`, and `COMPACT_MESSAGES_SUMMARIZED`. No message or
+  summary text is exposed.
+- `permission_denied` fires for denials at the orchestration layer:
+  approval denial (`PERMISSION_DENIED_SOURCE=approval`, including deny
+  fallbacks), terminal user denial (`user`), `permission_request` hook denial
+  (`permission_request_hook`), and `pre_tool_use` block
+  (`pre_tool_use_hook`). Approved or auto-approved calls and user aborts
+  (`Quit`) do not fire it. It is the only new event that supports
+  `tool_match` / `file_match`. Hook output cannot turn a denial into an
+  approval. Engine-level `tool_policy`/fork/plan-mode rejections are not
+  included.
+- `notification` fires only when a pending background/sub-agent completion
+  notice is actually injected into a parent run (run start or turn boundary),
+  with `NOTIFICATION_TYPE=background_notice` and `NOTIFICATION_TEXT` carrying
+  the injected notice text (capped at 64 KiB). No pending notice means no
+  event.
+- `task_created` and `task_completed` fire after successful solo task-board
+  tool calls (`TaskCreate` / `TaskUpdate` with `status = completed`), after
+  `post_tool_use`. Fields are parsed best-effort from the task tool summary
+  line. Other statuses, failed tool calls, other tools, sub-agents (which have
+  no task-board tools), and the team task board do not trigger them. Repeated
+  `completed` updates fire `task_completed` again.
+- `stop_failure` fires alongside `turn_end` when the run ends as `failed` or
+  `interrupted`, with `STOP_ERROR_KIND` (`interrupted`, `api_error`,
+  `provider_error`, `context_too_long`, `tool_call_malformed`,
+  `tool_call_failures`, `user_aborted`, `other`) and `STOP_ERROR_MESSAGE`
+  (capped at 64 KiB). Completed runs (including `MaxTurns`, `MaxTokens`, and
+  finalization fallback) and `user_prompt_submit`-blocked prompts do not fire
+  it. It runs even when `turn_end` is not configured.
+- Skill frontmatter hooks still expose only the ten skill-supported events;
+  the six new lifecycle events are config-only (`config.toml`), and unknown
+  names in skill frontmatter are ignored with a warning. `teammate_idle` is a
+  team-layer concern in the host and is not an aionrs hook event.
 - Sub-agents inherit the parent's hook configuration (same trust model).
 - Events without a subject (`stop`, `user_prompt_submit`) ignore `matcher`.
 - Strict ExecCommand approval: with
@@ -330,17 +381,35 @@ on a UTF-8 boundary and end with `...[truncated]`.
 | `HOOK_EVENT` | Event name (`pre_tool_use`, `session_start`, …) |
 | `HOOK_HOOK_NAME` | The `name` of the hook being executed |
 | `SESSION_ID` | Current session id (when available) |
-| `TOOL_NAME` | Tool name (tool events and `permission_request`) |
-| `TOOL_INPUT` | Full tool input JSON (tool events and `permission_request`) |
+| `TOOL_NAME` | Tool name (tool events, `permission_request`, `permission_denied`) |
+| `TOOL_INPUT` | Full tool input JSON (tool events, `permission_request`, `permission_denied`) |
 | `TOOL_INPUT_FILE_PATH` | File path (if the tool has a `file_path` parameter: `Read`, `Write`, `Edit`, `ViewImage`) |
 | `TOOL_INPUT_COMMAND` | Shell command: reads `command` when present, otherwise `cmd` (`ExecCommand` uses `cmd`). `ApplyPatch` and other tools without these keys expose their input via `TOOL_INPUT` |
 | `TOOL_INPUT_PATTERN` | Search pattern (if the tool has a `pattern` parameter: `Grep`, `Glob`) |
 | `TOOL_OUTPUT` | Tool output or error content (`post_tool_use`, `post_tool_use_failure`) |
-| `PERMISSION_CATEGORY` | Tool category (`info`, `edit`, `exec`, …) for `permission_request` |
+| `PERMISSION_CATEGORY` | Tool category (`info`, `edit`, `exec`, …) for `permission_request` / `permission_denied` |
+| `PERMISSION_DENIED_SOURCE` | Who denied the call: `approval`, `user`, `permission_request_hook`, or `pre_tool_use_hook` (`permission_denied`) |
+| `PERMISSION_DENIED_REASON` | Denial reason text (`permission_denied`, capped at 64 KiB) |
 | `SESSION_SOURCE` | `startup`, `resume`, `clear`, or `compact` for `session_start` |
 | `USER_PROMPT` | User prompt text for `user_prompt_submit` |
-| `COMPACT_TRIGGER` | `auto` or `manual` for `pre_compact` |
+| `COMPACT_TRIGGER` | `auto` or `manual` for `pre_compact` and `post_compact` |
 | `CONTEXT_TOKENS` | Current estimated context tokens for `pre_compact` |
+| `COMPACT_STRATEGY` | `microcompact` or `autocompact` (`post_compact`) |
+| `CONTEXT_TOKENS_BEFORE` | Estimated context tokens before compaction (`post_compact`) |
+| `CONTEXT_TOKENS_AFTER` | Estimated context tokens after compaction (`post_compact`) |
+| `COMPACT_FREED_TOKENS` | Tokens freed by microcompact (`post_compact`, estimated) |
+| `COMPACT_MESSAGES_SUMMARIZED` | Messages summarized for autocompact/manual compaction (`post_compact`) |
+| `NOTIFICATION_TYPE` | Notification kind for `notification` (`background_notice`) |
+| `NOTIFICATION_TEXT` | Injected notification text for `notification` (capped at 64 KiB) |
+| `TASK_ID` | Task id, e.g. `t1` (`task_created`, `task_completed`) |
+| `TASK_STATUS` | Task status from the tool result (`task_created`, `task_completed`) |
+| `TASK_SUBJECT` | Task subject parsed from the summary line (`task_created`, `task_completed`) |
+| `TASK_OWNER` | Task owner label, `-` when unset (`task_created`, `task_completed`) |
+| `TASK_BLOCKED` | `true` or `false` (`task_created`) |
+| `TASK_BLOCKED_BY` | Comma-separated dependency ids (`task_created`) |
+| `STOP_STATUS` | `failed` or `interrupted` (`stop_failure`) |
+| `STOP_ERROR_KIND` | Error kind for `stop_failure` |
+| `STOP_ERROR_MESSAGE` | Error message text for `stop_failure` (capped at 64 KiB) |
 | `SUBAGENT_ID` | Sub-agent id (background sub-agents) for `subagent_start`/`subagent_stop` |
 | `SUBAGENT_NAME` | Sub-agent name |
 | `SUBAGENT_MODE` | `foreground` or `background` |
@@ -361,7 +430,7 @@ set this in the **user-level** config only:
 trust_project_hooks = true
 ```
 
-The opt-in applies to all ten hook events. A project file cannot enable this
+The opt-in applies to all 18 hook events. A project file cannot enable this
 for itself. The same switch gates hooks declared in the frontmatter of project
 skills under `.aionrs/skills/`; hooks from user-level skills are unaffected.
 

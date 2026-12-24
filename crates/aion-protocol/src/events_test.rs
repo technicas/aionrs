@@ -574,4 +574,41 @@ mod tests {
             assert_eq!(json["level"], wire);
         }
     }
+
+    #[test]
+    fn hook_event_serializes_new_lifecycle_event_names() {
+        for event_name in [
+            "post_compact",
+            "permission_denied",
+            "notification",
+            "task_created",
+            "task_completed",
+            "stop_failure",
+        ] {
+            let event = ProtocolEvent::HookEvent {
+                event: event_name.to_string(),
+                hook: "probe".to_string(),
+                action: HookEventAction::Ran,
+                level: HookEventLevel::Info,
+                tool: None,
+            };
+            let json = serde_json::to_value(&event).unwrap();
+            assert_eq!(json["type"], "hook_event");
+            assert_eq!(json["event"], event_name);
+            assert_eq!(json["hook"], "probe");
+            assert_eq!(json["action"], "ran");
+            assert_eq!(json["level"], "info");
+            assert!(json.get("tool").is_none(), "tool omitted when absent: {json}");
+        }
+
+        let denied = ProtocolEvent::HookEvent {
+            event: "permission_denied".to_string(),
+            hook: "deny".to_string(),
+            action: HookEventAction::Ran,
+            level: HookEventLevel::Info,
+            tool: Some("Write".to_string()),
+        };
+        let json = serde_json::to_value(&denied).unwrap();
+        assert_eq!(json["tool"], "Write");
+    }
 }

@@ -1777,6 +1777,283 @@ mod tests_compact {
         assert_eq!(read_marker(&marker).as_deref(), Some("clear"));
         assert!(engine.messages.is_empty());
     }
+
+    fn marker_envs_command(path: &std::path::Path, vars: &[&str]) -> String {
+        use aion_config::shell::{ShellKind, default_shell};
+        let p = path.display();
+        match default_shell().kind {
+            ShellKind::PowerShell => {
+                let joined = vars
+                    .iter()
+                    .map(|var| format!("$env:{var}"))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                format!("Set-Content -Path '{p}' -Value \"{joined}\"")
+            }
+            ShellKind::Cmd => {
+                let joined = vars.iter().map(|var| format!("%{var}%")).collect::<Vec<_>>().join("|");
+                format!("echo {joined}>\"{p}\"")
+            }
+            _ => {
+                let joined = vars.iter().map(|var| format!("${var}")).collect::<Vec<_>>().join("|");
+                format!("printf '%s' \"{joined}\" > '{p}'")
+            }
+        }
+    }
+
+    fn append_literal_command(path: &std::path::Path, text: &str) -> String {
+        use aion_config::shell::{ShellKind, default_shell};
+        let p = path.display();
+        match default_shell().kind {
+            ShellKind::PowerShell => format!("Add-Content -Path '{p}' -Value '{text}'"),
+            ShellKind::Cmd => format!("echo {text}>>\"{p}\""),
+            _ => format!("printf '%s\\n' '{text}' >> '{p}'"),
+        }
+    }
+
+    #[tokio::test]
+    async fn post_compact_fires_after_microcompact_with_strategy_and_freed_tokens() {
+        let dir = tempdir().unwrap();
+        let marker = dir.path().join("post-compact-micro.txt");
+        let mut messages = Vec::new();
+        for i in 0..12 {
+            let id = format!("t{i}");
+            messages.push(tool_use_msg(&id, "Read"));
+            messages.push(tool_result_msg(&id, &format!("data-{i}")));
+        }
+        let mut engine = make_compact_engine(
+            CompactConfig {
+                micro_keep_recent: 3,
+                micro_enabled: true,
+                ..Default::default()
+            },
+            CompactState::new(),
+            messages,
+        );
+        engine.context_state.replace_with_provider_usage(1_000);
+        engine.sync_compact_watermark();
+        engine.hooks = Some(HookEngine::new(
+            HooksConfig {
+                post_compact: vec![
+                    hook_def(
+                        "notify",
+                        &marker_envs_command(
+                            &marker,
+                            &[
+                                "COMPACT_TRIGGER",
+                                "COMPACT_STRATEGY",
+                                "CONTEXT_TOKENS_BEFORE",
+                                "CONTEXT_TOKENS_AFTER",
+                                "COMPACT_FREED_TOKENS",
+                                "COMPACT_MESSAGES_SUMMARIZED",
+                            ],
+                        ),
+                    ),
+                    hook_def("noise", "exit 1"),
+                ],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        ));
+
+        engine.run_compaction().await.unwrap();
+
+        let written = read_marker(&marker).expect("post_compact must run after microcompact");
+        let parts: Vec<&str> = written.split('|').collect();
+        assert_eq!(parts.len(), 6, "{written}");
+        assert_eq!(parts[0], "auto");
+        assert_eq!(parts[1], "microcompact");
+        let before: u64 = parts[2].parse().unwrap();
+        let after: u64 = parts[3].parse().unwrap();
+        let freed: u64 = parts[4].parse().unwrap();
+        assert!(before > 0);
+        assert!(freed > 0);
+        assert_eq!(before, after + freed);
+        assert!(
+            parts[5].is_empty(),
+            "microcompact does not set summarized count: {written}"
+        );
+        let cleared_count = engine
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == "[Tool result cleared]"))
+            .count();
+        assert_eq!(cleared_count, 8, "post_compact failure must not block microcompact");
+    }
+
+    #[tokio::test]
+    async fn post_compact_fires_after_autocompact_with_summary_counts() {
+        let dir = tempdir().unwrap();
+        let marker = dir.path().join("post-compact-auto.txt");
+        let config = CompactConfig {
+            context_window: 100,
+            autocompact_threshold_pct: Some(50),
+            emergency_buffer: 10,
+            ..Default::default()
+        };
+        let mut state = CompactState::new();
+        state.last_input_tokens = 60;
+        let messages = vec![
+            Message::new(Role::User, vec![ContentBlock::Text { text: "first".into() }]),
+            Message::new(Role::Assistant, vec![ContentBlock::Text { text: "second".into() }]),
+            Message::new(Role::User, vec![ContentBlock::Text { text: "third".into() }]),
+        ];
+        let mut engine = make_compact_engine(config, state, messages);
+        engine.provider = Arc::new(SuccessfulProvider {
+            usage: TokenUsage::default(),
+        });
+        engine.context_state.replace_with_provider_usage(60);
+        engine.sync_compact_watermark();
+        engine.hooks = Some(HookEngine::new(
+            HooksConfig {
+                post_compact: vec![hook_def(
+                    "notify",
+                    &marker_envs_command(
+                        &marker,
+                        &[
+                            "COMPACT_TRIGGER",
+                            "COMPACT_STRATEGY",
+                            "CONTEXT_TOKENS_BEFORE",
+                            "CONTEXT_TOKENS_AFTER",
+                            "COMPACT_MESSAGES_SUMMARIZED",
+                        ],
+                    ),
+                )],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        ));
+
+        engine.run_compaction().await.unwrap();
+
+        let written = read_marker(&marker).expect("post_compact must run after autocompact");
+        let parts: Vec<&str> = written.split('|').collect();
+        assert_eq!(parts.len(), 5, "{written}");
+        assert_eq!(parts[0], "auto");
+        assert_eq!(parts[1], "autocompact");
+        assert_eq!(parts[2], "60");
+        let after: u64 = parts[3].parse().unwrap();
+        assert_eq!(after, engine.context_state.context_usage);
+        assert!(
+            after > 0,
+            "after tokens should be the post-compaction estimate: {after}"
+        );
+        let summarized: usize = parts[4].parse().unwrap();
+        assert!(summarized > 0, "summarized count expected: {written}");
+    }
+
+    #[tokio::test]
+    async fn post_compact_fires_for_manual_compact_after_session_start() {
+        let dir = tempdir().unwrap();
+        let order_marker = dir.path().join("manual-order.txt");
+        let env_marker = dir.path().join("manual-post-compact.txt");
+        let messages = vec![
+            Message::new(Role::User, vec![ContentBlock::Text { text: "a".into() }]),
+            Message::new(Role::Assistant, vec![ContentBlock::Text { text: "b".into() }]),
+            Message::new(Role::User, vec![ContentBlock::Text { text: "c".into() }]),
+        ];
+        let mut engine = make_compact_engine(CompactConfig::default(), CompactState::new(), messages);
+        engine.provider = Arc::new(SuccessfulProvider {
+            usage: TokenUsage::default(),
+        });
+        engine.hooks = Some(HookEngine::new(
+            HooksConfig {
+                session_start: vec![hook_def(
+                    "start",
+                    &append_literal_command(&order_marker, "session_start"),
+                )],
+                post_compact: vec![
+                    hook_def("order", &append_literal_command(&order_marker, "post_compact")),
+                    hook_def(
+                        "env",
+                        &marker_envs_command(
+                            &env_marker,
+                            &[
+                                "COMPACT_TRIGGER",
+                                "COMPACT_STRATEGY",
+                                "CONTEXT_TOKENS_BEFORE",
+                                "CONTEXT_TOKENS_AFTER",
+                                "COMPACT_MESSAGES_SUMMARIZED",
+                            ],
+                        ),
+                    ),
+                ],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        ));
+
+        let result = engine.handle_command("/compact").await;
+        assert!(result.is_ok(), "compact command should succeed: {result:?}");
+
+        let order = read_marker(&order_marker).expect("order marker");
+        let lines: Vec<&str> = order.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines, vec!["session_start", "post_compact"]);
+        let written = read_marker(&env_marker).expect("manual post_compact env");
+        let parts: Vec<&str> = written.split('|').collect();
+        assert_eq!(parts.len(), 5, "{written}");
+        assert_eq!(parts[0], "manual");
+        assert_eq!(parts[1], "autocompact");
+        let summarized: usize = parts[4].parse().unwrap();
+        assert!(summarized > 0, "summarized count expected: {written}");
+    }
+
+    #[tokio::test]
+    async fn post_compact_not_fired_when_compact_noop_or_failed() {
+        let dir = tempdir().unwrap();
+        let marker = dir.path().join("post-compact-none.txt");
+
+        // Manual compact on an already-short conversation is a no-op.
+        let mut short_engine = make_compact_engine(
+            CompactConfig::default(),
+            CompactState::new(),
+            vec![Message::new(Role::User, vec![ContentBlock::Text { text: "a".into() }])],
+        );
+        short_engine.hooks = Some(HookEngine::new(
+            HooksConfig {
+                post_compact: vec![hook_def("notify", &marker_envs_command(&marker, &["COMPACT_TRIGGER"]))],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        ));
+        short_engine.handle_command("/compact").await.unwrap();
+        assert!(
+            read_marker(&marker).is_none(),
+            "noop manual compact must not fire post_compact"
+        );
+
+        // Failed autocompact must not fire post_compact.
+        let config = CompactConfig {
+            context_window: 100,
+            autocompact_threshold_pct: Some(50),
+            emergency_buffer: 10,
+            ..Default::default()
+        };
+        let mut state = CompactState::new();
+        state.last_input_tokens = 60;
+        let messages = vec![
+            Message::new(Role::User, vec![ContentBlock::Text { text: "first".into() }]),
+            Message::new(Role::Assistant, vec![ContentBlock::Text { text: "second".into() }]),
+            Message::new(Role::User, vec![ContentBlock::Text { text: "third".into() }]),
+        ];
+        let mut engine = make_compact_engine(config, state, messages);
+        engine.provider = Arc::new(LowQualitySummaryProvider);
+        engine.context_state.replace_with_provider_usage(60);
+        engine.sync_compact_watermark();
+        engine.hooks = Some(HookEngine::new(
+            HooksConfig {
+                post_compact: vec![hook_def("notify", &marker_envs_command(&marker, &["COMPACT_TRIGGER"]))],
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        ));
+        engine.run_compaction().await.unwrap();
+        assert!(
+            read_marker(&marker).is_none(),
+            "failed autocompact must not fire post_compact"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4967,6 +5244,193 @@ mod subagent_notification_tests {
         );
         assert!(elapsed < Duration::from_secs(3), "engine took {elapsed:?} to stop");
         let _ = manager.kill(&task.id).await;
+    }
+
+    fn notification_hook(name: &str, command: &str) -> aion_config::hooks::HookDef {
+        aion_config::hooks::HookDef {
+            name: name.to_string(),
+            tool_match: Vec::new(),
+            file_match: Vec::new(),
+            matcher: None,
+            command: command.to_string(),
+            timeout_ms: 5_000,
+        }
+    }
+
+    fn notification_marker_command(path: &std::path::Path, vars: &[&str]) -> String {
+        use aion_config::shell::{ShellKind, default_shell};
+        let p = path.display();
+        match default_shell().kind {
+            ShellKind::PowerShell => {
+                let joined = vars
+                    .iter()
+                    .map(|var| format!("$env:{var}"))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                format!("Set-Content -Path '{p}' -Value \"{joined}\"")
+            }
+            ShellKind::Cmd => {
+                let joined = vars.iter().map(|var| format!("%{var}%")).collect::<Vec<_>>().join("|");
+                format!("echo {joined}>\"{p}\"")
+            }
+            _ => {
+                let joined = vars.iter().map(|var| format!("${var}")).collect::<Vec<_>>().join("|");
+                format!("printf '%s' \"{joined}\" > '{p}'")
+            }
+        }
+    }
+
+    fn notification_read_marker(path: &std::path::Path) -> Option<String> {
+        std::fs::read_to_string(path).ok().map(|text| text.trim().to_string())
+    }
+
+    #[tokio::test]
+    async fn notification_hook_fires_at_run_start_with_type_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("notification-run-start.txt");
+        let mut config = test_config(None);
+        config.hooks.notification = vec![notification_hook(
+            "notify",
+            &notification_marker_command(&marker, &["NOTIFICATION_TYPE", "NOTIFICATION_TEXT"]),
+        )];
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            config,
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            dir.path().to_path_buf(),
+            Vec::new(),
+        );
+        let notifier = Arc::new(SubagentNotifier::new(true, 1000));
+        notifier.push(notice("sa_1", "worker", 1, "fresh result"));
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        engine.run("real user prompt", "msg-1").await.unwrap();
+
+        let written = notification_read_marker(&marker).expect("notification hook must run");
+        assert!(written.starts_with("background_notice|"), "{written}");
+        assert!(written.contains("worker"), "{written}");
+        assert!(written.contains("fresh result"), "{written}");
+        assert!(request_contains_text_like(&provider.requests()[0], "real user prompt"));
+    }
+
+    fn request_contains_text_like(request: &LlmRequest, needle: &str) -> bool {
+        request
+            .messages
+            .iter()
+            .any(|message| message_text(message).contains(needle))
+    }
+
+    #[tokio::test]
+    async fn notification_hook_fires_at_turn_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("notification-boundary.txt");
+        let mut config = test_config(None);
+        config.hooks.notification = vec![notification_hook(
+            "notify",
+            &notification_marker_command(&marker, &["NOTIFICATION_TYPE", "NOTIFICATION_TEXT"]),
+        )];
+        let provider = SequenceProvider::new(vec![
+            Step::ToolUse {
+                id: "call_probe",
+                name: "NoticeProbe",
+            },
+            Step::Text("final answer"),
+        ]);
+        let notifier = Arc::new(SubagentNotifier::new(true, 1000));
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(NoticeProbeTool {
+            notifier: Arc::clone(&notifier),
+            notice: Mutex::new(Some(notice("sa_boundary", "mid-worker", 1, "mid-run result"))),
+            background: Mutex::new(None),
+        }));
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider,
+            config,
+            registry,
+            Arc::new(NullOutput),
+            dir.path().to_path_buf(),
+            Vec::new(),
+        );
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        engine.run("run it", "msg-boundary").await.unwrap();
+
+        let written = notification_read_marker(&marker).expect("boundary notification hook must run");
+        assert!(written.starts_with("background_notice|"), "{written}");
+        assert!(written.contains("mid-worker"), "{written}");
+        assert!(written.contains("mid-run result"), "{written}");
+    }
+
+    #[tokio::test]
+    async fn notification_hook_not_fired_without_pending_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("notification-none.txt");
+        let mut config = test_config(None);
+        config.hooks.notification = vec![notification_hook(
+            "notify",
+            &notification_marker_command(&marker, &["NOTIFICATION_TYPE"]),
+        )];
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider,
+            config,
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            dir.path().to_path_buf(),
+            Vec::new(),
+        );
+        engine.set_subagent_notifier(Arc::new(SubagentNotifier::new(true, 1000)));
+
+        engine.run("plain prompt", "msg-none").await.unwrap();
+
+        assert!(
+            notification_read_marker(&marker).is_none(),
+            "notification hooks must not run without a pending notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_hook_failure_does_not_block_injection_and_stdout_is_not_injected() {
+        use aion_config::shell::{ShellKind, default_shell};
+
+        let dir = tempfile::tempdir().unwrap();
+        let echo = match default_shell().kind {
+            ShellKind::PowerShell => "Write-Output 'notification-stdout-leak'".to_string(),
+            ShellKind::Cmd => "echo notification-stdout-leak".to_string(),
+            _ => "printf 'notification-stdout-leak\\n'".to_string(),
+        };
+        let mut config = test_config(None);
+        config.hooks.notification = vec![notification_hook("fails", "exit 1"), notification_hook("noisy", &echo)];
+        let provider = SequenceProvider::new(vec![Step::Text("ok")]);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            provider.clone(),
+            config,
+            ToolRegistry::new(),
+            Arc::new(NullOutput),
+            dir.path().to_path_buf(),
+            Vec::new(),
+        );
+        let notifier = Arc::new(SubagentNotifier::new(true, 1000));
+        notifier.push(notice("sa_2", "worker-2", 1, "kept result"));
+        engine.set_subagent_notifier(Arc::clone(&notifier));
+
+        let result = engine
+            .run("real prompt", "msg-fail")
+            .await
+            .expect("notice injection continues");
+        assert_eq!(result.text, "ok");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        let text = message_text(&requests[0].messages[0]);
+        assert!(text.contains("kept result"), "notice must still be injected: {text}");
+        assert!(text.contains("real prompt"), "{text}");
+        assert!(
+            !text.contains("notification-stdout-leak"),
+            "notification hook stdout must not be injected: {text}"
+        );
+        assert_eq!(notifier.pending_len(), 0);
     }
 }
 

@@ -17,6 +17,9 @@ use aion_types::tool::ToolResult;
 use aion_tools::CancelWait;
 use aion_tools::ask_user_question::{ASK_USER_QUESTION_TOOL_NAME, validate_questions};
 use aion_tools::registry::ToolRegistry;
+use aion_tools::task_board::{TASK_CREATE_TOOL_NAME, TASK_UPDATE_TOOL_NAME};
+
+use crate::engine::log_hook_outcome;
 
 /// The combined output of a tool execution batch: protocol content blocks
 /// paired with per-call context modifiers (None for non-skill tools).
@@ -172,6 +175,7 @@ async fn confirm_call(
         return Ok(None);
     };
 
+    let category = registry.get(name).map(|t| t.category()).unwrap_or(ToolCategory::Exec);
     let force_prompt = registry
         .get(name)
         .map(|tool| tool.requires_explicit_approval())
@@ -181,16 +185,17 @@ async fn confirm_call(
         .unwrap()
         .needs_confirmation_with_policy(name, force_prompt);
     if needs_confirmation && let Some(hook_engine) = hooks {
-        let category = registry.get(name).map(|t| t.category()).unwrap_or(ToolCategory::Exec);
         let ctx = HookContext::tool(name, input).with_permission_category(&category.to_string());
         match hook_engine.run_event(HookEvent::PermissionRequest, &ctx).await {
             HookOutcome::Completed { .. } => {}
             HookOutcome::Blocked { hook, output } => {
                 let reason = format!("Blocked by hook '{hook}': {output}");
+                run_permission_denied_hooks(hooks, name, input, category, "permission_request_hook", &reason).await;
                 return Ok(Some(denied_tool_result(id, &reason)));
             }
             HookOutcome::Failed { hook, error, .. } => {
                 let reason = format!("Permission hook '{hook}' failed: {error}");
+                run_permission_denied_hooks(hooks, name, input, category, "permission_request_hook", &reason).await;
                 return Ok(Some(denied_tool_result(id, &reason)));
             }
         }
@@ -205,11 +210,14 @@ async fn confirm_call(
 
     match result {
         ConfirmResult::Approved => Ok(None),
-        ConfirmResult::Denied => Ok(Some(ContentBlock::ToolResult {
-            tool_use_id: id.clone(),
-            content: "Tool execution denied by user".to_string(),
-            is_error: true,
-        })),
+        ConfirmResult::Denied => {
+            run_permission_denied_hooks(hooks, name, input, category, "user", "Tool execution denied by user").await;
+            Ok(Some(ContentBlock::ToolResult {
+                tool_use_id: id.clone(),
+                content: "Tool execution denied by user".to_string(),
+                is_error: true,
+            }))
+        }
         ConfirmResult::Quit => Err(ExecutionControl::Quit),
     }
 }
@@ -219,6 +227,129 @@ fn denied_tool_result(tool_use_id: &str, reason: &str) -> ContentBlock {
         tool_use_id: tool_use_id.to_string(),
         content: format!("Tool denied: {reason}"),
         is_error: true,
+    }
+}
+
+/// Run `permission_denied` hooks for a rejected call. Advisory only: the
+/// denial result is already decided and cannot be changed by hook output.
+async fn run_permission_denied_hooks(
+    hooks: Option<&HookEngine>,
+    tool_name: &str,
+    input: &serde_json::Value,
+    category: ToolCategory,
+    source: &str,
+    reason: &str,
+) {
+    let Some(hook_engine) = hooks else {
+        return;
+    };
+    if !hook_engine.has_event_hooks(HookEvent::PermissionDenied) {
+        return;
+    }
+    let ctx = HookContext::permission_denied(tool_name, input, &category.to_string(), source, reason);
+    let outcome = hook_engine.run_event(HookEvent::PermissionDenied, &ctx).await;
+    log_hook_outcome(HookEvent::PermissionDenied, outcome);
+}
+
+/// Fields parsed best-effort from a solo task-board summary line:
+/// `<Verb> <id> | <status> | owner=<owner> | blocked_by=[...] | blocked=<bool> | <subject>`.
+struct ParsedTaskSummary {
+    id: String,
+    status: String,
+    owner: String,
+    blocked_by: String,
+    blocked: String,
+    subject: String,
+}
+
+fn parse_task_summary_line(content: &str, verb: &str) -> Option<ParsedTaskSummary> {
+    let line = content.lines().next()?.trim();
+    let rest = line.strip_prefix(verb)?.strip_prefix(' ')?;
+    let mut head = rest.splitn(3, " | ");
+    let id = head.next()?.trim().to_string();
+    let status = head.next()?.trim().to_string();
+    let tail = head.next()?;
+    let mut tail_parts = tail.splitn(3, " | ");
+    let owner = tail_parts.next()?.strip_prefix("owner=")?.to_string();
+    let raw_blocked_by = tail_parts
+        .next()?
+        .strip_prefix("blocked_by=[")?
+        .strip_suffix(']')?
+        .to_string();
+    // The summary line renders an empty dependency list as `-`.
+    let blocked_by = if raw_blocked_by == "-" {
+        String::new()
+    } else {
+        raw_blocked_by
+    };
+    let blocked_and_subject = tail_parts.next()?;
+    let (blocked_part, subject) = blocked_and_subject.split_once(" | ")?;
+    let blocked = blocked_part.strip_prefix("blocked=")?.to_string();
+    Some(ParsedTaskSummary {
+        id,
+        status,
+        owner,
+        blocked_by,
+        blocked,
+        subject: subject.to_string(),
+    })
+}
+
+/// Run `task_created` / `task_completed` hooks after a successful solo
+/// task-board tool call. Advisory only; parsing is best-effort and never
+/// changes the tool result.
+async fn run_task_hooks(hook_engine: &HookEngine, tool_name: &str, input: &serde_json::Value, content: &str) {
+    match tool_name {
+        TASK_CREATE_TOOL_NAME => {
+            if !hook_engine.has_event_hooks(HookEvent::TaskCreated) {
+                return;
+            }
+            let Some(parsed) = parse_task_summary_line(content, "Created") else {
+                tracing::debug!(
+                    target: "aion_agent",
+                    tool = tool_name,
+                    "skipping task_created hook: unrecognized task summary line"
+                );
+                return;
+            };
+            let ctx = HookContext::task_created(
+                &parsed.id,
+                &parsed.status,
+                &parsed.subject,
+                &parsed.owner,
+                parsed.blocked == "true",
+                &parsed.blocked_by,
+                None,
+            );
+            let outcome = hook_engine.run_event(HookEvent::TaskCreated, &ctx).await;
+            log_hook_outcome(HookEvent::TaskCreated, outcome);
+        }
+        TASK_UPDATE_TOOL_NAME => {
+            if !hook_engine.has_event_hooks(HookEvent::TaskCompleted) {
+                return;
+            }
+            if input.get("status").and_then(|value| value.as_str()) != Some("completed") {
+                return;
+            }
+            let Some(parsed) = parse_task_summary_line(content, "Updated") else {
+                tracing::debug!(
+                    target: "aion_agent",
+                    tool = tool_name,
+                    "skipping task_completed hook: unrecognized task summary line"
+                );
+                return;
+            };
+            let task_id = input
+                .get("task_id")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(parsed.id.as_str());
+            let ctx = HookContext::task_completed(task_id, &parsed.status, &parsed.subject, &parsed.owner, None);
+            let outcome = hook_engine.run_event(HookEvent::TaskCompleted, &ctx).await;
+            log_hook_outcome(HookEvent::TaskCompleted, outcome);
+        }
+        _ => {}
     }
 }
 
@@ -252,6 +383,16 @@ async fn execute_single_with_cancel(
     if let Some(hook_engine) = hooks
         && let Err(e) = hook_engine.run_pre_tool_use(name, input).await
     {
+        let category = registry.get(name).map(|t| t.category()).unwrap_or(ToolCategory::Exec);
+        run_permission_denied_hooks(
+            Some(hook_engine),
+            name,
+            input,
+            category,
+            "pre_tool_use_hook",
+            &e.to_string(),
+        )
+        .await;
         return (
             ContentBlock::ToolResult {
                 tool_use_id: id.clone(),
@@ -339,6 +480,9 @@ async fn execute_single_with_cancel(
                     follow_up_blocks.push(ContentBlock::Text { text: injected });
                 }
             }
+            // Domain task-board events run after the generic post_tool_use
+            // hook. They are advisory; the tool result is already final.
+            run_task_hooks(hook_engine, name, input, &result.content).await;
         }
     }
 
@@ -501,6 +645,15 @@ pub(crate) async fn execute_tool_calls_with_approval_cancel(
                     }
                 };
                 if let Some(reason) = denied_reason {
+                    run_permission_denied_hooks(
+                        hooks.as_deref(),
+                        name,
+                        input,
+                        category,
+                        "permission_request_hook",
+                        &reason,
+                    )
+                    .await;
                     if writer
                         .emit(&ProtocolEvent::ToolCancelled {
                             msg_id: msg_id.to_string(),
@@ -570,6 +723,7 @@ pub(crate) async fn execute_tool_calls_with_approval_cancel(
             match approval {
                 Ok(ToolApprovalResult::Approved) => { /* continue to execute */ }
                 Ok(ToolApprovalResult::Denied { reason }) => {
+                    run_permission_denied_hooks(hooks.as_deref(), name, input, category, "approval", &reason).await;
                     let _ = writer.emit(&ProtocolEvent::ToolCancelled {
                         msg_id: msg_id.to_string(),
                         call_id: id.clone(),

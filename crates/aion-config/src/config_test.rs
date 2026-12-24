@@ -1192,6 +1192,77 @@ enabled = false
     }
 
     #[test]
+    fn project_new_six_event_hooks_respect_trust() {
+        let new_event_config = |prefix: &str| crate::hooks::HooksConfig {
+            post_compact: vec![hook_def(&format!("{prefix}-post-compact"))],
+            permission_denied: vec![hook_def(&format!("{prefix}-permission-denied"))],
+            notification: vec![hook_def(&format!("{prefix}-notification"))],
+            task_created: vec![hook_def(&format!("{prefix}-task-created"))],
+            task_completed: vec![hook_def(&format!("{prefix}-task-completed"))],
+            stop_failure: vec![hook_def(&format!("{prefix}-stop-failure"))],
+            ..Default::default()
+        };
+
+        let user_only = merge_config_files(
+            ConfigFile {
+                hooks: new_event_config("user"),
+                ..Default::default()
+            },
+            ConfigFile {
+                hooks: new_event_config("repo"),
+                ..Default::default()
+            },
+        );
+        let names =
+            |hooks: &[crate::hooks::HookDef]| -> Vec<String> { hooks.iter().map(|hook| hook.name.clone()).collect() };
+        assert_eq!(names(&user_only.hooks.post_compact), vec!["user-post-compact"]);
+        assert_eq!(
+            names(&user_only.hooks.permission_denied),
+            vec!["user-permission-denied"]
+        );
+        assert_eq!(names(&user_only.hooks.notification), vec!["user-notification"]);
+        assert_eq!(names(&user_only.hooks.task_created), vec!["user-task-created"]);
+        assert_eq!(names(&user_only.hooks.task_completed), vec!["user-task-completed"]);
+        assert_eq!(names(&user_only.hooks.stop_failure), vec!["user-stop-failure"]);
+
+        let trusted = merge_config_files(
+            ConfigFile {
+                trust_project_hooks: true,
+                hooks: new_event_config("user"),
+                ..Default::default()
+            },
+            ConfigFile {
+                hooks: new_event_config("repo"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            names(&trusted.hooks.post_compact),
+            vec!["user-post-compact", "repo-post-compact"]
+        );
+        assert_eq!(
+            names(&trusted.hooks.permission_denied),
+            vec!["user-permission-denied", "repo-permission-denied"]
+        );
+        assert_eq!(
+            names(&trusted.hooks.notification),
+            vec!["user-notification", "repo-notification"]
+        );
+        assert_eq!(
+            names(&trusted.hooks.task_created),
+            vec!["user-task-created", "repo-task-created"]
+        );
+        assert_eq!(
+            names(&trusted.hooks.task_completed),
+            vec!["user-task-completed", "repo-task-completed"]
+        );
+        assert_eq!(
+            names(&trusted.hooks.stop_failure),
+            vec!["user-stop-failure", "repo-stop-failure"]
+        );
+    }
+
+    #[test]
     fn project_auto_approve_is_ignored() {
         let project = ConfigFile {
             tools: ToolsConfig {

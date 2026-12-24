@@ -166,6 +166,14 @@ pub fn to_hook_defs(config: &SkillHooksConfig, skill_name: &str) -> HooksConfig 
         permission_request: build_defs(&config.permission_request, skill_name, "permission_request", true),
         turn_end: Vec::new(),
         session_end: Vec::new(),
+        // New lifecycle events are config-only; skill frontmatter does not
+        // declare them yet.
+        post_compact: Vec::new(),
+        permission_denied: Vec::new(),
+        notification: Vec::new(),
+        task_created: Vec::new(),
+        task_completed: Vec::new(),
+        stop_failure: Vec::new(),
     }
 }
 

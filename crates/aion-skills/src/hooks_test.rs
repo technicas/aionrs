@@ -532,4 +532,104 @@ mod tests {
         });
         assert!(parse_skill_hooks(Some(&raw), "mcp-skill", SkillSource::Mcp).is_none());
     }
+
+    #[derive(Default)]
+    struct WarnCapture {
+        events: std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>,
+    }
+
+    #[derive(Default)]
+    struct CaptureFields {
+        fields: std::collections::HashMap<String, String>,
+    }
+
+    impl tracing::field::Visit for CaptureFields {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.fields.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.fields.insert(
+                field.name().to_string(),
+                format!("{value:?}").trim_matches('"').to_string(),
+            );
+        }
+    }
+
+    impl tracing::Subscriber for WarnCapture {
+        fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = CaptureFields::default();
+            event.record(&mut collector);
+            self.events.lock().unwrap().push(collector.fields);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn new_lifecycle_events_are_ignored_and_warned_in_skill_frontmatter() {
+        let raw = json!({
+            "PostCompact": [{"hooks": [{"type": "command", "command": "echo pc"}]}],
+            "PermissionDenied": [{"hooks": [{"type": "command", "command": "echo pd"}]}],
+            "Notification": [{"hooks": [{"type": "command", "command": "echo nt"}]}],
+            "TaskCreated": [{"hooks": [{"type": "command", "command": "echo tc"}]}],
+            "TaskCompleted": [{"hooks": [{"type": "command", "command": "echo td"}]}],
+            "StopFailure": [{"hooks": [{"type": "command", "command": "echo sf"}]}],
+        });
+        let capture = std::sync::Arc::new(WarnCapture::default());
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let parsed = parse_skill_hooks(Some(&raw), "skill", SkillSource::User);
+        drop(guard);
+        assert!(
+            parsed.is_none(),
+            "new lifecycle events are not exposed to skill frontmatter"
+        );
+        let events = capture.events.lock().unwrap();
+        let warned: Vec<&str> = events
+            .iter()
+            .filter_map(|fields| fields.get("event").map(String::as_str))
+            .collect();
+        for expected in [
+            "PostCompact",
+            "PermissionDenied",
+            "Notification",
+            "TaskCreated",
+            "TaskCompleted",
+            "StopFailure",
+        ] {
+            assert!(warned.contains(&expected), "missing warn for {expected}: {warned:?}");
+        }
+
+        let mixed = json!({
+            "PostCompact": [{"hooks": [{"type": "command", "command": "echo pc"}]}],
+            "PreToolUse": [{"hooks": [{"type": "command", "command": "echo pre"}]}],
+        });
+        let config = parse_skill_hooks(Some(&mixed), "skill", SkillSource::User).expect("known event remains");
+        assert_eq!(config.pre_tool_use.len(), 1);
+        let defs = to_hook_defs(&config, "skill");
+        assert!(defs.post_compact.is_empty());
+        assert!(defs.permission_denied.is_empty());
+        assert!(defs.notification.is_empty());
+        assert!(defs.task_created.is_empty());
+        assert!(defs.task_completed.is_empty());
+        assert!(defs.stop_failure.is_empty());
+    }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::cache_diagnostics::{CacheBreakDetector, CacheDiagnostic, CacheStats};
 use crate::cancel::CancelFlag;
 use crate::commands::{CommandContext, CommandRegistry, CommandResult, SlashCommand, default_registry};
-use crate::compact::auto::{CompactError, autocompact, should_autocompact};
+use crate::compact::auto::{CompactError, autocompact, extract_compact_metadata, should_autocompact};
 use crate::compact::emergency::is_at_emergency_limit;
 use crate::compact::estimate::{estimate_tokens_from_tool_image, estimate_tokens_from_tool_result};
 use crate::compact::micro::{microcompact, should_microcompact};
@@ -618,8 +618,9 @@ impl AgentEngine {
     }
 
     /// Prepend pending completion notices to the first user message of a run.
-    fn inject_subagent_notices_at_run_start(&mut self, content_blocks: &mut Vec<ContentBlock>) {
+    async fn inject_subagent_notices_at_run_start(&mut self, content_blocks: &mut Vec<ContentBlock>) {
         if let Some(text) = self.drain_subagent_notice_message() {
+            self.run_notification_hooks("background_notice", &text).await;
             content_blocks.insert(0, ContentBlock::Text { text });
             info!(target: "aion_agent", "injected background task notifications at run start");
         }
@@ -628,10 +629,11 @@ impl AgentEngine {
     /// Append pending completion notices as a synthetic user message at a turn
     /// boundary so the next model call observes them without interrupting the
     /// current stream or tool round.
-    fn inject_subagent_notices_at_boundary(&mut self) {
+    async fn inject_subagent_notices_at_boundary(&mut self) {
         let Some(text) = self.drain_subagent_notice_message() else {
             return;
         };
+        self.run_notification_hooks("background_notice", &text).await;
         let blocks = vec![ContentBlock::Text { text }];
         let added_tokens = estimate_content_tokens(&blocks);
         self.push_history(Role::User, blocks);
@@ -897,7 +899,7 @@ impl AgentEngine {
                 .unwrap_or_else(|| Uuid::now_v7().to_string()),
         );
         self.apply_user_prompt_hooks(&mut content_blocks).await?;
-        self.inject_subagent_notices_at_run_start(&mut content_blocks);
+        self.inject_subagent_notices_at_run_start(&mut content_blocks).await;
         self.output.emit_stream_start(msg_id);
 
         let user_tokens = estimate_content_tokens(&content_blocks);
@@ -915,7 +917,7 @@ impl AgentEngine {
                 self.save_session();
                 return Err(AgentError::Interrupted);
             }
-            self.inject_subagent_notices_at_boundary();
+            self.inject_subagent_notices_at_boundary().await;
             if let Some(limit) = guards.turn_budget_reached() {
                 self.save_session();
                 let message = format!(
@@ -1761,6 +1763,7 @@ impl AgentEngine {
             self.run_pre_compact_hooks("auto", self.compact_state.last_input_tokens)
                 .await;
         }
+        let compact_tokens_before = self.compact_state.last_input_tokens;
 
         // 1. Microcompact (lightweight, no LLM call)
         if should_microcompact(&self.messages, &self.compact_config) {
@@ -1773,6 +1776,10 @@ impl AgentEngine {
                 self.context_state.record_microcompact();
                 self.sync_compact_watermark();
                 self.save_session();
+                let freed = result.estimated_tokens_freed as u64;
+                let after = compact_tokens_before.saturating_sub(freed);
+                self.run_post_compact_hooks("auto", "microcompact", compact_tokens_before, after, Some(freed), None)
+                    .await;
             }
         }
 
@@ -1810,15 +1817,27 @@ impl AgentEngine {
             .await
             {
                 Ok(result) => {
+                    let messages_summarized = result.messages_summarized;
+                    let before_tokens = result.pre_compact_tokens;
                     self.output.emit_info(&format!(
                         "Autocompact: summarized {} messages ({} tokens → compact)",
-                        result.messages_summarized, result.pre_compact_tokens
+                        messages_summarized, before_tokens
                     ));
                     self.messages = result.messages;
                     self.context_state.record_compact();
                     self.refresh_local_context_estimate();
                     self.save_session();
                     compacted = true;
+                    let after_tokens = self.context_state.context_usage;
+                    self.run_post_compact_hooks(
+                        "auto",
+                        "autocompact",
+                        before_tokens,
+                        after_tokens,
+                        None,
+                        Some(messages_summarized),
+                    )
+                    .await;
                 }
                 Err(CompactError::CircuitBroken { .. }) => {
                     // Already tripped; logged at circuit-breaker level
@@ -2020,6 +2039,7 @@ impl AgentEngine {
         let Some(command) = parse_command_input(input) else {
             return Ok(None);
         };
+        let compact_before_tokens = self.compact_state.last_input_tokens;
         if command.name == "compact" && self.messages.len() > 2 {
             self.run_pre_compact_hooks("manual", self.compact_state.last_input_tokens)
                 .await;
@@ -2048,6 +2068,23 @@ impl AgentEngine {
             Ok(CommandResult::ContextChanged) => {
                 self.refresh_local_context_estimate();
                 self.save_session();
+                if command.name == "compact" {
+                    let messages_summarized = self
+                        .messages
+                        .first()
+                        .and_then(extract_compact_metadata)
+                        .map(|metadata| metadata.messages_summarized);
+                    let after_tokens = self.context_state.context_usage;
+                    self.run_post_compact_hooks(
+                        "manual",
+                        "autocompact",
+                        compact_before_tokens,
+                        after_tokens,
+                        None,
+                        messages_summarized,
+                    )
+                    .await;
+                }
                 info!(
                     command = command.display_name,
                     "Slash command executed and context persisted"
@@ -2241,19 +2278,29 @@ impl AgentEngine {
         let Some(hook_engine) = &self.hooks else {
             return;
         };
-        if !hook_engine.has_event_hooks(HookEvent::TurnEnd) {
-            return;
-        }
-        let (status, turns) = match result {
-            Ok(result) => ("completed", Some(result.turns)),
-            Err(AgentError::Interrupted) => ("interrupted", None),
+        let (status, turns, stop_failure) = match result {
+            Ok(result) => ("completed", Some(result.turns), None),
+            Err(AgentError::Interrupted) => (
+                "interrupted",
+                None,
+                Some(("interrupted", AgentError::Interrupted.to_string())),
+            ),
             Err(AgentError::UserPromptBlocked { .. }) => return,
-            Err(_) => ("failed", None),
+            Err(error) => ("failed", None, Some((stop_error_kind(error), error.to_string()))),
         };
         let session_id = self.current_session.as_ref().map(|s| s.id.clone());
-        let ctx = HookContext::turn_end(status, turns, session_id.as_deref());
-        let outcome = hook_engine.run_event(HookEvent::TurnEnd, &ctx).await;
-        log_hook_outcome(HookEvent::TurnEnd, outcome);
+        if hook_engine.has_event_hooks(HookEvent::TurnEnd) {
+            let ctx = HookContext::turn_end(status, turns, session_id.as_deref());
+            let outcome = hook_engine.run_event(HookEvent::TurnEnd, &ctx).await;
+            log_hook_outcome(HookEvent::TurnEnd, outcome);
+        }
+        if let Some((error_kind, error_message)) = stop_failure
+            && hook_engine.has_event_hooks(HookEvent::StopFailure)
+        {
+            let ctx = HookContext::stop_failure(status, error_kind, &error_message, session_id.as_deref());
+            let outcome = hook_engine.run_event(HookEvent::StopFailure, &ctx).await;
+            log_hook_outcome(HookEvent::StopFailure, outcome);
+        }
     }
 
     /// Run `session_end` hooks (advisory, non-blocking) when a session exits.
@@ -2356,6 +2403,54 @@ impl AgentEngine {
         log_hook_outcome(HookEvent::PreCompact, outcome);
     }
 
+    /// Run `post_compact` hooks after a successful compaction. Advisory only:
+    /// output is logged and never injected into the compacted messages.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_post_compact_hooks(
+        &self,
+        trigger: &str,
+        strategy: &str,
+        before_tokens: u64,
+        after_tokens: u64,
+        freed_tokens: Option<u64>,
+        messages_summarized: Option<usize>,
+    ) {
+        let Some(hook_engine) = &self.hooks else {
+            return;
+        };
+        if !hook_engine.has_event_hooks(HookEvent::PostCompact) {
+            return;
+        }
+        let session_id = self.current_session.as_ref().map(|s| s.id.clone());
+        let ctx = HookContext::post_compact(
+            trigger,
+            strategy,
+            before_tokens,
+            after_tokens,
+            freed_tokens,
+            messages_summarized,
+            session_id.as_deref(),
+        );
+        let outcome = hook_engine.run_event(HookEvent::PostCompact, &ctx).await;
+        log_hook_outcome(HookEvent::PostCompact, outcome);
+    }
+
+    /// Run `notification` hooks when a pending background/sub-agent notice is
+    /// injected into this engine's conversation. Advisory only; the notice is
+    /// injected regardless of hook outcome and hook stdout is never injected.
+    async fn run_notification_hooks(&self, notification_type: &str, text: &str) {
+        let Some(hook_engine) = &self.hooks else {
+            return;
+        };
+        if !hook_engine.has_event_hooks(HookEvent::Notification) {
+            return;
+        }
+        let session_id = self.current_session.as_ref().map(|s| s.id.clone());
+        let ctx = HookContext::notification(notification_type, text, session_id.as_deref());
+        let outcome = hook_engine.run_event(HookEvent::Notification, &ctx).await;
+        log_hook_outcome(HookEvent::Notification, outcome);
+    }
+
     /// Run `user_prompt_submit` hooks before the user message enters history.
     ///
     /// A blocking hook returns [`AgentError::UserPromptBlocked`] and the turn
@@ -2412,8 +2507,22 @@ fn user_prompt_injection(messages: &[HookOutputMessage]) -> String {
     aion_config::hooks::hook_stdout_injection(messages)
 }
 
+/// Map an `AgentError` to the `STOP_ERROR_KIND` value used by `stop_failure`.
+fn stop_error_kind(error: &AgentError) -> &'static str {
+    match error {
+        AgentError::Interrupted => "interrupted",
+        AgentError::ApiError(_) => "api_error",
+        AgentError::Provider(_) => "provider_error",
+        AgentError::ContextTooLong { .. } => "context_too_long",
+        AgentError::ToolCallMalformed { .. } => "tool_call_malformed",
+        AgentError::ToolCallFailures { .. } => "tool_call_failures",
+        AgentError::UserAborted => "user_aborted",
+        AgentError::UserPromptBlocked { .. } => "other",
+    }
+}
+
 /// Log the outcome of a non-blocking lifecycle hook run without echoing payloads.
-fn log_hook_outcome(event: HookEvent, outcome: HookOutcome) {
+pub(crate) fn log_hook_outcome(event: HookEvent, outcome: HookOutcome) {
     match outcome {
         HookOutcome::Completed { messages } => {
             for message in &messages {

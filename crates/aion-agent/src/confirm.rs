@@ -4,6 +4,9 @@ use std::io::{self, BufRead, Write};
 pub struct ToolConfirmer {
     auto_approve: bool,
     allow_list: HashSet<String>,
+    /// Test-only override that short-circuits interactive prompting.
+    #[cfg(test)]
+    forced_result: Option<ConfirmResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +21,16 @@ impl ToolConfirmer {
         Self {
             auto_approve,
             allow_list: allow_list.into_iter().collect(),
+            #[cfg(test)]
+            forced_result: None,
         }
+    }
+
+    /// Test-only: make the next confirmation return `result` without reading
+    /// from stdin, so denial/quit branches can be exercised deterministically.
+    #[cfg(test)]
+    pub(crate) fn set_forced_result(&mut self, result: ConfirmResult) {
+        self.forced_result = Some(result);
     }
 
     /// Returns whether auto-approve is enabled
@@ -59,6 +71,11 @@ impl ToolConfirmer {
     ) -> ConfirmResult {
         if !force_prompt && (self.auto_approve || self.allow_list.contains(tool_name)) {
             return ConfirmResult::Approved;
+        }
+
+        #[cfg(test)]
+        if let Some(result) = self.forced_result {
+            return result;
         }
 
         eprint!(
