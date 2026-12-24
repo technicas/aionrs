@@ -160,7 +160,15 @@ pub async fn autocompact(
     let mut conv_messages = messages.to_vec();
     conv_messages.push(Message::new(Role::User, vec![ContentBlock::Text { text: prompt }]));
 
-    let formatted = match summarize_conversation(provider, model, &mut conv_messages, history_chars).await {
+    let formatted = match summarize_conversation(
+        provider,
+        model,
+        &mut conv_messages,
+        history_chars,
+        PtlTruncation::DropOldest,
+    )
+    .await
+    {
         Ok(formatted) => formatted,
         Err(error) => {
             state.record_failure();
@@ -219,7 +227,14 @@ pub(crate) async fn autocompact_with_notes(
         }],
     ));
 
-    let formatted = summarize_conversation(provider, model, &mut conv_messages, history_chars).await?;
+    let formatted = summarize_conversation(
+        provider,
+        model,
+        &mut conv_messages,
+        history_chars,
+        PtlTruncation::KeepLeadingNotes,
+    )
+    .await?;
     state.record_success();
     Ok(build_compact_result(
         formatted,
@@ -242,6 +257,19 @@ pub(crate) fn compact_failure_reason(error: &CompactError) -> &'static str {
     }
 }
 
+/// How a prompt-too-long retry shrinks the conversation part of the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PtlTruncation {
+    /// Drop the oldest ~20% of the conversation (full-history path).
+    DropOldest,
+    /// Keep the leading session-notes message and drop the oldest ~20% of the
+    /// tail messages only, so a retried notes-path request still carries the
+    /// notes it reports as `notes_used = true`. When the tail cannot shrink
+    /// further the request gives up with `PromptTooLong`, letting the caller
+    /// fall back to the full-history path (`notes_used = false`).
+    KeepLeadingNotes,
+}
+
 /// Send the summary request, validate the reply, and retry once on a quality
 /// rejection. Does not touch [`CompactState`] counters.
 async fn summarize_conversation(
@@ -249,10 +277,11 @@ async fn summarize_conversation(
     model: &str,
     conv_messages: &mut Vec<Message>,
     history_chars: usize,
+    truncation: PtlTruncation,
 ) -> Result<String, CompactError> {
     let mut quality_retried = false;
     loop {
-        let summary_text = request_summary(provider, model, conv_messages).await?;
+        let summary_text = request_summary(provider, model, conv_messages, truncation).await?;
         if summary_text.trim().is_empty() {
             return Err(CompactError::EmptyResponse);
         }
@@ -330,6 +359,7 @@ async fn request_summary(
     provider: &dyn LlmProvider,
     model: &str,
     conv_messages: &mut Vec<Message>,
+    truncation: PtlTruncation,
 ) -> Result<String, CompactError> {
     let mut ptl_attempts = 0u32;
 
@@ -364,7 +394,21 @@ async fn request_summary(
                     })
                     .unwrap_or_else(build_compact_prompt);
                 let conversation_part = &conv_messages[..conv_messages.len() - 1];
-                match truncate_for_retry(conversation_part) {
+                let truncated = match truncation {
+                    PtlTruncation::DropOldest => truncate_for_retry(conversation_part),
+                    PtlTruncation::KeepLeadingNotes => {
+                        let Some((notes_message, tail)) = conversation_part.split_first() else {
+                            return Err(CompactError::PromptTooLong { attempts: ptl_attempts });
+                        };
+                        truncate_tail_for_retry(tail).map(|mut tail| {
+                            let mut result = Vec::with_capacity(tail.len() + 1);
+                            result.push(notes_message.clone());
+                            result.append(&mut tail);
+                            result
+                        })
+                    }
+                };
+                match truncated {
                     Some(mut truncated) => {
                         truncated.push(Message::new(Role::User, vec![ContentBlock::Text { text: prompt_text }]));
                         *conv_messages = truncated;
@@ -502,6 +546,25 @@ fn truncate_for_retry(messages: &[Message]) -> Option<Vec<Message>> {
 
     result.extend_from_slice(remaining);
     Some(result)
+}
+
+/// Truncate the oldest ~20% of the tail messages for a notes-path PTL retry.
+///
+/// The leading notes message is never part of `tail` and therefore never
+/// dropped. Returns `None` when the tail cannot be shrunk further, so the
+/// caller gives up on the notes path and falls back to full-history
+/// compaction.
+fn truncate_tail_for_retry(tail: &[Message]) -> Option<Vec<Message>> {
+    if tail.len() < 2 {
+        return None;
+    }
+
+    let drop_count = (tail.len() / 5).max(1);
+    if drop_count >= tail.len() {
+        return None;
+    }
+
+    Some(tail[drop_count..].to_vec())
 }
 
 /// Check if a message is a compact boundary marker.

@@ -64,11 +64,19 @@ impl SlashCommand for CompactCommand {
                 }
             },
             Err(reason) => {
-                tracing::info!(
-                    target: "aion_agent",
-                    reason,
-                    "autocompact session notes fallback"
-                );
+                if reason == "disabled" {
+                    tracing::debug!(
+                        target: "aion_agent",
+                        reason,
+                        "autocompact session notes fallback"
+                    );
+                } else {
+                    tracing::info!(
+                        target: "aion_agent",
+                        reason,
+                        "autocompact session notes fallback"
+                    );
+                }
                 auto::autocompact(
                     ctx.provider.as_ref(),
                     ctx.messages,

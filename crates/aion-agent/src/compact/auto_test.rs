@@ -572,6 +572,197 @@ Pending work: run targeted tests, clippy, and formatting checks before committin
         );
     }
 
+    enum ScriptedStep {
+        Reply(String),
+        PromptTooLong,
+    }
+
+    struct ScriptedPtlProvider {
+        steps: Mutex<VecDeque<ScriptedStep>>,
+        requests: Mutex<Vec<LlmRequest>>,
+    }
+
+    impl ScriptedPtlProvider {
+        fn new(steps: Vec<ScriptedStep>) -> Self {
+            Self {
+                steps: Mutex::new(steps.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<LlmRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedPtlProvider {
+        async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| ScriptedStep::Reply(format!("<summary>{GOOD_SUMMARY_BODY}</summary>")));
+            match step {
+                ScriptedStep::PromptTooLong => {
+                    Err(ProviderError::PromptTooLong("scripted prompt too long".to_string()))
+                }
+                ScriptedStep::Reply(text) => {
+                    let (tx, rx) = mpsc::channel(4);
+                    tx.send(LlmEvent::TextDelta(text)).await.unwrap();
+                    tx.send(LlmEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: TokenUsage::default(),
+                    })
+                    .await
+                    .unwrap();
+                    Ok(rx)
+                }
+            }
+        }
+    }
+
+    fn tail_messages(count: usize) -> Vec<Message> {
+        (0..count)
+            .map(|index| {
+                let role = if index % 2 == 0 { Role::User } else { Role::Assistant };
+                Message::new(
+                    role,
+                    vec![ContentBlock::Text {
+                        text: format!("TAIL_MSG_{index} recent conversation content"),
+                    }],
+                )
+            })
+            .collect()
+    }
+
+    fn request_messages_text(request: &LlmRequest) -> String {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn autocompact_with_notes_ptl_retry_preserves_notes_and_trim_tail() {
+        let provider = ScriptedPtlProvider::new(vec![
+            ScriptedStep::PromptTooLong,
+            ScriptedStep::Reply(format!("<summary>{GOOD_SUMMARY_BODY}</summary>")),
+        ]);
+        let tail = tail_messages(10);
+        let mut all_messages = vec![Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: format!("EARLY_HISTORY_MARKER {}", "early ".repeat(40)),
+            }],
+        )];
+        all_messages.extend(tail.iter().cloned());
+        let mut state = CompactState::new();
+        let result = autocompact_with_notes(
+            &provider,
+            "SESSION_NOTES_MARKER: concise notes",
+            &tail,
+            &all_messages,
+            "test-model",
+            &CompactConfig::default(),
+            &mut state,
+        )
+        .await
+        .expect("notes path should succeed after a PTL retry");
+
+        assert_eq!(state.consecutive_failures, 0);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "one PTL retry expected");
+        for request in &requests {
+            let first_text = match &request.messages[0].content[0] {
+                ContentBlock::Text { text } => text.clone(),
+                other => panic!("expected text, got {other:?}"),
+            };
+            assert!(
+                first_text.contains("SESSION_NOTES_MARKER"),
+                "notes must survive the PTL retry: {first_text}"
+            );
+            assert!(first_text.contains("Recent conversation tail:"), "{first_text}");
+        }
+        let retry_messages = &requests[1].messages;
+        assert!(
+            retry_messages.len() < requests[0].messages.len(),
+            "PTL retry must trim the tail"
+        );
+        let retry_text = request_messages_text(&requests[1]);
+        assert!(
+            retry_text.contains("TAIL_MSG_9"),
+            "newest tail message kept: {retry_text}"
+        );
+        assert!(!retry_text.contains("TAIL_MSG_0"), "oldest tail dropped: {retry_text}");
+        assert!(!retry_text.contains("TAIL_MSG_1"), "oldest tail dropped: {retry_text}");
+        assert!(!retry_text.contains("EARLY_HISTORY_MARKER"), "{retry_text}");
+        assert!(last_user_text(&requests[1]).contains("conversation so far"));
+        let boundary = extract_compact_metadata(&result.messages[0]).expect("metadata");
+        assert!(boundary.notes_used, "notes were preserved in the successful retry");
+    }
+
+    #[tokio::test]
+    async fn autocompact_with_notes_ptl_exhausted_keeps_notes_and_returns_prompt_too_long() {
+        let provider = ScriptedPtlProvider::new(vec![
+            ScriptedStep::PromptTooLong,
+            ScriptedStep::PromptTooLong,
+            ScriptedStep::PromptTooLong,
+        ]);
+        let tail = tail_messages(2);
+        let all_messages = tail.clone();
+        let mut state = CompactState::new();
+        let err = autocompact_with_notes(
+            &provider,
+            "SESSION_NOTES_MARKER: concise notes",
+            &tail,
+            &all_messages,
+            "test-model",
+            &CompactConfig::default(),
+            &mut state,
+        )
+        .await
+        .expect_err("notes path must give up when the tail cannot shrink further");
+        assert!(
+            matches!(err, CompactError::PromptTooLong { attempts: 2 }),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            state.consecutive_failures, 0,
+            "notes-path failure must not touch the circuit breaker"
+        );
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "first retry trims the tail; the second has nothing left to trim"
+        );
+        for request in &requests {
+            let first_text = match &request.messages[0].content[0] {
+                ContentBlock::Text { text } => text.clone(),
+                other => panic!("expected text, got {other:?}"),
+            };
+            assert!(
+                first_text.contains("SESSION_NOTES_MARKER"),
+                "notes must never be dropped on the notes path: {first_text}"
+            );
+        }
+        let retry_text = request_messages_text(&requests[1]);
+        assert!(
+            retry_text.contains("TAIL_MSG_1"),
+            "newest tail message kept: {retry_text}"
+        );
+        assert!(!retry_text.contains("TAIL_MSG_0"), "oldest tail dropped: {retry_text}");
+    }
+
     #[test]
     fn compact_failure_reason_maps_every_variant() {
         assert_eq!(compact_failure_reason(&CompactError::EmptyResponse), "empty_response");

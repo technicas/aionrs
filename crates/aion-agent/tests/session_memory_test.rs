@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use aion_agent::engine::AgentEngine;
 use aion_agent::output::OutputSink;
@@ -35,6 +35,11 @@ struct RoutingProvider {
     main_turns: Mutex<VecDeque<Turn>>,
     extraction_reply: String,
     extraction_usage: TokenUsage,
+    /// When set, the side-query reply waits for this gate before streaming.
+    extraction_gate: Option<Arc<Notify>>,
+    /// When set, summary requests on the session-notes path fail with
+    /// `ProviderError::PromptTooLong`.
+    ptl_on_notes_summary: bool,
     requests: Mutex<Vec<LlmRequest>>,
 }
 
@@ -48,8 +53,20 @@ impl RoutingProvider {
                 output_tokens: 55,
                 ..Default::default()
             },
+            extraction_gate: None,
+            ptl_on_notes_summary: false,
             requests: Mutex::new(Vec::new()),
         }
+    }
+
+    fn with_extraction_gate(mut self, gate: Arc<Notify>) -> Self {
+        self.extraction_gate = Some(gate);
+        self
+    }
+
+    fn with_notes_summary_ptl(mut self) -> Self {
+        self.ptl_on_notes_summary = true;
+        self
     }
 
     fn requests(&self) -> Vec<LlmRequest> {
@@ -79,12 +96,26 @@ impl LlmProvider for RoutingProvider {
                     usage: self.extraction_usage.clone(),
                 },
             ];
+            let gate = self.extraction_gate.clone();
             tokio::spawn(async move {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 for event in events {
                     let _ = tx.send(event).await;
                 }
             });
             return Ok(rx);
+        }
+        if self.ptl_on_notes_summary
+            && request
+                .messages
+                .first()
+                .is_some_and(|message| message_text(message).contains("Session notes covering"))
+        {
+            return Err(ProviderError::PromptTooLong(
+                "scripted notes-path prompt too long".to_string(),
+            ));
         }
         let turn = self
             .main_turns
@@ -217,6 +248,18 @@ async fn wait_for_file(path: &Path) -> String {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+fn message_text(message: &aion_types::message::Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn request_text(request: &LlmRequest) -> String {
@@ -472,6 +515,217 @@ async fn autocompact_automatically_uses_fresh_notes() {
     )
     .expect("metadata");
     assert!(metadata.notes_used);
+}
+
+#[tokio::test]
+async fn compact_command_polls_extraction_finished_while_idle() {
+    let session_dir = TempDir::new().unwrap();
+    let final_answer = format!("{}FINAL_ANSWER_MARKER", "y".repeat(8_000));
+    let mut turns = eight_tool_turns();
+    turns.push(final_turn(&final_answer, 0));
+    let good_summary = "Primary request: long task with many tool calls. Key details: the transcript shows eight tool rounds, their outputs, and the final answer. Files touched: none in this test. Pending work: none; verify notes were used.";
+    turns.push(Turn::Events(vec![
+        LlmEvent::TextDelta(format!("<summary>{good_summary}</summary>")),
+        LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage {
+                input_tokens: 500,
+                output_tokens: 120,
+                ..Default::default()
+            },
+        },
+    ]));
+    let long_notes = format!(
+        "## Task\nEXTRACTED_NOTES_MARKER keep working on the long implementation task\n## Progress\n8 tool calls done; the work is progressing steadily and the remaining steps are tracked below\n## Decisions\nkeep the notes concise and accurate; preserve the marker text for verification\n## Files\nnone changed in this test run; the summary should mention the verified progress and pending work\n## Open items\nnone; the task is on track. {}",
+        "extra notes context ".repeat(8)
+    );
+    let gate = Arc::new(Notify::new());
+    let provider = Arc::new(RoutingProvider::new(turns, &long_notes).with_extraction_gate(Arc::clone(&gate)));
+    let sink = Arc::new(RecordingSink::default());
+    let mut engine = build_engine_with(provider.clone(), session_dir.path(), sink.clone(), true, |sm| {
+        sm.compact_keep_recent_tokens = 1_000;
+        sm.compact_keep_recent_max_tokens = 2_000;
+        sm.min_keep_text_messages = 1;
+    });
+
+    let result = engine
+        .run("FIRST_PROMPT_MARKER please do the long task", "msg-1")
+        .await
+        .expect("first run succeeds");
+    assert_eq!(result.text, final_answer);
+
+    let manager = SessionManager::new(session_dir.path().to_path_buf(), 5);
+    let notes_path = manager.session_memory_path("sm-sess-1");
+    assert!(
+        !notes_path.exists(),
+        "gated extraction must still be in flight when the first run returns"
+    );
+    let side_queries = provider.requests().iter().filter(|r| is_side_query(r)).count();
+    assert_eq!(side_queries, 1, "extraction scheduled during the first run");
+
+    // Let the background extraction finish while the engine is idle: its
+    // result sits uncollected in the in-flight receiver.
+    gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !notes_path.exists(),
+        "idle period does not poll, so the notes file is not written yet"
+    );
+
+    engine.run("/compact", "msg-compact").await.expect("/compact succeeds");
+
+    let requests = provider.requests();
+    let summary_request = requests
+        .iter()
+        .find(|request| request.system.contains("summarizing conversations"))
+        .expect("compact summary request");
+    let first_text = message_text(&summary_request.messages[0]);
+    assert!(first_text.contains("EXTRACTED_NOTES_MARKER"), "{first_text}");
+    assert!(first_text.contains("Recent conversation tail:"), "{first_text}");
+    let request_body = request_text(summary_request);
+    assert!(
+        !request_body.contains("FIRST_PROMPT_MARKER"),
+        "notes completed while idle must be collected before /compact: {request_body}"
+    );
+    assert!(request_body.contains("FINAL_ANSWER_MARKER"));
+
+    let infos = sink.infos.lock().unwrap();
+    assert!(
+        infos
+            .iter()
+            .any(|msg| msg.contains("Context compacted:") && msg.contains("(session notes)")),
+        "expected session-notes compaction info, got {infos:?}"
+    );
+    assert!(!notes_path.exists(), "notes file must be cleared after compaction");
+    let session = manager.load("sm-sess-1").expect("session state");
+    let ContentBlock::Text { text: boundary } = &session.messages[0].content[0] else {
+        panic!("expected boundary text");
+    };
+    let metadata: aion_types::compact::CompactMetadata = serde_json::from_str(
+        boundary
+            .strip_prefix("[Conversation compacted]\n")
+            .expect("boundary prefix"),
+    )
+    .expect("metadata json");
+    assert!(metadata.notes_used, "manual compact must record notes_used=true");
+    assert_eq!(session.messages.len(), 2);
+}
+
+#[tokio::test]
+async fn autocompact_notes_path_ptl_exhaustion_falls_back_to_full_history() {
+    let session_dir = TempDir::new().unwrap();
+    let final_answer = format!("{}FINAL_ANSWER_MARKER", "y".repeat(8_000));
+    let mut turns = eight_tool_turns();
+    turns.push(Turn::Delayed {
+        delay_ms: 80,
+        events: vec![
+            LlmEvent::TextDelta(final_answer.clone()),
+            LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: 170_000,
+                    output_tokens: 40,
+                    ..Default::default()
+                },
+            },
+        ],
+    });
+    let good_summary = "Primary request: long task with many tool calls. Key details: the transcript shows eight tool rounds, their outputs, the notes block, and the final answer. Files touched: none in this test. Pending work: none; verify notes were used.";
+    turns.push(Turn::Events(vec![
+        LlmEvent::TextDelta(format!("<summary>{good_summary}</summary>")),
+        LlmEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage {
+                input_tokens: 500,
+                output_tokens: 120,
+                ..Default::default()
+            },
+        },
+    ]));
+    turns.push(final_turn("AFTER_COMPACT", 0));
+    let long_notes = format!(
+        "## Task\nEXTRACTED_NOTES_MARKER keep working on the long implementation task\n## Progress\n8 tool calls done; the work is progressing steadily and the remaining steps are tracked below\n## Decisions\nkeep the notes concise and accurate; preserve the marker text for verification\n## Files\nnone changed in this test run; the summary should mention the verified progress and pending work\n## Open items\nnone; the task is on track. {}",
+        "extra notes context ".repeat(8)
+    );
+    let provider = Arc::new(RoutingProvider::new(turns, &long_notes).with_notes_summary_ptl());
+    let sink = Arc::new(RecordingSink::default());
+    let mut engine = build_engine_with(provider.clone(), session_dir.path(), sink.clone(), true, |sm| {
+        sm.compact_keep_recent_tokens = 1_000;
+        sm.compact_keep_recent_max_tokens = 4_000;
+        sm.min_keep_text_messages = 1;
+    });
+
+    let first = engine
+        .run("FIRST_PROMPT_MARKER please do the long task", "msg-1")
+        .await
+        .expect("first run");
+    assert_eq!(first.text, final_answer);
+    let manager = SessionManager::new(session_dir.path().to_path_buf(), 5);
+    let notes_path = manager.session_memory_path("sm-sess-1");
+    wait_for_file(&notes_path).await;
+
+    let second = engine
+        .run("SECOND_PROMPT_MARKER continue", "msg-2")
+        .await
+        .expect("second run");
+    assert_eq!(second.text, "AFTER_COMPACT");
+
+    let requests = provider.requests();
+    let summary_requests: Vec<&LlmRequest> = requests
+        .iter()
+        .filter(|request| request.system.contains("summarizing conversations"))
+        .collect();
+    let notes_requests: Vec<&LlmRequest> = summary_requests
+        .iter()
+        .copied()
+        .filter(|request| message_text(&request.messages[0]).starts_with("Session notes covering"))
+        .collect();
+    let full_requests: Vec<&LlmRequest> = summary_requests
+        .iter()
+        .copied()
+        .filter(|request| !message_text(&request.messages[0]).starts_with("Session notes covering"))
+        .collect();
+    assert!(!notes_requests.is_empty(), "notes path must be attempted first");
+    for request in &notes_requests {
+        let first_text = message_text(&request.messages[0]);
+        assert!(
+            first_text.contains("EXTRACTED_NOTES_MARKER"),
+            "notes must never be dropped during PTL retries: {first_text}"
+        );
+        assert!(first_text.contains("Recent conversation tail:"), "{first_text}");
+        assert!(
+            !request_text(request).contains("FIRST_PROMPT_MARKER"),
+            "early history must stay excluded on the notes path"
+        );
+    }
+    assert_eq!(full_requests.len(), 1, "exactly one full-history fallback request");
+    assert!(
+        request_text(full_requests[0]).contains("FIRST_PROMPT_MARKER"),
+        "fallback must send the full history"
+    );
+
+    let infos = sink.infos.lock().unwrap();
+    assert!(
+        infos
+            .iter()
+            .any(|msg| msg.contains("Autocompact: summarized") && !msg.contains("(session notes)")),
+        "expected full-history compaction info without notes suffix, got {infos:?}"
+    );
+    assert!(!notes_path.exists(), "notes file cleared after compaction");
+    let session = manager.load("sm-sess-1").expect("session state");
+    let ContentBlock::Text { text: boundary } = &session.messages[0].content[0] else {
+        panic!("boundary");
+    };
+    let metadata: aion_types::compact::CompactMetadata = serde_json::from_str(
+        boundary
+            .strip_prefix("[Conversation compacted]\n")
+            .expect("boundary prefix"),
+    )
+    .expect("metadata");
+    assert!(
+        !metadata.notes_used,
+        "full-history fallback must record notes_used=false"
+    );
 }
 
 #[tokio::test]

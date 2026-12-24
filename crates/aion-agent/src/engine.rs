@@ -2182,11 +2182,19 @@ impl AgentEngine {
                     }
                 }
                 Err(reason) => {
-                    info!(
-                        target: "aion_agent",
-                        reason,
-                        "autocompact session notes fallback"
-                    );
+                    if reason == "disabled" {
+                        debug!(
+                            target: "aion_agent",
+                            reason,
+                            "autocompact session notes fallback"
+                        );
+                    } else {
+                        info!(
+                            target: "aion_agent",
+                            reason,
+                            "autocompact session notes fallback"
+                        );
+                    }
                     autocompact(
                         provider.as_ref(),
                         &compact_messages,
@@ -2425,6 +2433,12 @@ impl AgentEngine {
         let Some(command) = parse_command_input(input) else {
             return Ok(None);
         };
+        if command.name == "compact" {
+            // Collect a session-notes extraction that finished while the
+            // engine was idle, so this manual compaction can use it before the
+            // post-compaction reset discards it.
+            self.poll_session_memory_update();
+        }
         let compact_before_tokens = self.compact_state.last_input_tokens;
         if command.name == "compact" && self.messages.len() > 2 {
             self.run_pre_compact_hooks("manual", self.compact_state.last_input_tokens)
