@@ -170,6 +170,7 @@ impl OutputSink for ProtocolSink {
                 steps_total: event.steps_total,
                 result_excerpt: event.result_excerpt.clone(),
                 error_excerpt: event.error_excerpt.clone(),
+                agent_type: event.agent_type.clone(),
             })
             .is_err()
         {

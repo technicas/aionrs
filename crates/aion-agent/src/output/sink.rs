@@ -22,6 +22,10 @@ pub struct SubagentUpdateEvent {
     pub result_excerpt: Option<String>,
     /// Plain-text error excerpt for a `failed` sub-agent (≤ 1000 chars).
     pub error_excerpt: Option<String>,
+    /// Resolved sub-agent type: `general`, `explore`, `verifier`, `fork`, or a
+    /// configured `[agents.<name>]` name. Always set by current emitters;
+    /// `None` exists only for older producers/tests.
+    pub agent_type: Option<String>,
 }
 
 /// Lightweight tool-call lifecycle step inside a background sub-agent.

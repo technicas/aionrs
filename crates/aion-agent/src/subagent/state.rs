@@ -13,6 +13,7 @@ use crate::engine::AgentResult;
 use crate::output::SubagentUpdateEvent;
 use crate::spawner::SubAgentConfig;
 
+use super::agents::AGENT_TYPE_GENERAL;
 use super::notifier::{NoticeStatus, SubagentNotice, SubagentNotifier};
 use super::steps::SubagentStepTracker;
 
@@ -223,6 +224,7 @@ impl SubagentEntry {
                 SubagentStatus::Failed => subagent_excerpt(snapshot.error.as_deref().unwrap_or("")),
                 _ => None,
             },
+            agent_type: Some(self.agent_type.clone().unwrap_or_else(|| AGENT_TYPE_GENERAL.to_owned())),
         }
     }
 

@@ -377,6 +377,7 @@ entry reaches a new state.
   "type": "subagent_update",
   "subagent_id": "sa_1a2b3c4d",
   "name": "explore",
+  "agent_type": "explore",
   "status": "running",
   "parent_call_id": "call_spawn_1",
   "description": "Summarize src/a",
@@ -391,6 +392,7 @@ entry reaches a new state.
 |-------|------|-------------|
 | `subagent_id` | string | Stable id (`sa_` + 8 hex chars) used by lifecycle tools |
 | `name` | string | Sub-agent name from `Spawn` |
+| `agent_type` | string? | Resolved sub-agent type (`general`, `explore`, `verifier`, `fork`, or a configured agent name); always set by current emitters, omitted by older emitters |
 | `status` | string | `running` \| `completed` \| `failed` \| `interrupted` \| `closed` |
 | `parent_call_id` | string? | Tool-call id of the foreground/background `Spawn` call; omitted when unavailable |
 | `description` | string? | Prompt preview (≤ 80 characters) |

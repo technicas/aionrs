@@ -39,6 +39,7 @@ fn emit_subagent_update_maps_to_protocol_event() {
         steps_total: Some(4),
         result_excerpt: Some("done result".to_string()),
         error_excerpt: None,
+        agent_type: Some("explore".to_string()),
     });
 
     let events = emitter.events.lock().unwrap();
@@ -47,6 +48,7 @@ fn emit_subagent_update_maps_to_protocol_event() {
     assert_eq!(json["type"], "subagent_update");
     assert_eq!(json["subagent_id"], "sa_1234abcd");
     assert_eq!(json["name"], "explore");
+    assert_eq!(json["agent_type"], "explore");
     assert_eq!(json["status"], "completed");
     assert_eq!(json["parent_call_id"], "call_spawn");
     assert_eq!(json["description"], "Summarize src/a");
@@ -82,6 +84,7 @@ fn emit_subagent_update_omits_absent_excerpts_and_maps_error_excerpt() {
         steps_total: None,
         result_excerpt: None,
         error_excerpt: None,
+        agent_type: None,
     });
     sink.emit_subagent_update(&SubagentUpdateEvent {
         subagent_id: "sa_failed".to_string(),
@@ -96,6 +99,7 @@ fn emit_subagent_update_omits_absent_excerpts_and_maps_error_excerpt() {
         steps_total: None,
         result_excerpt: None,
         error_excerpt: Some("boom".to_string()),
+        agent_type: None,
     });
 
     let events = emitter.events.lock().unwrap();
@@ -409,4 +413,62 @@ fn emit_info_level_default_delegates_to_emit_info() {
     OutputSink::emit_info_level(sink.as_ref(), InfoLevel::Warning, "legacy fallback");
 
     assert_eq!(sink.0.lock().unwrap().as_slice(), ["legacy fallback"]);
+}
+
+#[test]
+fn emit_subagent_update_maps_agent_type() {
+    let emitter = std::sync::Arc::new(RecordingEmitter::default());
+    let sink = ProtocolSink::with_emitter(emitter.clone());
+
+    sink.emit_subagent_update(&SubagentUpdateEvent {
+        subagent_id: "sa_type0001".to_string(),
+        name: "scout".to_string(),
+        status: SubagentStatus::Running,
+        parent_call_id: None,
+        description: None,
+        turns: None,
+        tokens_in: None,
+        tokens_out: None,
+        elapsed_ms: None,
+        steps_total: None,
+        result_excerpt: None,
+        error_excerpt: None,
+        agent_type: Some("explore".to_string()),
+    });
+
+    let events = emitter.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let json: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(json["type"], "subagent_update");
+    assert_eq!(json["agent_type"], "explore");
+}
+
+#[test]
+fn emit_subagent_update_omits_absent_agent_type() {
+    let emitter = std::sync::Arc::new(RecordingEmitter::default());
+    let sink = ProtocolSink::with_emitter(emitter.clone());
+
+    sink.emit_subagent_update(&SubagentUpdateEvent {
+        subagent_id: "sa_legacy02".to_string(),
+        name: "worker".to_string(),
+        status: SubagentStatus::Running,
+        parent_call_id: None,
+        description: None,
+        turns: None,
+        tokens_in: None,
+        tokens_out: None,
+        elapsed_ms: None,
+        steps_total: None,
+        result_excerpt: None,
+        error_excerpt: None,
+        agent_type: None,
+    });
+
+    let events = emitter.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let json: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert!(
+        json.get("agent_type").is_none(),
+        "absent agent_type must be omitted: {json}"
+    );
 }

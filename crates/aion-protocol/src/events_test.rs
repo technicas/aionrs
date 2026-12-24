@@ -260,11 +260,13 @@ mod tests {
             steps_total: Some(7),
             result_excerpt: None,
             error_excerpt: None,
+            agent_type: Some("explore".to_string()),
         };
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "subagent_update");
         assert_eq!(json["subagent_id"], "sa_deadbeef");
         assert_eq!(json["name"], "explore");
+        assert_eq!(json["agent_type"], "explore");
         assert_eq!(json["status"], "running");
         assert_eq!(json["parent_call_id"], "call_spawn");
         assert_eq!(json["description"], "Summarize src/a");
@@ -287,6 +289,7 @@ mod tests {
             steps_total: None,
             result_excerpt: None,
             error_excerpt: None,
+            agent_type: None,
         };
         let json = serde_json::to_value(&minimal).unwrap();
         assert_eq!(json["status"], "closed");
@@ -300,9 +303,57 @@ mod tests {
             "steps_total",
             "result_excerpt",
             "error_excerpt",
+            "agent_type",
         ] {
             assert!(json.get(key).is_none(), "{key} omitted when absent: {json}");
         }
+    }
+
+    #[test]
+    fn subagent_update_serializes_agent_type_when_present() {
+        let event = ProtocolEvent::SubagentUpdate {
+            subagent_id: "sa_fork0001".to_string(),
+            name: "forker".to_string(),
+            status: SubagentStatus::Running,
+            parent_call_id: Some("call_spawn_fork".to_string()),
+            description: None,
+            turns: None,
+            tokens_in: None,
+            tokens_out: None,
+            elapsed_ms: None,
+            steps_total: None,
+            result_excerpt: None,
+            error_excerpt: None,
+            agent_type: Some("fork".to_string()),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "subagent_update");
+        assert_eq!(json["agent_type"], "fork");
+    }
+
+    #[test]
+    fn subagent_update_omits_agent_type_when_none() {
+        let event = ProtocolEvent::SubagentUpdate {
+            subagent_id: "sa_legacy01".to_string(),
+            name: "worker".to_string(),
+            status: SubagentStatus::Running,
+            parent_call_id: None,
+            description: None,
+            turns: None,
+            tokens_in: None,
+            tokens_out: None,
+            elapsed_ms: None,
+            steps_total: None,
+            result_excerpt: None,
+            error_excerpt: None,
+            agent_type: None,
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert!(
+            json.get("agent_type").is_none(),
+            "absent agent_type must be omitted, not null: {json}"
+        );
+        assert!(!json.as_object().unwrap().values().any(serde_json::Value::is_null));
     }
 
     #[test]
@@ -390,6 +441,7 @@ mod tests {
             steps_total: Some(47),
             result_excerpt: None,
             error_excerpt: None,
+            agent_type: None,
         };
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["steps_total"], 47);
@@ -407,6 +459,7 @@ mod tests {
             steps_total: None,
             result_excerpt: None,
             error_excerpt: None,
+            agent_type: None,
         };
         let json = serde_json::to_value(&without).unwrap();
         assert!(
@@ -434,6 +487,7 @@ mod tests {
             steps_total: Some(2),
             result_excerpt: Some("Final plain-text summary".to_string()),
             error_excerpt: None,
+            agent_type: None,
         };
         let json = serde_json::to_value(&completed).unwrap();
         assert_eq!(json["result_excerpt"], "Final plain-text summary");
@@ -456,6 +510,7 @@ mod tests {
             steps_total: None,
             result_excerpt: None,
             error_excerpt: Some("provider failed".to_string()),
+            agent_type: None,
         };
         let json = serde_json::to_value(&failed).unwrap();
         assert_eq!(json["error_excerpt"], "provider failed");
@@ -474,6 +529,7 @@ mod tests {
             steps_total: None,
             result_excerpt: None,
             error_excerpt: None,
+            agent_type: None,
         };
         let json = serde_json::to_value(&running).unwrap();
         assert!(json.get("result_excerpt").is_none(), "{json}");

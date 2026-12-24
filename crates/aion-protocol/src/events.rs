@@ -123,6 +123,11 @@ pub enum ProtocolEvent {
         /// other states and when empty.
         #[serde(skip_serializing_if = "Option::is_none")]
         error_excerpt: Option<String>,
+        /// Resolved sub-agent type (e.g. `explore`, `verifier`, `fork`,
+        /// `general`, or a configured agent name). Omitted when unavailable
+        /// (older emitters).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
     },
     /// One tool-call lifecycle step inside a background sub-agent.
     ///

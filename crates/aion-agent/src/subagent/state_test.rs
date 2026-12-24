@@ -49,6 +49,40 @@ fn make_entry() -> (Arc<SubagentEntry>, mpsc::UnboundedReceiver<SubagentCommand>
     (entry, cmd_rx)
 }
 
+fn make_typed_entry(agent_type: Option<&str>) -> (Arc<SubagentEntry>, mpsc::UnboundedReceiver<SubagentCommand>) {
+    let config = SubAgentConfig {
+        name: "worker".to_string(),
+        prompt: "line one\nline two".to_string(),
+        max_turns: 5,
+        max_tokens: 1024,
+        system_prompt: None,
+        agent_type: agent_type.map(str::to_string),
+    };
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (updates_tx, _) = watch::channel(0u64);
+    let run_seq = Arc::new(AtomicU64::new(1));
+    let tracker = Arc::new(SubagentStepTracker::new(
+        "sa_typed001".to_string(),
+        Arc::new(NullSink),
+        Arc::clone(&run_seq),
+        Duration::from_millis(250),
+    ));
+    let entry = Arc::new(SubagentEntry::new(
+        "sa_typed001".to_string(),
+        0,
+        &config,
+        agent_type.map(str::to_string),
+        Some("call_typed".to_string()),
+        Arc::new(CancelFlag::new()),
+        cmd_tx,
+        Arc::new(updates_tx),
+        Arc::new(SubagentNotifier::new(true, 1000)),
+        run_seq,
+        tracker,
+    ));
+    (entry, cmd_rx)
+}
+
 fn result(text: &str, turns: usize) -> AgentResult {
     AgentResult {
         text: text.to_string(),
@@ -112,6 +146,49 @@ fn update_event_carries_entry_metadata_and_totals() {
     assert_eq!(event.tokens_in, Some(10));
     assert_eq!(event.tokens_out, Some(5));
     assert!(event.elapsed_ms.is_some());
+}
+
+#[test]
+fn update_event_includes_agent_type_for_typed_and_fork() {
+    for (input, expected) in [
+        (Some("explore"), "explore"),
+        (Some("fork"), "fork"),
+        (Some("custom-x"), "custom-x"),
+    ] {
+        let (entry, _rx) = make_typed_entry(input);
+        let event = entry.update_event();
+        assert_eq!(event.agent_type.as_deref(), Some(expected), "input {input:?}");
+    }
+}
+
+#[test]
+fn update_event_defaults_none_agent_type_to_general() {
+    let (entry, _rx) = make_typed_entry(None);
+    assert_eq!(entry.update_event().agent_type.as_deref(), Some("general"));
+}
+
+#[test]
+fn update_event_keeps_agent_type_across_terminal_and_resume() {
+    let (entry, _rx) = make_typed_entry(Some("fork"));
+    assert_eq!(entry.update_event().agent_type.as_deref(), Some("fork"));
+    assert!(!entry.finish_success(result("done", 1)));
+    let completed = entry.update_event();
+    assert_eq!(completed.status, SubagentStatus::Completed);
+    assert_eq!(completed.agent_type.as_deref(), Some("fork"));
+    assert!(entry.finish_closed());
+    let closed = entry.update_event();
+    assert_eq!(closed.status, SubagentStatus::Closed);
+    assert_eq!(closed.agent_type.as_deref(), Some("fork"));
+
+    let (entry, _rx) = make_typed_entry(Some("explore"));
+    entry.finish_interrupted();
+    assert_eq!(entry.update_event().agent_type.as_deref(), Some("explore"));
+    entry.prepare_resume().unwrap();
+    assert_eq!(entry.update_event().agent_type.as_deref(), Some("explore"));
+    assert!(!entry.finish_success(result("resumed", 1)));
+    let resumed = entry.update_event();
+    assert_eq!(resumed.status, SubagentStatus::Completed);
+    assert_eq!(resumed.agent_type.as_deref(), Some("explore"));
 }
 
 #[test]
