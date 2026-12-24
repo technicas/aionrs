@@ -97,8 +97,11 @@ test-acceptance-compact:
 lint:
     @just _run "{{ cargo }} clippy --workspace --all-targets -- -D warnings"
 
+# Apply machine-applicable fixes for rustc and clippy lints. A single
+# `clippy --fix` pass covers the rustc suggestions that `cargo fix` used to
+# apply in a separate pass (unused imports, unused variables, unused mut) and
+# also fixes test/bench targets via `--all-targets`.
 lint-fix:
-    @just _run "{{ cargo }} fix --allow-dirty --allow-staged"
     @just _run "{{ cargo }} clippy --fix --workspace --all-targets --allow-dirty --allow-staged -- -D warnings"
 
 fmt:
