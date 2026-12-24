@@ -6319,6 +6319,7 @@ mod fork_engine_tests {
             "BashOutput",
             "KillShell",
             "ListBackgroundTasks",
+            "Monitor",
         ] {
             let index = FORK_DENIED_TOOLS.iter().position(|n| *n == name).unwrap();
             let (content, _) = result_at(index);

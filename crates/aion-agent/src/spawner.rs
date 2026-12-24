@@ -262,6 +262,7 @@ impl AgentSpawner {
             &self.cwd,
             &self.runtime_env,
             &self.base_config.tools.write_allow_paths,
+            self.base_config.tools.exec_sleep_guard_ms,
         );
         let output: Arc<dyn OutputSink> = Arc::new(NullSink);
         let mut engine = AgentEngine::new_with_provider_and_env(
@@ -369,6 +370,7 @@ impl AgentSpawner {
             &self.cwd,
             &self.runtime_env,
             &self.base_config.tools.write_allow_paths,
+            self.base_config.tools.exec_sleep_guard_ms,
         );
         let mut engine = AgentEngine::new_with_provider_and_env(
             self.provider.clone(),
@@ -426,7 +428,8 @@ impl AgentSpawner {
         if tools.get("ExecCommand").is_some() {
             tools.insert_or_replace(Box::new(
                 ExecCommandTool::new_with_env(self.cwd.clone(), self.runtime_env.clone())
-                    .with_explicit_approval(self.base_config.tools.exec_command_requires_explicit_approval),
+                    .with_explicit_approval(self.base_config.tools.exec_command_requires_explicit_approval)
+                    .with_sleep_guard_ms(self.base_config.tools.exec_sleep_guard_ms),
             ));
         }
         // The shared SpawnTool holds the parent SubagentManager and fork slot.
@@ -506,6 +509,7 @@ impl Spawner for AgentSpawner {
             &self.cwd,
             &self.runtime_env,
             &self.base_config.tools.write_allow_paths,
+            self.base_config.tools.exec_sleep_guard_ms,
         );
         let output: Arc<dyn OutputSink> = Arc::new(NullSink);
         let mut engine = AgentEngine::new_with_provider_and_env(
@@ -584,6 +588,7 @@ fn build_tool_registry(
     cwd: &Path,
     runtime_env: &[(String, String)],
     write_allow_paths: &[PathBuf],
+    sleep_guard_ms: u64,
 ) -> ToolRegistry {
     let all_tools: Vec<(&str, Box<dyn aion_tools::Tool>)> = vec![
         ("Read", Box::new(ReadTool::new(None))),
@@ -605,7 +610,10 @@ fn build_tool_registry(
         ),
         (
             "ExecCommand",
-            Box::new(ExecCommandTool::new_with_env(cwd.to_path_buf(), runtime_env.to_vec())),
+            Box::new(
+                ExecCommandTool::new_with_env(cwd.to_path_buf(), runtime_env.to_vec())
+                    .with_sleep_guard_ms(sleep_guard_ms),
+            ),
         ),
         ("Grep", Box::new(GrepTool::new(cwd.to_path_buf()))),
         ("Glob", Box::new(GlobTool::new(cwd.to_path_buf()))),

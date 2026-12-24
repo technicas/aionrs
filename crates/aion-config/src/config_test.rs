@@ -2109,3 +2109,90 @@ mod exec_command_explicit_approval_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod exec_guard_config_tests {
+    use super::*;
+    use crate::config::ToolsConfig;
+
+    #[test]
+    fn exec_guard_defaults_are_30s_and_10s() {
+        let defaults = ToolsConfig::default();
+        assert_eq!(defaults.exec_auto_background_ms, 30_000);
+        assert_eq!(defaults.exec_sleep_guard_ms, 10_000);
+        let parsed: crate::config::ConfigFile = toml::from_str("").unwrap();
+        assert_eq!(parsed.tools.exec_auto_background_ms, 30_000);
+        assert_eq!(parsed.tools.exec_sleep_guard_ms, 10_000);
+    }
+
+    #[test]
+    fn exec_guard_config_parses_and_zero_disables() {
+        let parsed: crate::config::ConfigFile =
+            toml::from_str("[tools]\nexec_auto_background_ms = 4500\nexec_sleep_guard_ms = 0\n").unwrap();
+        assert_eq!(parsed.tools.exec_auto_background_ms, 4_500);
+        assert_eq!(parsed.tools.exec_sleep_guard_ms, 0);
+    }
+
+    #[test]
+    fn exec_guard_config_clamps_out_of_range_values() {
+        let cases = [(1u64, 1_000u64), (999, 1_000), (600_001, 600_000), (9_999_999, 600_000)];
+        for (input, expected) in cases {
+            let clamped = ToolsConfig {
+                exec_auto_background_ms: input,
+                exec_sleep_guard_ms: input,
+                ..Default::default()
+            }
+            .clamped();
+            assert_eq!(
+                clamped.exec_auto_background_ms, expected,
+                "auto background clamp for {input}"
+            );
+            assert_eq!(clamped.exec_sleep_guard_ms, expected, "sleep guard clamp for {input}");
+        }
+        let valid = ToolsConfig {
+            exec_auto_background_ms: 0,
+            exec_sleep_guard_ms: 600_000,
+            ..Default::default()
+        }
+        .clamped();
+        assert_eq!(valid.exec_auto_background_ms, 0, "0 disables");
+        assert_eq!(valid.exec_sleep_guard_ms, 600_000);
+    }
+
+    #[test]
+    fn project_exec_guard_settings_are_ignored_and_warn() {
+        let global = crate::config::ConfigFile {
+            tools: ToolsConfig {
+                exec_auto_background_ms: 12_000,
+                exec_sleep_guard_ms: 4_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let project = crate::config::ConfigFile {
+            tools: ToolsConfig {
+                exec_auto_background_ms: 1_000,
+                exec_sleep_guard_ms: 1_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = merge_config_files(global, project);
+        assert_eq!(merged.tools.exec_auto_background_ms, 12_000);
+        assert_eq!(merged.tools.exec_sleep_guard_ms, 4_000);
+
+        // Project-level defaults are indistinguishable from unset and ignored.
+        let merged = merge_config_files(
+            crate::config::ConfigFile::default(),
+            crate::config::ConfigFile {
+                tools: ToolsConfig {
+                    exec_auto_background_ms: 1_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(merged.tools.exec_auto_background_ms, 30_000);
+        assert_eq!(merged.tools.exec_sleep_guard_ms, 10_000);
+    }
+}

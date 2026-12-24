@@ -173,6 +173,56 @@ KillShell, InterruptAgent, CloseAgent)."
     }
 }
 
+/// Return guidance for long-running commands: auto-background, the sleep
+/// guard and `Monitor`. Omitted when the policy exposes none of the related
+/// tools; `Monitor` is only named when the runtime policy allows it.
+fn background_command_guidance(tool_policy: &ToolPolicy) -> String {
+    let has_exec = tool_policy.allows("ExecCommand");
+    let has_task_output = tool_policy.allows("TaskOutput");
+    let has_bash_output = tool_policy.allows("BashOutput");
+    let has_monitor = tool_policy.allows("Monitor");
+    if !(has_exec || has_task_output || has_bash_output || has_monitor) {
+        return String::new();
+    }
+    let mut lines = vec!["# Background commands".to_string()];
+    if has_exec {
+        lines.push(
+            " - Prefer ExecCommand with run_in_background=true for long-running commands (builds, tests, dev \
+servers): it returns a task ID immediately and notifies you automatically when it finishes."
+                .to_string(),
+        );
+        lines.push(
+            " - A foreground ExecCommand without an explicit timeout is moved to the background automatically \
+after a short grace period; an explicit timeout is enforced strictly and is never promoted."
+                .to_string(),
+        );
+        lines.push(
+            " - Do not wait with sleep, Start-Sleep, or `timeout /t` in the foreground: long foreground sleeps \
+are rejected with guidance. Use run_in_background=true for long work and keep only short delays in the \
+foreground."
+                .to_string(),
+        );
+    }
+    let mut waiters: Vec<&str> = Vec::new();
+    if has_task_output {
+        waiters.push("TaskOutput (task_id, wait_ms)");
+    } else if has_bash_output {
+        waiters.push("BashOutput (bash_id, wait)");
+    }
+    if has_monitor {
+        waiters.push(
+            "Monitor (task_id, until, lines, timeout_ms) to wait for a line matching a pattern or a batch of new lines",
+        );
+    }
+    if !waiters.is_empty() {
+        lines.push(format!(
+            " - Wait for background output with {}; do not poll or sleep in a loop.",
+            waiters.join(" or ")
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Return the delegation guidance section when sub-agents can be spawned.
 ///
 /// The section is omitted for policies that hide `Spawn` (for example
@@ -334,6 +384,7 @@ pub(crate) fn build_system_prompt_with_shell_and_tool_policy(
 ) -> String {
     if cache.last_tool_policy != *tool_policy {
         cache.invalidate("tool_guidance");
+        cache.invalidate("background_exec");
         cache.invalidate("task_board");
         cache.invalidate("delegation");
         cache.invalidate("verification");
@@ -385,6 +436,15 @@ pub(crate) fn build_system_prompt_with_shell_and_tool_policy(
         .entry("tool_guidance")
         .or_insert_with(|| tool_usage_guidance(tool_policy));
     parts.push(guidance.clone());
+
+    // Section: background command guidance (cached, tool-policy scoped)
+    let background_exec = cache
+        .sections
+        .entry("background_exec")
+        .or_insert_with(|| background_command_guidance(tool_policy));
+    if !background_exec.is_empty() {
+        parts.push(background_exec.clone());
+    }
 
     // Section: task board guidance (cached, tool-policy scoped)
     let task_board = cache

@@ -1013,3 +1013,154 @@ mod cancel_wait_tests {
         let _ = manager.kill(&snapshot.id).await;
     }
 }
+
+#[cfg(test)]
+mod auto_background_grace_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use aion_config::shell::resolve_shell;
+
+    fn test_shell() -> &'static str {
+        if cfg!(windows) { "cmd" } else { "sh" }
+    }
+
+    #[derive(Default)]
+    struct GraceObserver {
+        updates: Mutex<Vec<BackgroundTaskUpdate>>,
+    }
+
+    impl GraceObserver {
+        fn updates(&self) -> Vec<BackgroundTaskUpdate> {
+            self.updates.lock().unwrap().clone()
+        }
+    }
+
+    impl BackgroundTaskObserver for GraceObserver {
+        fn on_background_task_update(&self, update: &BackgroundTaskUpdate) {
+            self.updates.lock().unwrap().push(update.clone());
+        }
+    }
+
+    fn quick_cmd() -> String {
+        if cfg!(windows) {
+            "echo grace_quick".to_string()
+        } else {
+            "printf 'grace_quick\\n'".to_string()
+        }
+    }
+
+    fn long_cmd() -> String {
+        if cfg!(windows) {
+            "echo grace_early & ping -n 3 127.0.0.1 > nul".to_string()
+        } else {
+            "printf 'grace_early\\n'; sleep 2".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_with_grace_returns_exited_without_creating_a_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(GraceObserver::default());
+        let manager = BackgroundTaskManager::with_temp_dir().with_observer(observer.clone());
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+
+        let outcome = manager
+            .spawn_with_grace(
+                &quick_cmd(),
+                &shell,
+                dir.path(),
+                &HashMap::new(),
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .expect("quick command must exit within grace");
+
+        match outcome {
+            GraceOutcome::Exited {
+                exit_code,
+                stdout,
+                stderr,
+            } => {
+                assert_eq!(exit_code, Some(0));
+                assert!(String::from_utf8_lossy(&stdout).contains("grace_quick"));
+                assert!(stderr.is_empty());
+            }
+            other => panic!("expected Exited, got {other:?}"),
+        }
+        assert!(manager.list().is_empty(), "early exit must not create a task");
+        let leftover = std::fs::read_dir(manager.log_dir())
+            .map(|iter| iter.count())
+            .unwrap_or(0);
+        assert_eq!(leftover, 0, "early exit must remove the temporary task log");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            observer.updates().is_empty(),
+            "early exit must not emit terminal updates: {:?}",
+            observer.updates()
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_with_grace_promotes_and_watcher_emits_one_terminal_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(GraceObserver::default());
+        let manager = Arc::new(BackgroundTaskManager::with_temp_dir().with_observer(observer.clone()));
+        let shell = resolve_shell(Some(test_shell())).unwrap();
+
+        let outcome = manager
+            .spawn_with_grace(
+                &long_cmd(),
+                &shell,
+                dir.path(),
+                &HashMap::new(),
+                Duration::from_millis(250),
+                None,
+            )
+            .await
+            .expect("long command must promote");
+        let snapshot = match outcome {
+            GraceOutcome::Promoted(snapshot) => snapshot,
+            other => panic!("expected Promoted, got {other:?}"),
+        };
+        assert_eq!(snapshot.status, BackgroundTaskStatus::Running);
+        assert!(snapshot.id.starts_with('b'));
+        assert!(snapshot.output_path.exists());
+        let listed = manager.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, snapshot.id);
+
+        // Early output is readable from offset 0 (includes pre-promotion bytes).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut combined = String::new();
+        loop {
+            let read = manager.read(&snapshot.id, None, 0).await.unwrap();
+            combined.push_str(&read.output);
+            if combined.contains("grace_early") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "early output missing: {combined:?}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let updates = observer.updates();
+            if !updates.is_empty() {
+                assert_eq!(updates.len(), 1, "watcher must emit exactly one terminal update");
+                assert_eq!(updates[0].task_id, snapshot.id);
+                assert_eq!(updates[0].status, BackgroundTaskStatus::Completed);
+                assert_eq!(updates[0].exit_code, Some(0));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "promoted task watcher did not emit a terminal update"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}

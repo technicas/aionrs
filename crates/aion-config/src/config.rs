@@ -237,6 +237,18 @@ pub struct ToolsConfig {
     /// config.
     #[serde(default)]
     pub exec_command_requires_explicit_approval: bool,
+    /// Move a foreground `ExecCommand` without an explicit `timeout` to the
+    /// background after this many milliseconds. `0` disables auto-background
+    /// (default 30000, range 0 or 1000-600000). Only honoured from the
+    /// user-level config.
+    #[serde(default = "default_exec_auto_background_ms")]
+    pub exec_auto_background_ms: u64,
+    /// Reject a foreground `ExecCommand` whose sleep/wait duration reaches this
+    /// many milliseconds (or that contains a sleep inside a loop). `0`
+    /// disables the guard (default 10000, range 0 or 1000-600000). Only
+    /// honoured from the user-level config.
+    #[serde(default = "default_exec_sleep_guard_ms")]
+    pub exec_sleep_guard_ms: u64,
     /// Skill-level deny/allow rules. Merged by concatenation across global + project configs.
     #[serde(default)]
     pub skills: SkillsPermissionConfig,
@@ -249,9 +261,46 @@ impl Default for ToolsConfig {
             allow_list: default_allow_list(),
             write_allow_paths: Vec::new(),
             exec_command_requires_explicit_approval: false,
+            exec_auto_background_ms: default_exec_auto_background_ms(),
+            exec_sleep_guard_ms: default_exec_sleep_guard_ms(),
             skills: SkillsPermissionConfig::default(),
         }
     }
+}
+
+impl ToolsConfig {
+    /// Clamp the exec guard thresholds into `0` (disabled) or `1000..=600000`,
+    /// logging a warning when a value had to be adjusted.
+    fn clamped(mut self) -> Self {
+        self.exec_auto_background_ms = clamp_exec_ms("exec_auto_background_ms", self.exec_auto_background_ms);
+        self.exec_sleep_guard_ms = clamp_exec_ms("exec_sleep_guard_ms", self.exec_sleep_guard_ms);
+        self
+    }
+}
+
+fn clamp_exec_ms(key: &str, value: u64) -> u64 {
+    const MIN: u64 = 1_000;
+    const MAX: u64 = 600_000;
+    if value == 0 || (MIN..=MAX).contains(&value) {
+        return value;
+    }
+    let clamped = value.clamp(MIN, MAX);
+    tracing::warn!(
+        target: "aion_config",
+        key,
+        value,
+        clamped,
+        "out-of-range exec guard threshold clamped; use 0 to disable or 1000-600000 ms"
+    );
+    clamped
+}
+
+fn default_exec_auto_background_ms() -> u64 {
+    30_000
+}
+
+fn default_exec_sleep_guard_ms() -> u64 {
+    10_000
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -452,6 +501,7 @@ impl Config {
         if cli.auto_approve {
             tools.auto_approve = true;
         }
+        let tools = tools.clamped();
 
         // Resolve prompt_caching: default true for Anthropic
         let prompt_caching = provider_config
@@ -747,6 +797,8 @@ pub(crate) fn merge_config_files(global: ConfigFile, project: ConfigFile) -> Con
     if project.tools.auto_approve
         || project.tools.allow_list != default_allow_list()
         || project.tools.exec_command_requires_explicit_approval
+        || project.tools.exec_auto_background_ms != default_exec_auto_background_ms()
+        || project.tools.exec_sleep_guard_ms != default_exec_sleep_guard_ms()
     {
         tracing::warn!(
             target: "aion_config",
@@ -758,6 +810,8 @@ pub(crate) fn merge_config_files(global: ConfigFile, project: ConfigFile) -> Con
         allow_list: global.tools.allow_list,
         write_allow_paths: global.tools.write_allow_paths,
         exec_command_requires_explicit_approval: global.tools.exec_command_requires_explicit_approval,
+        exec_auto_background_ms: global.tools.exec_auto_background_ms,
+        exec_sleep_guard_ms: global.tools.exec_sleep_guard_ms,
         // Skill-level deny/allow rules are additive and do not gate tool
         // execution on their own; project entries are concatenated as before.
         skills: SkillsPermissionConfig {
@@ -1123,6 +1177,10 @@ allow_list = ["Read", "Grep", "Glob"]
 # write_allow_paths = []
 # Require explicit per-call approval for ExecCommand even under YOLO/AutoEdit/allow_list/always
 # exec_command_requires_explicit_approval = false
+# Move a foreground ExecCommand without an explicit timeout to the background after this many ms (0 disables)
+# exec_auto_background_ms = 30000
+# Reject foreground sleep/Start-Sleep/timeout /t waits at or above this many ms (0 disables)
+# exec_sleep_guard_ms = 10000
 
 # Hooks in a project's .aionrs.toml are ignored unless this user-level config
 # sets trust_project_hooks = true. A project file cannot enable this itself.

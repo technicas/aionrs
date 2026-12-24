@@ -477,7 +477,7 @@ fn fork_restricted_message(tool_name: &str) -> String {
                  manage other sub-agents. Complete the task directly and return your result."
             )
         }
-        "TaskOutput" | "TaskStop" | "BashOutput" | "KillShell" | "ListBackgroundTasks" => {
+        "TaskOutput" | "TaskStop" | "BashOutput" | "KillShell" | "ListBackgroundTasks" | "Monitor" => {
             format!(
                 "Tool '{tool_name}' is not available to forked sub-agents; forked sub-agents cannot manage \
                  background tasks. Complete the task directly and return your result."

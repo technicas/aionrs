@@ -14,7 +14,7 @@ mod phase7_tests {
 
     #[test]
     fn tc_7_40_build_tool_registry_unrestricted_registers_all() {
-        let registry = build_tool_registry(&ToolPolicy::Unrestricted, &std::env::temp_dir(), &[], &[]);
+        let registry = build_tool_registry(&ToolPolicy::Unrestricted, &std::env::temp_dir(), &[], &[], 0);
         for name in &["Read", "Write", "Edit", "ExecCommand", "Grep", "Glob"] {
             assert!(registry.get(name).is_some(), "tool '{name}' should be registered");
         }
@@ -23,7 +23,7 @@ mod phase7_tests {
     #[test]
     fn tc_7_43_build_tool_registry_filters_to_policy() {
         let policy = ToolPolicy::allow_only(["ExecCommand", "Read"]);
-        let registry = build_tool_registry(&policy, &std::env::temp_dir(), &[], &[]);
+        let registry = build_tool_registry(&policy, &std::env::temp_dir(), &[], &[], 0);
         assert!(registry.get("ExecCommand").is_some());
         assert!(registry.get("Read").is_some());
         assert!(registry.get("Write").is_none());
@@ -111,7 +111,7 @@ mod phase7_tests {
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("escape.txt");
 
-        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[]);
+        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[], 0);
         let write = registry.get("Write").expect("Write should be registered");
         let result = write
             .execute(serde_json::json!({ "file_path": target, "content": "escaped" }))
@@ -127,7 +127,7 @@ mod phase7_tests {
         let workspace = tempfile::tempdir().unwrap();
         let target = workspace.path().join("inside.txt");
 
-        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[]);
+        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[], 0);
         let write = registry.get("Write").expect("Write should be registered");
         let result = write
             .execute(serde_json::json!({ "file_path": target, "content": "ok" }))
@@ -144,7 +144,7 @@ mod phase7_tests {
         let target = outside.path().join("escape.txt");
         std::fs::write(&target, "original").unwrap();
 
-        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[]);
+        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[], 0);
         let edit = registry.get("Edit").expect("Edit should be registered");
         let result = edit
             .execute(serde_json::json!({
@@ -165,7 +165,7 @@ mod phase7_tests {
         let target = workspace.path().join("inside.txt");
         std::fs::write(&target, "original").unwrap();
 
-        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[]);
+        let registry = build_tool_registry(&ToolPolicy::Unrestricted, workspace.path(), &[], &[], 0);
         let edit = registry.get("Edit").expect("Edit should be registered");
         let result = edit
             .execute(serde_json::json!({
@@ -684,7 +684,7 @@ mod agent_profile_tests {
     }
 
     fn tool_names(policy: &ToolPolicy) -> Vec<String> {
-        let registry = build_tool_registry(policy, &std::env::temp_dir(), &[], &[]);
+        let registry = build_tool_registry(policy, &std::env::temp_dir(), &[], &[], 0);
         let mut names = registry.tool_names();
         names.sort();
         names

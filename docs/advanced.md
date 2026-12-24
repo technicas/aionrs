@@ -63,10 +63,22 @@ Notification rules:
   notify when they reach `completed`, `failed`, or `killed`, using the same
   queue and injection boundaries. The notice carries the task id, status, exit
   code, output path, and elapsed time — never the output body; read it with
-  `BashOutput`. `BashOutput`, `KillShell`, and `ListBackgroundTasks` acknowledge
-  terminal tasks they return so the same state is not delivered twice.
-  `notify_background_tasks = false` disables background command notices while
-  keeping host `background_task_update` events intact.
+  `BashOutput` or `Monitor`. `BashOutput`, `Monitor`, `TaskOutput`, `KillShell`,
+  and `ListBackgroundTasks` acknowledge terminal tasks they return so the same
+  state is not delivered twice. `notify_background_tasks = false` disables
+  background command notices while keeping host `background_task_update`
+  events intact.
+- Background commands started without `run_in_background` are moved to the
+  background automatically when they run longer than
+  `[tools] exec_auto_background_ms` (default `30000`, `0` disables) and no
+  explicit `timeout` was given; an explicit `timeout` is enforced strictly and
+  never promoted. Sleep-class commands are never promoted. Foreground sleep
+  waits at or above `[tools] exec_sleep_guard_ms` (default `10000`, `0`
+  disables) — including sleeps inside loops or unparseable sleep durations —
+  are rejected with guidance. `Monitor` waits for background command output
+  until a substring appears on a complete line, a number of new lines arrive,
+  the task finishes, the timeout elapses, or the turn is cancelled, sharing the
+  read cursor with `BashOutput`/`TaskOutput`.
 - Background sub-agents emit lightweight `subagent_step` events
   (`running` / `done` / `error`) for tool-call lifecycles through
   `OutputSink::emit_subagent_step` (`ProtocolEvent::SubagentStep`). They carry

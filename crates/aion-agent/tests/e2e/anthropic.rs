@@ -37,6 +37,8 @@ fn anthropic_config(api_key: &str) -> Config {
             allow_list: vec![],
             write_allow_paths: vec![],
             exec_command_requires_explicit_approval: false,
+            exec_auto_background_ms: 30_000,
+            exec_sleep_guard_ms: 10_000,
             skills: aion_config::config::SkillsPermissionConfig::default(),
         },
         session: SessionConfig {

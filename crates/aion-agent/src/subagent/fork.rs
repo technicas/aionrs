@@ -41,6 +41,7 @@ pub const FORK_DENIED_TOOLS: &[&str] = &[
     "BashOutput",
     "KillShell",
     "ListBackgroundTasks",
+    "Monitor",
 ];
 
 /// Instruction prepended to the fork's first user message. Kept out of the

@@ -129,6 +129,7 @@ fn fork_denied_tools_covers_recursion_and_background() {
         "BashOutput",
         "KillShell",
         "ListBackgroundTasks",
+        "Monitor",
     ] {
         assert!(denied.contains(expected), "{expected} must be denied for forks");
         assert!(

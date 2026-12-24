@@ -925,7 +925,14 @@ mod tests {
     async fn task_tool_names_reserved_against_mcp_collisions() {
         assert_eq!(
             RESERVED_TASK_TOOL_NAMES,
-            &["TaskCreate", "TaskUpdate", "TaskList", "TaskOutput", "TaskStop"]
+            &[
+                "TaskCreate",
+                "TaskUpdate",
+                "TaskList",
+                "TaskOutput",
+                "TaskStop",
+                "Monitor"
+            ]
         );
         let bootstrap = AgentBootstrap::new(test_config(), "/tmp", Arc::new(NullSink));
         let reserved = bootstrap.reserved_mcp_names(&["Read".to_string()]);
@@ -1694,5 +1701,159 @@ mod fork_bootstrap_tests {
         assert_eq!(entry.status, SubagentStatus::Completed);
         assert_eq!(entry.result_text.as_deref(), Some("ok"));
         built.subagent_manager.close_all_and_wait().await;
+    }
+}
+
+#[cfg(test)]
+mod p1316_bootstrap_tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    use aion_providers::{LlmProvider, ProviderError};
+    use aion_types::llm::{LlmEvent, LlmRequest};
+    use aion_types::message::{ContentBlock, StopReason};
+
+    use super::tests::{dummy_provider, test_config};
+    use super::*;
+    use crate::output::null_sink::NullSink;
+
+    struct ExecProbeProvider {
+        first: AtomicBool,
+        input: serde_json::Value,
+        requests: Mutex<Vec<LlmRequest>>,
+    }
+
+    impl ExecProbeProvider {
+        fn new(input: serde_json::Value) -> Arc<Self> {
+            Arc::new(Self {
+                first: AtomicBool::new(true),
+                input,
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<LlmRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for ExecProbeProvider {
+        async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let first = self.first.swap(false, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(8);
+            if first {
+                tx.try_send(LlmEvent::ToolUse {
+                    id: "call_exec".to_string(),
+                    name: "ExecCommand".to_string(),
+                    input: self.input.clone(),
+                    extra: None,
+                })
+                .unwrap();
+                tx.try_send(LlmEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                    usage: Default::default(),
+                })
+                .unwrap();
+            } else {
+                tx.try_send(LlmEvent::TextDelta("ok".to_string())).unwrap();
+                tx.try_send(LlmEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: Default::default(),
+                })
+                .unwrap();
+            }
+            Ok(rx)
+        }
+    }
+
+    fn tool_result_texts(request: &LlmRequest) -> String {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn bootstrap_registers_monitor_and_reserves_its_name() {
+        let workspace = tempfile::tempdir().unwrap();
+        let built = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(dummy_provider())
+            .build()
+            .await
+            .expect("bootstrap");
+        let names = built.engine.tool_names();
+        assert!(
+            names.iter().any(|name| name == "Monitor"),
+            "Monitor must be registered: {names:?}"
+        );
+        assert!(RESERVED_TASK_TOOL_NAMES.contains(&"Monitor"));
+        let probe = AgentBootstrap::new(test_config(), workspace.path().to_string_lossy(), Arc::new(NullSink));
+        let reserved = probe.reserved_mcp_names(&names);
+        assert!(reserved.iter().any(|name| name == "Monitor"));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_wires_sleep_guard_threshold_to_exec_command() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.tools.auto_approve = true;
+        config.tools.exec_sleep_guard_ms = 5_000;
+        let provider = ExecProbeProvider::new(json!({
+            "cmd": "Start-Sleep -Seconds 30",
+            "shell": "powershell"
+        }));
+        let mut built = AgentBootstrap::new(config, workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(provider.clone())
+            .build()
+            .await
+            .expect("bootstrap");
+        let result = built.engine.run("go", "m-sleep-guard").await.unwrap();
+        assert_eq!(result.text, "ok");
+        let tool_text = tool_result_texts(&provider.requests()[1]);
+        assert!(
+            tool_text.contains("Command blocked by sleep guard"),
+            "configured sleep guard must be applied by bootstrap: {tool_text}"
+        );
+        assert!(tool_text.contains("limit is 5s"), "{tool_text}");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_wires_auto_background_threshold_to_exec_command() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.tools.auto_approve = true;
+        config.tools.exec_auto_background_ms = 300;
+        let input = if cfg!(windows) {
+            json!({ "cmd": "ping -n 6 127.0.0.1 > nul", "shell": "cmd" })
+        } else {
+            json!({ "cmd": "exec tail -f /dev/null" })
+        };
+        let provider = ExecProbeProvider::new(input);
+        let mut built = AgentBootstrap::new(config, workspace.path().to_string_lossy(), Arc::new(NullSink))
+            .provider(provider.clone())
+            .build()
+            .await
+            .expect("bootstrap");
+        let result = built.engine.run("go", "m-auto-bg").await.unwrap();
+        assert_eq!(result.text, "ok");
+        let tool_text = tool_result_texts(&provider.requests()[1]);
+        assert!(
+            tool_text.contains("moved to the background automatically")
+                && tool_text.contains("Command running in background with ID: b"),
+            "configured auto-background must be applied by bootstrap: {tool_text}"
+        );
+        drop(built);
     }
 }

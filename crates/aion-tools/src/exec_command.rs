@@ -12,8 +12,10 @@ use aion_protocol::events::ToolCategory;
 use aion_types::tool::{JsonSchema, ToolResult};
 
 use crate::Tool;
-use crate::background::BackgroundTaskManager;
+use crate::background::{BackgroundTaskManager, BackgroundTaskSnapshot, GraceError, GraceOutcome};
 use crate::background_tools::render_background_start;
+use crate::sleep_guard;
+use crate::tool::{CancelWait, ToolExecutionOutput};
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -25,6 +27,10 @@ pub struct ExecCommandTool {
     /// When true, `ExecCommand` (foreground and background) always requires an
     /// explicit per-call approval (see `Tool::requires_explicit_approval`).
     explicit_approval_required: bool,
+    /// Foreground auto-background threshold in milliseconds (`0` disables).
+    auto_background_ms: u64,
+    /// Foreground sleep-guard threshold in milliseconds (`0` disables).
+    sleep_guard_ms: u64,
 }
 
 impl ExecCommandTool {
@@ -34,6 +40,8 @@ impl ExecCommandTool {
             runtime_env: HashMap::new(),
             tasks: None,
             explicit_approval_required: false,
+            auto_background_ms: 0,
+            sleep_guard_ms: 0,
         }
     }
 
@@ -45,12 +53,28 @@ impl ExecCommandTool {
         self
     }
 
+    /// Move a foreground invocation without an explicit timeout to the
+    /// background after `ms` milliseconds (`0` disables).
+    pub fn with_auto_background_ms(mut self, ms: u64) -> Self {
+        self.auto_background_ms = ms;
+        self
+    }
+
+    /// Reject foreground sleep/wait commands at or above `ms` milliseconds
+    /// (`0` disables).
+    pub fn with_sleep_guard_ms(mut self, ms: u64) -> Self {
+        self.sleep_guard_ms = ms;
+        self
+    }
+
     pub fn new_with_env(cwd: PathBuf, runtime_env: Vec<(String, String)>) -> Self {
         Self {
             cwd,
             runtime_env: runtime_env.into_iter().collect(),
             tasks: None,
             explicit_approval_required: false,
+            auto_background_ms: 0,
+            sleep_guard_ms: 0,
         }
     }
 
@@ -65,82 +89,12 @@ impl ExecCommandTool {
             runtime_env: runtime_env.into_iter().collect(),
             tasks: Some(tasks),
             explicit_approval_required: false,
+            auto_background_ms: 0,
+            sleep_guard_ms: 0,
         }
     }
-}
 
-fn render_exit_result(exit_code: i32, stdout: &[u8], stderr: &[u8]) -> String {
-    let stdout = String::from_utf8_lossy(stdout);
-    let stderr = String::from_utf8_lossy(stderr);
-    format!("Exit code: {exit_code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
-}
-
-fn render_timeout_result(timeout_ms: u64, stdout: &[u8], stderr: &[u8]) -> String {
-    let stdout = String::from_utf8_lossy(stdout);
-    let stderr = String::from_utf8_lossy(stderr);
-    format!("Command timed out after {timeout_ms}ms\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
-}
-
-#[async_trait]
-impl Tool for ExecCommandTool {
-    fn name(&self) -> &str {
-        "ExecCommand"
-    }
-
-    fn description(&self) -> &str {
-        "Executes a shell command and returns its output.\n\n\
-         IMPORTANT: Do NOT use ExecCommand when a dedicated tool is available:\n\
-         - File search: use Glob (not find or ls)\n\
-         - Content search: use Grep (not grep or rg)\n\
-         - Read files: use Read (not cat, head, or tail)\n\
-         - Edit files: use Edit (not sed or awk)\n\
-         - Write files: use Write (not echo or cat with heredoc)\n\n\
-         # Instructions\n\
-         - Use absolute paths to avoid working directory confusion.\n\
-         - When issuing multiple independent commands, make parallel tool calls \
-         instead of chaining them. Use `&&` only when commands depend on each other.\n\
-         - You may specify an optional timeout in milliseconds (default 120000, max 600000).\n\
-         - Set run_in_background to true for long-running commands (dev servers, watchers, \
-         large builds): it returns a task ID immediately and ignores timeout. Use \
-         TaskOutput (task_id) to read/wait for output, TaskStop (task_id) to stop the \
-         process tree, ListBackgroundTasks to list tasks, and BashOutput/KillShell as the \
-         legacy equivalents. Background tasks notify automatically when they finish; do not \
-         poll, sleep, or refresh in a loop — call TaskOutput when you need the output body.\n\n\
-         # Git safety\n\
-         - Never force push, reset --hard, or use --no-verify unless explicitly asked.\n\
-         - Prefer creating new commits over amending existing ones."
-    }
-
-    fn input_schema(&self) -> JsonSchema {
-        json!({
-            "type": "object",
-            "properties": {
-                "cmd": {
-                    "type": "string",
-                    "description": "The command to execute"
-                },
-                "shell": {
-                    "type": "string",
-                    "description": "Optional shell override: auto, powershell, pwsh, cmd, bash, zsh, sh, or an executable path"
-                },
-                "timeout": {
-                    "type": "integer",
-                    "description": "Timeout in milliseconds (default 120000, max 600000; ignored when run_in_background is true)"
-                },
-                "run_in_background": {
-                    "type": "boolean",
-                    "description": "Run the command in the background and return a task ID immediately (default false)"
-                }
-            },
-            "required": ["cmd"]
-        })
-    }
-
-    fn is_concurrency_safe(&self, _input: &Value) -> bool {
-        false
-    }
-
-    async fn execute(&self, input: Value) -> ToolResult {
+    async fn execute_inner(&self, input: Value, cancel: Option<&dyn CancelWait>) -> ToolResult {
         let Some(command) = input["cmd"].as_str() else {
             return ToolResult {
                 content: "Missing required parameter: cmd".to_string(),
@@ -186,6 +140,14 @@ impl Tool for ExecCommandTool {
             };
         }
 
+        let analysis = sleep_guard::analyze(command, shell.kind);
+        if let Some(message) = sleep_guard_message(&analysis, self.sleep_guard_ms) {
+            return ToolResult {
+                content: message,
+                is_error: true,
+            };
+        }
+
         tracing::info!(
             cwd = %self.cwd.display(),
             shell_kind = shell.kind.name(),
@@ -193,10 +155,62 @@ impl Tool for ExecCommandTool {
             "ExecCommandTool executing"
         );
 
-        let timeout_ms = input["timeout"]
-            .as_u64()
-            .unwrap_or(DEFAULT_TIMEOUT_MS)
-            .min(MAX_TIMEOUT_MS);
+        let explicit_timeout = input["timeout"].as_u64();
+        let timeout_ms = explicit_timeout.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS);
+
+        if explicit_timeout.is_none()
+            && self.auto_background_ms > 0
+            && !analysis.has_sleep()
+            && let Some(tasks) = self.tasks.as_ref()
+            && tasks.has_capacity()
+        {
+            let grace_ms = self.auto_background_ms.min(timeout_ms);
+            match tasks
+                .spawn_with_grace(
+                    command,
+                    &shell,
+                    &self.cwd,
+                    &self.runtime_env,
+                    Duration::from_millis(grace_ms),
+                    cancel,
+                )
+                .await
+            {
+                Ok(GraceOutcome::Exited {
+                    exit_code,
+                    stdout,
+                    stderr,
+                }) => {
+                    let exit_code = exit_code.unwrap_or(-1);
+                    return ToolResult {
+                        content: render_exit_result(exit_code, &stdout, &stderr),
+                        is_error: exit_code != 0,
+                    };
+                }
+                Ok(GraceOutcome::Promoted(snapshot)) => {
+                    return ToolResult {
+                        content: render_promoted_result(&snapshot, grace_ms),
+                        is_error: false,
+                    };
+                }
+                Ok(GraceOutcome::Cancelled { .. }) => {
+                    return ToolResult {
+                        content: "Command cancelled before completion".to_string(),
+                        is_error: true,
+                    };
+                }
+                Err(GraceError::Setup(_)) => {
+                    // Log setup failed before the process started; fall back
+                    // to the legacy foreground runner so the command still runs.
+                }
+                Err(GraceError::Execution(message)) => {
+                    return ToolResult {
+                        content: message,
+                        is_error: true,
+                    };
+                }
+            }
+        }
 
         let timeout = Duration::from_millis(timeout_ms);
 
@@ -223,6 +237,148 @@ impl Tool for ExecCommandTool {
                 is_error: true,
             },
         }
+    }
+}
+
+fn format_seconds(ms: u64) -> String {
+    if ms.is_multiple_of(1000) {
+        format!("{}", ms / 1000)
+    } else {
+        let seconds = ms as f64 / 1000.0;
+        format!("{seconds:.1}")
+    }
+}
+
+/// Guidance returned when the foreground sleep guard rejects a command.
+fn sleep_guard_message(analysis: &sleep_guard::SleepAnalysis, limit_ms: u64) -> Option<String> {
+    if !analysis.exceeds(limit_ms) {
+        return None;
+    }
+    let limit = format_seconds(limit_ms);
+    let sample = analysis.samples.first().map(String::as_str).unwrap_or("sleep");
+    let detection = if analysis.unbounded {
+        format!("foreground wait (loop or dynamic duration: `{sample}`) detected")
+    } else {
+        format!(
+            "foreground wait of about {}s detected (`{sample}`)",
+            analysis.total_ms.map(format_seconds).unwrap_or_else(|| "?".to_string())
+        )
+    };
+    Some(format!(
+        "Command blocked by sleep guard: {detection}, limit is {limit}s.\n\
+         Do not block the turn with sleep. Instead:\n\
+         - start long-running work with run_in_background=true and rely on the completion notice or TaskOutput (task_id, wait_ms=...);\n\
+         - wait for a pattern in a background task with Monitor (task_id, until=\"...\");\n\
+         - keep short delays under {limit}s when truly needed.\n\
+         If the delay belongs to a longer background script, run that script with run_in_background=true."
+    ))
+}
+
+fn render_promoted_result(snapshot: &BackgroundTaskSnapshot, grace_ms: u64) -> String {
+    format!(
+        "Command still running after {grace_ms}ms; moved to the background automatically (foreground auto-background).\n\
+         Command running in background with ID: {}\n\
+         Status: {}\n\
+         Output file: {}\n\
+         Use TaskOutput (task_id=\"{}\", wait_ms) to read or wait for output, TaskStop (task_id=\"{}\") to stop it, \
+         or Monitor (task_id=\"{}\", until=\"...\") to wait for a pattern. The task notifies you automatically when it finishes.",
+        snapshot.id,
+        snapshot.status.as_str(),
+        snapshot.output_path.display(),
+        snapshot.id,
+        snapshot.id,
+        snapshot.id
+    )
+}
+
+fn render_exit_result(exit_code: i32, stdout: &[u8], stderr: &[u8]) -> String {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    format!("Exit code: {exit_code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+}
+
+fn render_timeout_result(timeout_ms: u64, stdout: &[u8], stderr: &[u8]) -> String {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    format!("Command timed out after {timeout_ms}ms\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+}
+
+#[async_trait]
+impl Tool for ExecCommandTool {
+    fn name(&self) -> &str {
+        "ExecCommand"
+    }
+
+    fn description(&self) -> &str {
+        "Executes a shell command and returns its output.\n\n\
+         IMPORTANT: Do NOT use ExecCommand when a dedicated tool is available:\n\
+         - File search: use Glob (not find or ls)\n\
+         - Content search: use Grep (not grep or rg)\n\
+         - Read files: use Read (not cat, head, or tail)\n\
+         - Edit files: use Edit (not sed or awk)\n\
+         - Write files: use Write (not echo or cat with heredoc)\n\n\
+         # Instructions\n\
+         - Use absolute paths to avoid working directory confusion.\n\
+         - When issuing multiple independent commands, make parallel tool calls \
+         instead of chaining them. Use `&&` only when commands depend on each other.\n\
+         - You may specify an optional timeout in milliseconds (default 120000, max 600000).\n\
+         - Set run_in_background to true for long-running commands (dev servers, watchers, \
+         large builds): it returns a task ID immediately and ignores timeout. Use \
+         TaskOutput (task_id) to read/wait for output, TaskStop (task_id) to stop the \
+         process tree, ListBackgroundTasks to list tasks, and BashOutput/KillShell as the \
+         legacy equivalents. Background tasks notify automatically when they finish; do not \
+         poll, sleep, or refresh in a loop — call TaskOutput when you need the output body.\n\
+         - Foreground commands without an explicit timeout are moved to the background \
+         automatically after a short grace period (default 30s); an explicit timeout is enforced \
+         strictly and never promoted. Do not wait with sleep/Start-Sleep/timeout /t in the \
+         foreground: long foreground sleeps are rejected with guidance. To wait for a\n\
+         pattern or a batch of lines in a background command, use Monitor (task_id, until, \
+         lines, timeout_ms).\n\n\
+         # Git safety\n\
+         - Never force push, reset --hard, or use --no-verify unless explicitly asked.\n\
+         - Prefer creating new commits over amending existing ones."
+    }
+
+    fn input_schema(&self) -> JsonSchema {
+        json!({
+            "type": "object",
+            "properties": {
+                "cmd": {
+                    "type": "string",
+                    "description": "The command to execute"
+                },
+                "shell": {
+                    "type": "string",
+                    "description": "Optional shell override: auto, powershell, pwsh, cmd, bash, zsh, sh, or an executable path"
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "Timeout in milliseconds (default 120000, max 600000; ignored when run_in_background is true)"
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": "Run the command in the background and return a task ID immediately (default false)"
+                }
+            },
+            "required": ["cmd"]
+        })
+    }
+
+    fn is_concurrency_safe(&self, _input: &Value) -> bool {
+        false
+    }
+
+    async fn execute(&self, input: Value) -> ToolResult {
+        self.execute_inner(input, None).await
+    }
+
+    async fn execute_with_call_id_and_cancel(
+        &self,
+        input: Value,
+        _call_id: &str,
+        cancel: Option<&dyn CancelWait>,
+    ) -> ToolExecutionOutput {
+        self.execute_inner(input, cancel).await.into()
     }
 
     fn category(&self) -> ToolCategory {

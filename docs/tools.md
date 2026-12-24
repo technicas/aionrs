@@ -12,6 +12,7 @@ The agent includes a core local tool suite and agent-level helpers. The LLM auto
 | **BashOutput** | Read/wait for output of a background ExecCommand task | No |
 | **KillShell** | Terminate a background ExecCommand task | No |
 | **ListBackgroundTasks** | List background tasks and their status | Yes |
+| **Monitor** | Wait for incremental output of a background ExecCommand task until a pattern, line batch, exit, or timeout | No |
 | **Grep** | Regex search file contents (via ripgrep): output modes, context, multiline, type, head_limit | Yes |
 | **Glob** | Find files by pattern matching (hidden/ignore/limit, mtime-sorted) | Yes |
 | **ViewImage** | Load a local JPEG, PNG, GIF, or WebP image for model inspection | Yes |
@@ -103,6 +104,23 @@ Execute a shell command and return the result.
   the OS temp directory; the task and its process tree are cleaned up when the
   session ends
 - Returns exit code, stdout, and stderr (foreground)
+- **Auto-background**: a foreground call without an explicit `timeout` is moved
+  to the background automatically after `[tools] exec_auto_background_ms`
+  (default 30000 ms; `0` disables). The result keeps the existing
+  `Command running in background with ID: <task-id>` line after an explanatory
+  first line, and the task then notifies on completion like a normal
+  background task. An explicit `timeout` is enforced strictly and never
+  promoted. Sleep-class commands are never promoted.
+- **Sleep guard**: foreground `sleep` / `Start-Sleep` / cmd `timeout /t` waits
+  whose total reaches `[tools] exec_sleep_guard_ms` (default 10000 ms; `0`
+  disables), loops containing a sleep, or unparseable sleep durations are
+  rejected with guidance to use `run_in_background=true`, `TaskOutput`, or
+  `Monitor`. `run_in_background=true` is never blocked. Known bypasses:
+  `ping -n` pseudo-sleeps, sleeps inside scripts or `python -c`/`node -e`,
+  and encoded shell commands are not detected.
+- Sub-agents and fork sub-agents have no background-task manager, so they
+  never auto-promote; the sleep guard still applies to their foreground
+  `ExecCommand`.
 
 ## BashOutput
 
@@ -128,6 +146,37 @@ Terminate a background task and its whole process tree.
 
 List background tasks started by `ExecCommand` with their status, exit code,
 elapsed time, command summary and output file path.
+
+## Monitor
+
+Wait for incremental output from a background command started by `ExecCommand`
+(`run_in_background: true` or auto-backgrounded).
+
+- Parameters: `task_id` (required, background command id starting with `b`),
+  `until` (optional case-sensitive substring; return when a complete line
+  contains it), `lines` (optional 1–500; return after that many new complete
+  lines; default 1 when `until` is omitted), `timeout_ms` (optional 0–600000,
+  default 60000; `0` returns the current snapshot immediately)
+- Shares the task's single read cursor with `BashOutput` / `TaskOutput`:
+  output read by any of them is not returned again. When `until` matches (or
+  the line batch fills), bytes after the stop point stay unread for the next
+  call; a trailing partial line is buffered until its newline arrives.
+- Returns the usual `Task ID:` / `Status:` / `Output file:` / `Output:` block
+  plus a `[Monitor: ...]` reason line: pattern matched, line batch reached,
+  task finished, timeout, cancelled, or
+  `[Output truncated; more output remains — call Monitor again to continue]`
+  when the 50 KB per-call cap is hit.
+- Returning the task's terminal state acknowledges it and suppresses the
+  automatic completion notice (same as `TaskOutput`/`BashOutput`); returning on
+  `until`/`lines`/timeout leaves the completion notice intact. Do not poll in
+  a loop — the task still notifies you when it finishes.
+- Category `Info` (visible in Plan Mode for reading existing tasks); not
+  concurrency-safe; not deferred. Sub-agents have no task-board tools and the
+  six-tool registry does not include Monitor; fork sub-agents inherit the
+  parent tool pool but `Monitor` is rejected by the fork restriction set.
+- Errors: `sa_...` ids return a sub-agent hint (`TaskOutput`/`WaitAgent`),
+  `t...` ids point at the task board, other unknown ids are rejected, and a
+  missing task returns a not-found error with a `ListBackgroundTasks` hint.
 
 ## Grep
 

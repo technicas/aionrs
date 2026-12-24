@@ -1533,4 +1533,86 @@ mod tests {
         let allow_without_spawn = build_with_policy(&ToolPolicy::allow_only(["Read", "Grep", "Glob"]));
         assert!(!allow_without_spawn.contains("subagent_type \"fork\""));
     }
+
+    #[test]
+    fn background_command_guidance_mentions_auto_background_sleep_guard_and_monitor() {
+        let result = build_with_policy(&ToolPolicy::Unrestricted);
+        let section = result
+            .split("# Background commands")
+            .nth(1)
+            .and_then(|tail| tail.split("\n\n# ").next())
+            .expect("background command section");
+        assert!(section.contains("run_in_background=true"), "{section}");
+        assert!(section.contains("moved to the background automatically"), "{section}");
+        assert!(section.contains("explicit timeout"), "{section}");
+        assert!(section.contains("sleep"), "{section}");
+        assert!(
+            section.contains("sleep guard") || section.contains("rejected with guidance"),
+            "{section}"
+        );
+        assert!(
+            section.contains("Monitor (task_id, until, lines, timeout_ms)"),
+            "{section}"
+        );
+        assert!(section.contains("TaskOutput (task_id, wait_ms)"), "{section}");
+    }
+
+    #[test]
+    fn background_command_guidance_respects_tool_policy() {
+        let no_exec = build_with_policy(&ToolPolicy::deny(["ExecCommand"]));
+        assert!(no_exec.contains("# Background commands"));
+        assert!(!no_exec.contains("run_in_background=true"), "{no_exec}");
+        assert!(no_exec.contains("Monitor (task_id"), "{no_exec}");
+
+        let no_monitor = build_with_policy(&ToolPolicy::deny(["Monitor"]));
+        assert!(no_monitor.contains("# Background commands"));
+        assert!(!no_monitor.contains("Monitor (task_id"), "{no_monitor}");
+
+        let read_only = build_with_policy(&ToolPolicy::allow_only(["Read", "Grep", "Glob"]));
+        assert!(!read_only.contains("# Background commands"), "{read_only}");
+
+        let monitor_only = build_with_policy(&ToolPolicy::allow_only(["Monitor"]));
+        assert!(monitor_only.contains("# Background commands"), "{monitor_only}");
+        assert!(monitor_only.contains("Monitor (task_id"), "{monitor_only}");
+        assert!(
+            !monitor_only.contains("ExecCommand with run_in_background"),
+            "{monitor_only}"
+        );
+    }
+
+    #[test]
+    fn background_command_guidance_rebuilds_when_tool_policy_changes() {
+        let mut cache = SystemPromptCache::new();
+        let shell = default_shell();
+        let allow = build_system_prompt_with_shell_and_tool_policy(
+            &mut cache,
+            None,
+            "/tmp",
+            "test-model",
+            &shell,
+            &[],
+            None,
+            None,
+            false,
+            false,
+            &ToolPolicy::Unrestricted,
+            true,
+        );
+        assert!(allow.contains("Monitor (task_id"), "{allow}");
+        let denied = build_system_prompt_with_shell_and_tool_policy(
+            &mut cache,
+            None,
+            "/tmp",
+            "test-model",
+            &shell,
+            &[],
+            None,
+            None,
+            false,
+            false,
+            &ToolPolicy::deny(["Monitor"]),
+            true,
+        );
+        assert!(!denied.contains("Monitor (task_id"), "{denied}");
+    }
 }

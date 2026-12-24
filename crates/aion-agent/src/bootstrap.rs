@@ -28,6 +28,7 @@ use aion_tools::file_cache::FileStateCache;
 use aion_tools::glob::GlobTool;
 use aion_tools::grep::GrepTool;
 use aion_tools::lsp::{EditDiagnosticsProvider, LspService, LspTool};
+use aion_tools::monitor::{MONITOR_TOOL_NAME, MonitorTool};
 use aion_tools::read::ReadTool;
 use aion_tools::registry::ToolRegistry;
 use aion_tools::task_board::{
@@ -62,14 +63,16 @@ use crate::task_tools::{TASK_OUTPUT_TOOL_NAME, TASK_STOP_TOOL_NAME, TaskOutputTo
 use crate::tool_policy::ToolPolicy;
 
 /// Built-in task tool names reserved against MCP tool-name collisions: the
-/// solo task board (`TaskCreate`/`TaskUpdate`/`TaskList`) and the unified
-/// background task entries (`TaskOutput`/`TaskStop`).
+/// solo task board (`TaskCreate`/`TaskUpdate`/`TaskList`), the unified
+/// background task entries (`TaskOutput`/`TaskStop`) and the background
+/// command stream monitor (`Monitor`).
 pub const RESERVED_TASK_TOOL_NAMES: &[&str] = &[
     TASK_CREATE_TOOL_NAME,
     TASK_UPDATE_TOOL_NAME,
     TASK_LIST_TOOL_NAME,
     TASK_OUTPUT_TOOL_NAME,
     TASK_STOP_TOOL_NAME,
+    MONITOR_TOOL_NAME,
 ];
 
 /// Result of bootstrapping an agent engine with all features initialized.
@@ -476,7 +479,9 @@ impl AgentBootstrap {
                 self.runtime_env.clone(),
                 Arc::clone(&background_tasks),
             )
-            .with_explicit_approval(self.config.tools.exec_command_requires_explicit_approval),
+            .with_explicit_approval(self.config.tools.exec_command_requires_explicit_approval)
+            .with_auto_background_ms(self.config.tools.exec_auto_background_ms)
+            .with_sleep_guard_ms(self.config.tools.exec_sleep_guard_ms),
         ));
         registry.register(Box::new(GrepTool::new(workspace_path.to_path_buf())));
         registry.register(Box::new(GlobTool::new(workspace_path.to_path_buf())));
@@ -701,6 +706,7 @@ impl AgentBootstrap {
             Arc::clone(&background_tasks),
             Arc::clone(&subagent_manager),
         )));
+        registry.register(Box::new(MonitorTool::new(Arc::clone(&background_tasks))));
         registry.register(Box::new(TaskStopTool::new(background_tasks, subagent_manager)));
     }
 
