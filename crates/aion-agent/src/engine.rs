@@ -21,7 +21,9 @@ use crate::context_usage::{
     estimate_tool_definitions_tokens,
 };
 use crate::error::AgentError;
-use crate::memory_recall::{MemoryRecallContext, MemoryRecallState, query_text, recall_for_request};
+use crate::memory_recall::{
+    MemoryRecallContext, MemoryRecallState, SkipReason, log_skip, query_text, recall_for_request,
+};
 use crate::memory_tool::MEMORY_TOOL_NAME;
 use crate::orchestration::{ExecutionControl, execute_tool_calls_with_approval_cancel, execute_tool_calls_with_cancel};
 use crate::output::{InfoLevel, OutputSink, OutputSinkHookObserver};
@@ -124,6 +126,18 @@ const EMPTY_FINAL_RETRY_PROMPT: &str = "The previous response contained no visib
 /// turn with tools available lets them emit the intended tool call or answer.
 const MAX_TOKENS_REASONING_RETRY_PROMPT: &str = "The previous response hit the token limit while producing reasoning only, with no visible answer and no tool call. Continue the task now with tools available: issue the intended tool call as a proper tool call, or provide a concise visible answer. Do not put tool calls or the entire answer inside reasoning.";
 
+/// Who initiated the NEXT run. Default: `User` (host UI / IM / CLI input).
+///
+/// Hosts that inject system turns (for example team auto-continue or mailbox
+/// wake-ups) mark them `System` so per-turn side features such as memory
+/// recall can skip them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TurnOrigin {
+    #[default]
+    User,
+    System,
+}
+
 pub struct AgentEngine {
     // Provider request configuration.
     /// Shared LLM provider used to issue model requests.
@@ -151,6 +165,10 @@ pub struct AgentEngine {
     /// its conversation-layer turn id so DB rows and session messages share
     /// one anchor). Consumed by `run_inner`; when absent a fresh id is minted.
     pending_turn_id: Option<String>,
+    /// Origin of the NEXT run, supplied by the host for system-generated
+    /// turns (team auto-continue / mailbox wake-ups). Consumed once at the
+    /// public run entry points; unset defaults to [`TurnOrigin::User`].
+    pending_turn_origin: Option<TurnOrigin>,
     /// Turn id of the current (or most recently finished) run. Stamped on
     /// every message appended via `push_history`, including late
     /// `abort_current_turn` tool results.
@@ -316,6 +334,7 @@ impl AgentEngine {
             total_usage: TokenUsage::default(),
             msg_id: String::new(),
             pending_turn_id: None,
+            pending_turn_origin: None,
             current_turn_id: None,
             max_turns_per_run: config.max_turns,
             max_tool_call_malformed_turns: config
@@ -436,6 +455,7 @@ impl AgentEngine {
             total_usage: session.total_usage.clone(),
             msg_id: String::new(),
             pending_turn_id: None,
+            pending_turn_origin: None,
             current_turn_id: None,
             max_turns_per_run: config.max_turns,
             max_tool_call_malformed_turns: config
@@ -685,7 +705,15 @@ impl AgentEngine {
     /// Run the optional query-based memory recall side-query for this user
     /// turn and prepend the rendered `<recalled_memories>` block when one is
     /// produced. Never fails the turn and never emits output events.
-    async fn maybe_recall_memory(&mut self, query: &str, content_blocks: &mut Vec<ContentBlock>) {
+    ///
+    /// System-origin turns (host-injected auto-continue / mailbox wake-ups)
+    /// skip recall entirely: no side-query, no call-budget, shown-set or
+    /// cooldown consumption.
+    async fn maybe_recall_memory(&mut self, query: &str, content_blocks: &mut Vec<ContentBlock>, origin: TurnOrigin) {
+        if origin != TurnOrigin::User {
+            log_skip(SkipReason::NonUserOrigin);
+            return;
+        }
         let provider = Arc::clone(&self.provider);
         let cancel = self.cancel_flag.clone();
         let Some(block) = recall_for_request(
@@ -928,6 +956,8 @@ impl AgentEngine {
     /// `ContentBlock::Text` and no markers are parsed. Slash commands are
     /// intercepted before any LLM call.
     pub async fn run(&mut self, user_input: &str, msg_id: &str) -> Result<AgentResult, AgentError> {
+        // Consume the pending origin before any early return (slash commands).
+        let turn_origin = self.pending_turn_origin.take().unwrap_or_default();
         // Slash command interception — before any LLM call.
         if let Some(result) = self.handle_command(user_input).await? {
             return Ok(result);
@@ -935,7 +965,7 @@ impl AgentEngine {
         let blocks = vec![ContentBlock::Text {
             text: user_input.to_string(),
         }];
-        self.run_with_blocks(blocks, msg_id).await
+        self.run_with_blocks_with_origin(blocks, msg_id, turn_origin).await
     }
 
     /// Run the agent loop with structured content blocks.
@@ -948,6 +978,17 @@ impl AgentEngine {
         &mut self,
         content_blocks: Vec<ContentBlock>,
         msg_id: &str,
+    ) -> Result<AgentResult, AgentError> {
+        let turn_origin = self.pending_turn_origin.take().unwrap_or_default();
+        self.run_with_blocks_with_origin(content_blocks, msg_id, turn_origin)
+            .await
+    }
+
+    async fn run_with_blocks_with_origin(
+        &mut self,
+        content_blocks: Vec<ContentBlock>,
+        msg_id: &str,
+        turn_origin: TurnOrigin,
     ) -> Result<AgentResult, AgentError> {
         let command_input = match content_blocks.as_slice() {
             [ContentBlock::Text { text }] => Some(text.clone()),
@@ -966,7 +1007,10 @@ impl AgentEngine {
             session_id = %session_id,
             msg_id = %msg_id,
         );
-        let result = self.run_inner(content_blocks, msg_id).instrument(span).await;
+        let result = self
+            .run_inner(content_blocks, msg_id, turn_origin)
+            .instrument(span)
+            .await;
         if matches!(result, Err(AgentError::Interrupted)) {
             self.session_memory.state.cancel_in_flight();
         }
@@ -1134,6 +1178,13 @@ impl AgentEngine {
         self.pending_turn_id = turn_id;
     }
 
+    /// Mark the origin of the NEXT run. Consumed once at the public run entry
+    /// points (`run` / `run_with_blocks`) and reset afterwards; when unset the
+    /// run is treated as [`TurnOrigin::User`].
+    pub fn set_next_turn_origin(&mut self, origin: TurnOrigin) {
+        self.pending_turn_origin = Some(origin);
+    }
+
     /// Turn id of the current (or most recently finished) run.
     pub fn current_turn_id(&self) -> Option<&str> {
         self.current_turn_id.as_deref()
@@ -1151,6 +1202,7 @@ impl AgentEngine {
         &mut self,
         mut content_blocks: Vec<ContentBlock>,
         msg_id: &str,
+        turn_origin: TurnOrigin,
     ) -> Result<AgentResult, AgentError> {
         self.msg_id = msg_id.to_string();
         self.current_turn_id = Some(
@@ -1161,7 +1213,8 @@ impl AgentEngine {
         let recall_query = query_text(&content_blocks);
         self.apply_user_prompt_hooks(&mut content_blocks).await?;
         self.inject_subagent_notices_at_run_start(&mut content_blocks).await;
-        self.maybe_recall_memory(&recall_query, &mut content_blocks).await;
+        self.maybe_recall_memory(&recall_query, &mut content_blocks, turn_origin)
+            .await;
         self.output.emit_stream_start(msg_id);
 
         let user_tokens = estimate_content_tokens(&content_blocks);

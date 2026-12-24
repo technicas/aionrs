@@ -17,7 +17,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
-use aion_agent::engine::AgentEngine;
+use aion_agent::engine::{AgentEngine, TurnOrigin};
 use aion_agent::memory_tool::MemoryTool;
 use aion_agent::output::OutputSink;
 use aion_providers::{LlmProvider, ProviderError};
@@ -442,6 +442,145 @@ async fn recall_is_off_by_default() {
         .expect("user message");
     assert_eq!(last_user.content.len(), 1);
     assert!(!last_user_text(&requests[0]).contains("<recalled_memories>"));
+}
+
+#[tokio::test]
+async fn recall_is_skipped_for_system_turn_origin() {
+    let dir = memory_dir(&["feedback_x.md", "project_y.md", "project_z.md"]);
+    let provider = Arc::new(RecordingProvider::new(vec![reply_turn("Plain", 100, 10)]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut engine = build_engine(provider.clone(), dir.path(), ToolRegistry::new(), sink, true);
+
+    engine.set_next_turn_origin(TurnOrigin::System);
+    let result = engine
+        .run("Please check how our tests handle the database", "msg-1")
+        .await
+        .expect("run succeeds");
+    assert_eq!(result.text, "Plain");
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "system-origin turn must not issue a recall side-query"
+    );
+    let last_user = requests[0]
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .expect("user message");
+    assert_eq!(last_user.content.len(), 1);
+    assert!(!last_user_text(&requests[0]).contains("<recalled_memories>"));
+}
+
+#[tokio::test]
+async fn recall_runs_for_explicit_user_turn_origin() {
+    let dir = memory_dir(&["feedback_x.md", "project_y.md", "project_z.md"]);
+    let provider = Arc::new(RecordingProvider::new(vec![
+        recall_turn(&["feedback_x.md"], 1_000),
+        reply_turn("Main", 100, 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut engine = build_engine(provider.clone(), dir.path(), ToolRegistry::new(), sink, true);
+
+    engine.set_next_turn_origin(TurnOrigin::User);
+    let result = engine
+        .run("Please check how our tests handle the database", "msg-1")
+        .await
+        .expect("run succeeds");
+    assert_eq!(result.text, "Main");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2, "user-origin turn triggers recall");
+    assert!(requests[0].tools.is_empty());
+    let main_user = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .expect("main user message");
+    assert_eq!(main_user.content.len(), 2);
+    let ContentBlock::Text { text } = &main_user.content[0] else {
+        panic!("expected recalled block first");
+    };
+    assert!(text.starts_with("<recalled_memories>"), "{text}");
+}
+
+#[tokio::test]
+async fn turn_origin_is_consumed_once() {
+    let dir = memory_dir(&["feedback_x.md", "project_y.md", "project_z.md"]);
+    let provider = Arc::new(RecordingProvider::new(vec![
+        reply_turn("First", 100, 10),
+        recall_turn(&["feedback_x.md"], 1_000),
+        reply_turn("Second", 110, 11),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut engine = build_engine(provider.clone(), dir.path(), ToolRegistry::new(), sink, true);
+
+    engine.set_next_turn_origin(TurnOrigin::System);
+    let first = engine
+        .run("Please check how our tests handle the database", "msg-1")
+        .await
+        .expect("first run");
+    assert_eq!(first.text, "First");
+    assert_eq!(provider.requests().len(), 1, "system turn skipped recall");
+
+    let second = engine
+        .run("Please check how our tests handle the database again", "msg-2")
+        .await
+        .expect("second run");
+    assert_eq!(second.text, "Second");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3, "origin resets to User for the next run");
+    assert!(requests[1].tools.is_empty(), "second run starts with a recall request");
+    assert_eq!(requests[1].messages.len(), 1);
+    let second_main = &requests[2];
+    let user = second_main
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .expect("user message");
+    assert_eq!(user.content.len(), 2);
+    assert!(last_user_text(second_main).starts_with("<recalled_memories>"));
+}
+
+#[tokio::test]
+async fn turn_origin_is_cleared_on_command_turn() {
+    let dir = memory_dir(&["feedback_x.md", "project_y.md", "project_z.md"]);
+    let provider = Arc::new(RecordingProvider::new(vec![
+        recall_turn(&["feedback_x.md"], 1_000),
+        reply_turn("After help", 100, 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut engine = build_engine(provider.clone(), dir.path(), ToolRegistry::new(), sink, true);
+
+    engine.set_next_turn_origin(TurnOrigin::System);
+    engine.run("/help", "msg-cmd").await.expect("help command");
+    assert!(
+        provider.requests().is_empty(),
+        "slash command must not reach the provider"
+    );
+
+    let result = engine
+        .run("Please check how our tests handle the database", "msg-1")
+        .await
+        .expect("run succeeds");
+    assert_eq!(result.text, "After help");
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "command turn consumed the System origin; next run is User and recalls"
+    );
+    assert!(requests[0].tools.is_empty());
+    let user = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .expect("user message");
+    assert_eq!(user.content.len(), 2);
+    assert!(last_user_text(&requests[1]).starts_with("<recalled_memories>"));
 }
 
 #[tokio::test]

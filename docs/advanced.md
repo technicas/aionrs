@@ -751,6 +751,7 @@ Off by default (`[memory.recall] enabled = false`, user-level config only). When
 - Any failure (timeout, provider error, unparseable reply, whitelist miss, read error) skips injection without affecting the main turn. After an empty or invalid selection, the next 3 user turns skip the side-query.
 - The side-query is not counted in usage totals and emits no output events; only tracing logs (`memory recall completed` / `memory recall failed` / `memory recall skipped`) record counts, never memory bodies or the user request text.
 - Queries shorter than 8 characters are skipped.
+- Turns marked as non-user origin by the host (for example team auto-continue or mailbox wake-up turns delivered by AionCore) skip recall entirely: no side-query, no call-budget, shown-set or cooldown consumption. Standalone CLI and JSON-stream turns keep the default user origin.
 
 ```toml
 [memory.recall]

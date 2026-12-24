@@ -119,8 +119,9 @@ pub(crate) fn query_text(content_blocks: &[ContentBlock]) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SkipReason {
+pub(crate) enum SkipReason {
     Disabled,
+    NonUserOrigin,
     NoMemoryDir,
     NoCandidates,
     AllShown,
@@ -134,6 +135,7 @@ impl SkipReason {
     fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
+            Self::NonUserOrigin => "non_user_origin",
             Self::NoMemoryDir => "no_memory_dir",
             Self::NoCandidates => "no_candidates",
             Self::AllShown => "all_shown",
@@ -145,7 +147,7 @@ impl SkipReason {
     }
 }
 
-fn log_skip(reason: SkipReason) {
+pub(crate) fn log_skip(reason: SkipReason) {
     debug!(target: "aion_agent", reason = reason.as_str(), "memory recall skipped");
 }
 

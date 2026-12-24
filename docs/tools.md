@@ -263,7 +263,8 @@ memory directory, keeping the `MEMORY.md` index in sync.
   lightweight side-query may prepend up to `max_selected` memories as a
   `<recalled_memories>` block on the user message. Treat those as already read
   (no need to call `Memory read` again); files read here are not recalled again
-  in the same conversation. Disabled by default.
+  in the same conversation. Disabled by default. Host-marked non-user turns
+  (e.g. team auto-continue / mailbox wake-ups) are skipped.
 
 ## AskUserQuestion
 
