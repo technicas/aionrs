@@ -24,6 +24,7 @@ const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MAX_LINES: usize = 500;
 const DESCRIPTION_MAX_CHARS: usize = 80;
 const NOT_FOUND_HINT: &str = "Use ListBackgroundTasks to list active tasks";
+const TRUNCATED_HINT: &str = "\n[Output truncated; more output remains — call Monitor again to continue]";
 
 pub struct MonitorTool {
     tasks: Arc<BackgroundTaskManager>,
@@ -188,11 +189,21 @@ fn render_monitor_output(result: &MonitorOutput) -> String {
                 format_elapsed(result.elapsed_ms)
             ));
         }
-        MonitorStop::TaskFinished => content.push_str("[Monitor: task finished]"),
+        MonitorStop::TaskFinished => {
+            content.push_str("[Monitor: task finished]");
+            if result.has_more {
+                content.push_str(TRUNCATED_HINT);
+            }
+        }
         MonitorStop::TimedOut { timeout_ms: requested } => {
             content.push_str(&format!("[Monitor: timeout after {requested}ms; task still running]"));
         }
-        MonitorStop::Cancelled => content.push_str("[Monitor: cancelled]"),
+        MonitorStop::Cancelled => {
+            content.push_str("[Monitor: cancelled]");
+            if result.has_more {
+                content.push_str(TRUNCATED_HINT);
+            }
+        }
         MonitorStop::OutputLimit => {
             content.push_str("[Output truncated; more output remains — call Monitor again to continue]");
         }

@@ -329,7 +329,7 @@ impl Tool for ExecCommandTool {
          legacy equivalents. Background tasks notify automatically when they finish; do not \
          poll, sleep, or refresh in a loop — call TaskOutput when you need the output body.\n\
          - Foreground commands without an explicit timeout are moved to the background \
-         automatically after a short grace period (default 30s); an explicit timeout is enforced \
+         automatically after a configurable grace period; an explicit timeout is enforced \
          strictly and never promoted. Do not wait with sleep/Start-Sleep/timeout /t in the \
          foreground: long foreground sleeps are rejected with guidance. To wait for a\n\
          pattern or a batch of lines in a background command, use Monitor (task_id, until, \

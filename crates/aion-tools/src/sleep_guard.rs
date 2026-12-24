@@ -420,8 +420,9 @@ fn parse_positive_number(value: &str) -> Option<f64> {
 }
 
 /// Parse PowerShell `Start-Sleep` parameters: `-Seconds <n>` / `-Seconds:<n>`
-/// / `-sec*`, `-Milliseconds <n>` / `-Milliseconds:<n>` / `-milli*`, and a
-/// positional seconds value.
+/// / `-sec*`, `-Milliseconds <n>` / `-Milliseconds:<n>` / `-milli*`, their
+/// unambiguous parameter prefixes (`-s*` for seconds, `-m*` for milliseconds),
+/// and a positional seconds value.
 fn parse_start_sleep(args: &[String]) -> Result<u64, ()> {
     let mut total = 0u64;
     let mut found = false;
@@ -429,8 +430,8 @@ fn parse_start_sleep(args: &[String]) -> Result<u64, ()> {
     while index < args.len() {
         let token = &args[index];
         let lower = token.to_ascii_lowercase();
-        if lower.starts_with("-sec") || lower.starts_with("-milli") {
-            let is_millis = lower.starts_with("-milli");
+        if lower.starts_with("-m") || lower.starts_with("-s") {
+            let is_millis = lower.starts_with("-m");
             let (value, consumed_next) = if let Some((_name, inline)) = token.split_once(':') {
                 (inline.to_string(), false)
             } else if let Some(next) = args.get(index + 1) {

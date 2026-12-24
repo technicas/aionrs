@@ -9,7 +9,7 @@ use aion_config::shell::resolve_shell;
 use aion_protocol::events::{BackgroundTaskStatus, ToolCategory};
 
 use super::*;
-use crate::background::{BackgroundTaskObserver, BackgroundTaskUpdate, MAX_READ_BYTES};
+use crate::background::{BackgroundTaskObserver, BackgroundTaskSnapshot, BackgroundTaskUpdate, MAX_READ_BYTES};
 
 fn test_shell() -> &'static str {
     if cfg!(windows) { "powershell" } else { "sh" }
@@ -289,6 +289,11 @@ async fn monitor_terminal_state_returns_remaining_output_and_acknowledges() {
         result.content
     );
     assert!(
+        !result.content.contains("Output truncated"),
+        "finished read without remaining output must not hint at continuation: {}",
+        result.content
+    );
+    assert!(
         observer.acked().iter().any(|acked| acked == &id),
         "terminal return must acknowledge the task: {:?}",
         observer.acked()
@@ -300,6 +305,105 @@ async fn monitor_terminal_state_returns_remaining_output_and_acknowledges() {
             .any(|update| update.task_id == id && update.status == BackgroundTaskStatus::Completed),
         "terminal update must still be emitted: {:?}",
         observer.updates()
+    );
+}
+
+#[test]
+fn monitor_terminal_and_cancelled_render_continue_hint_only_when_more_output_remains() {
+    const HINT: &str = "[Output truncated; more output remains — call Monitor again to continue]";
+    fn rendered(stop: MonitorStop, has_more: bool) -> String {
+        render_monitor_output(&MonitorOutput {
+            snapshot: BackgroundTaskSnapshot {
+                id: "b0000001".to_string(),
+                command: "cmd".to_string(),
+                status: BackgroundTaskStatus::Completed,
+                exit_code: Some(0),
+                output_path: std::path::PathBuf::from("output.log"),
+                elapsed_ms: 10,
+            },
+            output: "tail\n".to_string(),
+            has_more,
+            stop,
+            elapsed_ms: 10,
+        })
+    }
+
+    for stop in [MonitorStop::TaskFinished, MonitorStop::Cancelled] {
+        let label = format!("{stop:?}");
+        let with_more = rendered(stop.clone(), true);
+        assert!(with_more.contains(HINT), "{label}: {with_more}");
+        assert_eq!(with_more.matches(HINT).count(), 1, "{label}: {with_more}");
+        let without_more = rendered(stop, false);
+        assert!(!without_more.contains(HINT), "{label}: {without_more}");
+    }
+}
+
+#[tokio::test]
+async fn monitor_terminal_with_remaining_output_hints_continue_and_continues_from_the_cursor() {
+    const HINT: &str = "[Output truncated; more output remains — call Monitor again to continue]";
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, _observer) = manager_with_observer();
+    let cmd = if cfg!(windows) {
+        "Write-Output ('x' * 70000)".to_string()
+    } else {
+        "head -c 70000 /dev/zero | tr '\\0' 'x'".to_string()
+    };
+    let snapshot = spawn_task(&manager, dir.path(), &cmd);
+    wait_for_file_len(&snapshot.output_path, 70_000, Duration::from_secs(10)).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while manager
+        .list()
+        .iter()
+        .any(|task| task.id == snapshot.id && task.status == BackgroundTaskStatus::Running)
+    {
+        assert!(Instant::now() < deadline, "timed out waiting for task to finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let id = snapshot.id;
+
+    let first = tool(&manager)
+        .execute(json!({"task_id": id, "timeout_ms": 0, "lines": 500}))
+        .await;
+    assert!(!first.is_error, "{}", first.content);
+    assert!(first.content.contains("[Monitor: task finished]"), "{}", first.content);
+    assert!(first.content.contains(HINT), "{}", first.content);
+    let first_body = first
+        .content
+        .split("Output:\n")
+        .nth(1)
+        .expect("output body")
+        .split("\n[Output truncated")
+        .next()
+        .expect("output body end");
+    assert_eq!(first_body.matches('x').count(), MAX_READ_BYTES, "{}", first.content);
+
+    let second = tool(&manager)
+        .execute(json!({"task_id": id, "timeout_ms": 0, "lines": 500}))
+        .await;
+    assert!(!second.is_error, "{}", second.content);
+    assert!(
+        second.content.contains("[Monitor: task finished]"),
+        "{}",
+        second.content
+    );
+    assert!(
+        !second.content.contains(HINT),
+        "last batch must not hint at continuation: {}",
+        second.content
+    );
+    let second_body = second
+        .content
+        .split("Output:\n")
+        .nth(1)
+        .expect("second output body")
+        .split("\n[Monitor:")
+        .next()
+        .expect("second output body end");
+    assert_eq!(
+        second_body.matches('x').count(),
+        70_000 - MAX_READ_BYTES,
+        "remaining output must be readable: {}",
+        second.content
     );
 }
 

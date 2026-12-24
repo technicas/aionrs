@@ -50,6 +50,22 @@ fn powershell_sleep_forms_are_detected() {
     let prefix = analyze("Start-Sleep -milli 10500", ShellKind::PowerShell);
     assert_eq!(prefix.total_ms, Some(10_500));
 
+    let short_millis = analyze("Start-Sleep -m 500", ShellKind::PowerShell);
+    assert_eq!(short_millis.total_ms, Some(500));
+    assert!(!short_millis.exceeds(10_000));
+
+    let short_millis_prefix = analyze("Start-Sleep -mi 9000", ShellKind::PowerShell);
+    assert_eq!(short_millis_prefix.total_ms, Some(9_000));
+    assert!(!short_millis_prefix.exceeds(10_000));
+
+    let long_millis = analyze("Start-Sleep -m 15000", ShellKind::PowerShell);
+    assert_eq!(long_millis.total_ms, Some(15_000));
+    assert!(long_millis.exceeds(10_000));
+
+    let short_seconds = analyze("Start-Sleep -s 30", ShellKind::PowerShell);
+    assert_eq!(short_seconds.total_ms, Some(30_000));
+    assert!(short_seconds.exceeds(10_000));
+
     let case_insensitive = analyze("start-sleep -seconds 12", ShellKind::PowerShell);
     assert_eq!(case_insensitive.total_ms, Some(12_000));
 

@@ -5,6 +5,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn description_does_not_hardcode_auto_background_grace_default() {
+        let tool = ExecCommandTool::new(std::env::temp_dir());
+        let description = tool.description();
+        assert!(description.contains("configurable grace period"), "{description}");
+        assert!(!description.contains("default 30s"), "{description}");
+    }
+
     #[tokio::test]
     async fn execute_echo_returns_stdout() {
         let tool = ExecCommandTool::new(std::env::temp_dir());
