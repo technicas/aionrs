@@ -165,7 +165,11 @@ Wait for incremental output from a background command started by `ExecCommand`
   plus a `[Monitor: ...]` reason line: pattern matched, line batch reached,
   task finished, timeout, cancelled, or
   `[Output truncated; more output remains — call Monitor again to continue]`
-  when the 50 KB per-call cap is hit.
+  when the 50 KB per-call cap is hit. When the task is finished or the wait is
+  cancelled while unread output remains (`has_more`), the same
+  `[Output truncated; more output remains — call Monitor again to continue]`
+  hint is appended after the reason line; calling Monitor again continues from
+  the shared read cursor.
 - Returning the task's terminal state acknowledges it and suppresses the
   automatic completion notice (same as `TaskOutput`/`BashOutput`); returning on
   `until`/`lines`/timeout leaves the completion notice intact. Do not poll in

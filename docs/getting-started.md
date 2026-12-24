@@ -74,6 +74,17 @@ Security-sensitive trust settings are the exception: `[tools] auto_approve`,
 are taken from the **user-level** config only. A project's `.aionrs.toml`
 cannot disable confirmations for itself.
 
+Two `[tools]` exec-guard thresholds are also read from the **user-level**
+config only (out-of-range values are clamped to `1000`–`600000` with a
+warning):
+
+- `exec_auto_background_ms` (default `30000`): a foreground `ExecCommand`
+  without an explicit `timeout` is moved to the background after this many
+  milliseconds; `0` disables auto-backgrounding.
+- `exec_sleep_guard_ms` (default `10000`): foreground `sleep` / `Start-Sleep` /
+  `timeout /t` waits at or above this many milliseconds are rejected with
+  guidance; `0` disables the sleep guard.
+
 Credentials are stored owner-only where the OS allows it: `auth.json` and the
 global `config.toml` are set to `0600` (and their directory to `0700`) on Unix.
 **Do not put an `api_key` in a project's `.aionrs.toml`** — that file is meant
