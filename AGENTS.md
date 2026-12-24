@@ -64,6 +64,15 @@ everything in your own wording. Evidence must cite this repository's
 `file:line` references and our own logs. Any violation requires rework and a
 full cleanup audit.
 
+## Design / Brief-Plan Before Changes
+
+**Design / brief-plan before any change.** Any feature, bug fix,
+optimization, test/flake fix or behavior change must have a design draft
+(`D:\AionUi\design-drafts\pXXXX\design.md`) or a brief plan section in the
+fork ledger (AionUi `docs/fork/ISSUES.md`) reviewed by the Lead before
+implementation starts. No plan → no implementation; no emergency exception.
+Pure docs/ledger/rollback edits are exempt.
+
 ## Code Standards
 
 After implementation and before staging or committing, perform a self-check
