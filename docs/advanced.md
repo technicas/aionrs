@@ -248,9 +248,12 @@ Notes:
 - `task_created` and `task_completed` fire after successful solo task-board
   tool calls (`TaskCreate` / `TaskUpdate` with `status = completed`), after
   `post_tool_use`. Fields are parsed best-effort from the task tool summary
-  line. Other statuses, failed tool calls, other tools, sub-agents (which have
-  no task-board tools), and the team task board do not trigger them. Repeated
-  `completed` updates fire `task_completed` again.
+  line. Other statuses, failed tool calls, other tools, and the team task
+  board do not trigger them. Repeated `completed` updates fire
+  `task_completed` again. Standard sub-agents use a fixed tool pool with no
+  task-board tools and do not trigger them; fork sub-agents inherit the
+  parent tool pool (including `TaskCreate` / `TaskUpdate`) and share the task
+  board, so their successful task-board calls do trigger these events.
 - `stop_failure` fires alongside `turn_end` when the run ends as `failed` or
   `interrupted`, with `STOP_ERROR_KIND` (`interrupted`, `api_error`,
   `provider_error`, `context_too_long`, `tool_call_malformed`,
