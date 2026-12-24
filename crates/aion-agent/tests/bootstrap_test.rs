@@ -25,6 +25,7 @@ fn minimal_config() -> Config {
         session: Default::default(),
         compact: Default::default(),
         memory: Default::default(),
+        session_memory: Default::default(),
         plan: Default::default(),
         subagent: Default::default(),
         agents: Default::default(),

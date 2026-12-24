@@ -265,6 +265,7 @@ pub fn test_config() -> Config {
         },
         compact: aion_config::compact::CompactConfig::default(),
         memory: Default::default(),
+        session_memory: Default::default(),
         plan: aion_config::plan::PlanConfig::default(),
         subagent: Default::default(),
         agents: Default::default(),

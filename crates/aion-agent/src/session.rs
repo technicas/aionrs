@@ -386,6 +386,12 @@ impl SessionManager {
         self.session_dir(session_id).join("state.json")
     }
 
+    /// Path of the session-notes file kept alongside `state.json` for
+    /// background session-memory extraction.
+    pub fn session_memory_path(&self, session_id: &str) -> PathBuf {
+        self.session_dir(session_id).join("session_memory.json")
+    }
+
     fn with_session_lock<T>(&self, session_id: &str, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
         let lock = session_lock(self.session_dir(session_id));
         let _guard = lock

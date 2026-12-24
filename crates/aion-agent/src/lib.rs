@@ -18,6 +18,8 @@ pub mod orchestration;
 pub mod output;
 pub mod plan;
 pub mod session;
+pub(crate) mod session_memory;
+pub(crate) mod side_query;
 pub mod skill_tool;
 pub mod spawn_tool;
 pub mod spawner;

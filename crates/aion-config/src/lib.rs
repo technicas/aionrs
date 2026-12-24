@@ -13,5 +13,6 @@ pub mod memory;
 pub mod plan;
 pub mod schema;
 mod secure_fs;
+pub mod session_memory;
 pub mod shell;
 pub mod subagent;

@@ -24,6 +24,11 @@ pub struct CompactMetadata {
     pub pre_compact_tokens: u64,
     /// Number of conversation messages that were summarized.
     pub messages_summarized: usize,
+    /// Whether the summary input used the auto-maintained session notes
+    /// instead of the full conversation history. Defaults to false so older
+    /// boundary payloads deserialize unchanged.
+    #[serde(default)]
+    pub notes_used: bool,
 }
 
 #[cfg(test)]

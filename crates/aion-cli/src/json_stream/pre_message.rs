@@ -213,6 +213,7 @@ mod tests {
             },
             compact: CompactConfig::default(),
             memory: Default::default(),
+            session_memory: Default::default(),
             plan: PlanConfig::default(),
             subagent: Default::default(),
             agents: Default::default(),

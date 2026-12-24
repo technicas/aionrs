@@ -160,16 +160,105 @@ pub async fn autocompact(
     let mut conv_messages = messages.to_vec();
     conv_messages.push(Message::new(Role::User, vec![ContentBlock::Text { text: prompt }]));
 
-    let mut quality_retried = false;
-    let formatted = loop {
-        let summary_text = request_summary(provider, model, &mut conv_messages, state).await?;
-        if summary_text.trim().is_empty() {
+    let formatted = match summarize_conversation(provider, model, &mut conv_messages, history_chars).await {
+        Ok(formatted) => formatted,
+        Err(error) => {
             state.record_failure();
+            return Err(error);
+        }
+    };
+
+    state.record_success();
+    Ok(build_compact_result(
+        formatted,
+        CompactTrigger::Auto,
+        messages_summarized,
+        pre_compact_tokens,
+        false,
+    ))
+}
+
+/// Execute autocompact using the auto-maintained session notes plus the
+/// recent conversation tail as the summary input instead of the full history.
+///
+/// Failures deliberately do NOT touch `state.consecutive_failures`: the caller
+/// logs and falls back to the full-history [`autocompact`] path, which keeps
+/// the existing circuit-breaker behavior.
+pub(crate) async fn autocompact_with_notes(
+    provider: &dyn LlmProvider,
+    notes: &str,
+    tail: &[Message],
+    all_messages: &[Message],
+    model: &str,
+    config: &CompactConfig,
+    state: &mut CompactState,
+) -> Result<CompactResult, CompactError> {
+    if state.is_circuit_broken(config) {
+        return Err(CompactError::CircuitBroken {
+            failures: state.consecutive_failures,
+        });
+    }
+
+    let pre_compact_tokens = state.last_input_tokens;
+    let messages_summarized = all_messages.len();
+    let history_chars = history_char_count(all_messages);
+
+    let notes_message = format!(
+        "Session notes covering the earlier part of this conversation (auto-maintained, may be incomplete — the verbatim tail follows):\n\n{notes}\n\n---\nRecent conversation tail:"
+    );
+    let mut conv_messages = Vec::with_capacity(tail.len() + 2);
+    conv_messages.push(Message::new(
+        Role::User,
+        vec![ContentBlock::Text { text: notes_message }],
+    ));
+    conv_messages.extend_from_slice(tail);
+    conv_messages.push(Message::new(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: build_compact_prompt(),
+        }],
+    ));
+
+    let formatted = summarize_conversation(provider, model, &mut conv_messages, history_chars).await?;
+    state.record_success();
+    Ok(build_compact_result(
+        formatted,
+        CompactTrigger::Auto,
+        messages_summarized,
+        pre_compact_tokens,
+        true,
+    ))
+}
+
+/// Short machine-readable reason for a compact failure (for logs).
+pub(crate) fn compact_failure_reason(error: &CompactError) -> &'static str {
+    match error {
+        CompactError::Provider(_) => "provider_error",
+        CompactError::PromptTooLong { .. } => "prompt_too_long",
+        CompactError::EmptyResponse => "empty_response",
+        CompactError::StreamError(_) => "stream_error",
+        CompactError::CircuitBroken { .. } => "circuit_broken",
+        CompactError::LowQualitySummary { .. } => "quality_check",
+    }
+}
+
+/// Send the summary request, validate the reply, and retry once on a quality
+/// rejection. Does not touch [`CompactState`] counters.
+async fn summarize_conversation(
+    provider: &dyn LlmProvider,
+    model: &str,
+    conv_messages: &mut Vec<Message>,
+    history_chars: usize,
+) -> Result<String, CompactError> {
+    let mut quality_retried = false;
+    loop {
+        let summary_text = request_summary(provider, model, conv_messages).await?;
+        if summary_text.trim().is_empty() {
             return Err(CompactError::EmptyResponse);
         }
         let formatted = format_compact_summary(&summary_text);
         match validate_summary_quality(&formatted, history_chars) {
-            Ok(()) => break formatted,
+            Ok(()) => return Ok(formatted),
             Err(rejection) if !quality_retried => {
                 tracing::warn!(
                     target: "aion_agent",
@@ -193,20 +282,28 @@ pub async fn autocompact(
                     reason = rejection.code(),
                     "autocompact summary rejected by quality check after retry; keeping original history"
                 );
-                state.record_failure();
                 return Err(CompactError::LowQualitySummary {
                     reason: rejection.code(),
                 });
             }
         }
-    };
+    }
+}
 
+fn build_compact_result(
+    formatted: String,
+    trigger: CompactTrigger,
+    messages_summarized: usize,
+    pre_compact_tokens: u64,
+    notes_used: bool,
+) -> CompactResult {
     let summary_content = build_summary_content(&formatted, true);
 
     let metadata = CompactMetadata {
-        trigger: CompactTrigger::Auto,
+        trigger,
         pre_compact_tokens,
         messages_summarized,
+        notes_used,
     };
 
     let boundary_text = format!(
@@ -218,13 +315,11 @@ pub async fn autocompact(
 
     let summary_msg = Message::new(Role::User, vec![ContentBlock::Text { text: summary_content }]);
 
-    state.record_success();
-
-    Ok(CompactResult {
+    CompactResult {
         messages: vec![boundary_msg, summary_msg],
         messages_summarized,
         pre_compact_tokens,
-    })
+    }
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -235,7 +330,6 @@ async fn request_summary(
     provider: &dyn LlmProvider,
     model: &str,
     conv_messages: &mut Vec<Message>,
-    state: &mut CompactState,
 ) -> Result<String, CompactError> {
     let mut ptl_attempts = 0u32;
 
@@ -253,10 +347,7 @@ async fn request_summary(
         match provider.stream(&request).await {
             Ok(rx) => match collect_stream_text(rx).await {
                 Ok((text, _usage)) => return Ok(text),
-                Err(e) => {
-                    state.record_failure();
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             },
             Err(ProviderError::PromptTooLong(_)) if ptl_attempts < MAX_PTL_RETRIES => {
                 ptl_attempts += 1;
@@ -279,19 +370,14 @@ async fn request_summary(
                         *conv_messages = truncated;
                     }
                     None => {
-                        state.record_failure();
                         return Err(CompactError::PromptTooLong { attempts: ptl_attempts });
                     }
                 }
             }
             Err(ProviderError::PromptTooLong(_)) => {
-                state.record_failure();
                 return Err(CompactError::PromptTooLong { attempts: ptl_attempts });
             }
-            Err(e) => {
-                state.record_failure();
-                return Err(CompactError::Provider(e));
-            }
+            Err(e) => return Err(CompactError::Provider(e)),
         }
     }
 }

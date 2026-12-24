@@ -192,6 +192,7 @@ mod tests {
             trigger: CompactTrigger::Auto,
             pre_compact_tokens: 150_000,
             messages_summarized: 42,
+            notes_used: false,
         };
         let text = format!("{BOUNDARY_PREFIX}\n{}", serde_json::to_string(&metadata).unwrap());
         let msg = Message::new(Role::User, vec![ContentBlock::Text { text }]);
@@ -215,6 +216,7 @@ mod tests {
             trigger: CompactTrigger::Auto,
             pre_compact_tokens: 150_000,
             messages_summarized: 42,
+            notes_used: false,
         };
         let text = format!("{BOUNDARY_PREFIX}\n{}", serde_json::to_string(&metadata).unwrap());
         let msg = Message::new(Role::User, vec![ContentBlock::Text { text }]);
@@ -479,5 +481,115 @@ Pending work: run targeted tests, clippy, and formatting checks before committin
             "one autocompact attempt records one failure"
         );
         assert_eq!(provider.requests().len(), 2, "must retry at most once");
+    }
+
+    #[tokio::test]
+    async fn autocompact_with_notes_uses_notes_and_tail_instead_of_full_history() {
+        let provider = ScriptedSummaryProvider::new(vec![format!("<summary>{GOOD_SUMMARY_BODY}</summary>")]);
+        let all_messages = vec![
+            Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: format!("EARLY_HISTORY_MARKER {}", "early ".repeat(40)),
+                }],
+            ),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::Text {
+                    text: "TAIL_MARKER recent assistant answer".to_string(),
+                }],
+            ),
+        ];
+        let tail = vec![all_messages[1].clone()];
+        let mut state = CompactState::new();
+        state.last_input_tokens = 170_000;
+        let result = autocompact_with_notes(
+            &provider,
+            "SESSION_NOTES_MARKER: concise notes",
+            &tail,
+            &all_messages,
+            "test-model",
+            &CompactConfig::default(),
+            &mut state,
+        )
+        .await
+        .expect("notes summary should pass");
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(result.messages_summarized, all_messages.len());
+        assert_eq!(result.pre_compact_tokens, 170_000);
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        let sent = &requests[0].messages;
+        let first_text = match &sent[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(first_text.contains("SESSION_NOTES_MARKER"), "{first_text}");
+        assert!(first_text.contains("Recent conversation tail:"), "{first_text}");
+        assert!(
+            sent.iter().any(|message| message.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::Text { text } if text.contains("TAIL_MARKER")
+            ))),
+            "tail message must be included verbatim"
+        );
+        assert!(
+            !sent.iter().any(|message| message.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::Text { text } if text.contains("EARLY_HISTORY_MARKER")
+            ))),
+            "early history must not be sent on the notes path"
+        );
+        assert!(last_user_text(&requests[0]).contains("conversation so far"));
+        let boundary = extract_compact_metadata(&result.messages[0]).expect("metadata");
+        assert!(boundary.notes_used);
+        assert_eq!(boundary.messages_summarized, all_messages.len());
+    }
+
+    #[tokio::test]
+    async fn autocompact_with_notes_failure_does_not_touch_circuit_breaker() {
+        let provider = ScriptedSummaryProvider::new(vec!["x".to_string(), "y".to_string()]);
+        let all_messages = history_with_chars(400);
+        let tail = all_messages.clone();
+        let mut state = CompactState::new();
+        state.consecutive_failures = 1;
+        let err = autocompact_with_notes(
+            &provider,
+            "SESSION_NOTES_MARKER",
+            &tail,
+            &all_messages,
+            "test-model",
+            &CompactConfig::default(),
+            &mut state,
+        )
+        .await
+        .expect_err("low-quality notes summary must fail");
+        assert!(matches!(err, CompactError::LowQualitySummary { .. }), "{err:?}");
+        assert_eq!(
+            state.consecutive_failures, 1,
+            "notes-path failure must not increment the full-path failure counter"
+        );
+    }
+
+    #[test]
+    fn compact_failure_reason_maps_every_variant() {
+        assert_eq!(compact_failure_reason(&CompactError::EmptyResponse), "empty_response");
+        assert_eq!(
+            compact_failure_reason(&CompactError::PromptTooLong { attempts: 2 }),
+            "prompt_too_long"
+        );
+        assert_eq!(
+            compact_failure_reason(&CompactError::StreamError("x".to_string())),
+            "stream_error"
+        );
+        assert_eq!(
+            compact_failure_reason(&CompactError::CircuitBroken { failures: 3 }),
+            "circuit_broken"
+        );
+        assert_eq!(
+            compact_failure_reason(&CompactError::LowQualitySummary { reason: "too_short" }),
+            "quality_check"
+        );
     }
 }

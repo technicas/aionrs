@@ -89,6 +89,7 @@ mod tests_set_config {
             plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
             memory_recall: Default::default(),
+            session_memory: Default::default(),
             commands: crate::commands::default_registry(),
         }
     }
@@ -477,6 +478,7 @@ mod tests_phase6 {
             plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
             memory_recall: Default::default(),
+            session_memory: Default::default(),
             commands: crate::commands::default_registry(),
         }
     }
@@ -775,6 +777,7 @@ mod tests_compact {
             plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
             memory_recall: Default::default(),
+            session_memory: Default::default(),
             commands: crate::commands::default_registry(),
         }
     }
@@ -2148,6 +2151,7 @@ mod tests_plan_mode {
             plan_directory: Default::default(),
             cache_detector: super::CacheBreakDetector::new(),
             memory_recall: Default::default(),
+            session_memory: Default::default(),
             commands: crate::commands::default_registry(),
         }
     }
@@ -2380,6 +2384,7 @@ mod tests_handle_command {
             plan_directory: Default::default(),
             cache_detector: CacheBreakDetector::new(),
             memory_recall: Default::default(),
+            session_memory: Default::default(),
             commands: default_registry(),
         }
     }
@@ -3434,6 +3439,7 @@ mod tests_tool_policy_enforcement {
             plan_directory: Default::default(),
             cache_detector: CacheBreakDetector::new(),
             memory_recall: Default::default(),
+            session_memory: Default::default(),
             commands: default_registry(),
         }
     }

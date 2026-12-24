@@ -13,19 +13,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use aion_config::memory::MemoryRecallConfig;
 use aion_memory::paths::{ENTRYPOINT_NAME, is_memory_path};
 use aion_memory::store::{read_memory, scan_memory_files};
 use aion_memory::types::{MemoryEntry, MemoryHeader};
 use aion_providers::provider::LlmProvider;
-use aion_types::llm::{LlmEvent, LlmRequest};
-use aion_types::message::{ContentBlock, Message, Role, StopReason};
-use tokio::sync::mpsc::Receiver;
+use aion_types::llm::LlmRequest;
+use aion_types::message::{ContentBlock, Message, Role};
 use tracing::{debug, info, warn};
 
 use crate::cancel::CancelFlag;
+use crate::side_query::{SideQueryError, run_side_query};
 
 /// Opening tag of the injected block. Also used to rebuild the "already shown"
 /// set from conversation history (resume / fork / compaction).
@@ -525,81 +525,6 @@ fn truncate_chars(value: &str, max_chars: usize) -> &str {
     }
 }
 
-enum QueryStop {
-    Cancelled,
-    ApiError,
-    NonEndTurn,
-}
-
-async fn wait_cancel(cancel: Option<&CancelFlag>) {
-    match cancel {
-        Some(flag) => flag.cancelled().await,
-        None => std::future::pending::<()>().await,
-    }
-}
-
-async fn consume_recall_stream(
-    provider: &dyn LlmProvider,
-    request: &LlmRequest,
-    cancel: Option<&CancelFlag>,
-) -> Result<String, QueryStop> {
-    let mut rx: Receiver<LlmEvent> = tokio::select! {
-        biased;
-        _ = wait_cancel(cancel) => return Err(QueryStop::Cancelled),
-        result = provider.stream(request) => match result {
-            Ok(rx) => rx,
-            Err(_) => return Err(QueryStop::ApiError),
-        },
-    };
-    let mut text = String::new();
-    let mut stop_reason: Option<StopReason> = None;
-    let mut tool_calls = 0usize;
-    loop {
-        tokio::select! {
-            biased;
-            _ = wait_cancel(cancel) => return Err(QueryStop::Cancelled),
-            event = rx.recv() => match event {
-                Some(LlmEvent::TextDelta(delta)) => text.push_str(&delta),
-                Some(LlmEvent::ThinkingDelta(_))
-                | Some(LlmEvent::ThinkingSignature(_))
-                | Some(LlmEvent::ProviderItem { .. }) => {}
-                Some(LlmEvent::ToolUse { .. }) => tool_calls += 1,
-                Some(LlmEvent::Done { stop_reason: reason, .. }) => stop_reason = Some(reason),
-                Some(LlmEvent::Error(_)) => return Err(QueryStop::ApiError),
-                None => break,
-            },
-        }
-    }
-    if tool_calls > 0 || stop_reason != Some(StopReason::EndTurn) {
-        return Err(QueryStop::NonEndTurn);
-    }
-    Ok(text)
-}
-
-enum QueryOutcome {
-    Reply(String),
-    Timeout,
-    ApiError,
-    NonEndTurn,
-    Cancelled,
-}
-
-async fn query_provider(
-    provider: &dyn LlmProvider,
-    request: &LlmRequest,
-    timeout_ms: u64,
-    cancel: Option<&CancelFlag>,
-) -> QueryOutcome {
-    let timeout = Duration::from_millis(timeout_ms);
-    match tokio::time::timeout(timeout, consume_recall_stream(provider, request, cancel)).await {
-        Err(_) => QueryOutcome::Timeout,
-        Ok(Err(QueryStop::Cancelled)) => QueryOutcome::Cancelled,
-        Ok(Err(QueryStop::ApiError)) => QueryOutcome::ApiError,
-        Ok(Err(QueryStop::NonEndTurn)) => QueryOutcome::NonEndTurn,
-        Ok(Ok(text)) => QueryOutcome::Reply(text),
-    }
-}
-
 /// Run one recall attempt for a user turn and return the `<recalled_memories>`
 /// block to prepend, or `None` when skipped / failed / nothing was injected.
 ///
@@ -668,12 +593,12 @@ pub(crate) async fn recall_for_request(
     let started = Instant::now();
     let query_for_prompt = truncate_chars(query, MAX_QUERY_CHARS);
     let request = build_recall_request(model, &candidate_set.candidates, query_for_prompt, config.max_selected);
-    let outcome = query_provider(provider, &request, config.timeout_ms, cancel).await;
+    let outcome = run_side_query(provider, &request, config.timeout_ms, cancel).await;
     let duration_ms = started.elapsed().as_millis() as u64;
 
     let reply = match outcome {
-        QueryOutcome::Reply(text) => text,
-        QueryOutcome::Timeout => {
+        Ok(text) => text,
+        Err(SideQueryError::Timeout) => {
             warn!(
                 target: "aion_agent",
                 reason = "timeout",
@@ -682,16 +607,16 @@ pub(crate) async fn recall_for_request(
             );
             return None;
         }
-        QueryOutcome::ApiError => {
+        Err(SideQueryError::ApiError) => {
             warn!(target: "aion_agent", reason = "api_error", "memory recall failed");
             return None;
         }
-        QueryOutcome::NonEndTurn => {
+        Err(SideQueryError::NonEndTurn) => {
             state.cooldown_left = EMPTY_SELECTION_COOLDOWN_TURNS;
             debug!(target: "aion_agent", reason = "parse_error", "memory recall skipped");
             return None;
         }
-        QueryOutcome::Cancelled => {
+        Err(SideQueryError::Cancelled) => {
             debug!(target: "aion_agent", reason = "cancelled", "memory recall skipped");
             return None;
         }

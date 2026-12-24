@@ -45,7 +45,9 @@ fn tc_2_2_06_compact_metadata_roundtrip() {
         trigger: CompactTrigger::Auto,
         pre_compact_tokens: 150_000,
         messages_summarized: 42,
+        notes_used: false,
     };
+    assert!(!meta.notes_used);
 
     let json = serde_json::to_value(&meta).unwrap();
     let back: CompactMetadata = serde_json::from_value(json).unwrap();

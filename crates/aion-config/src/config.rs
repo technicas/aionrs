@@ -13,6 +13,7 @@ use crate::logging::LoggingConfig;
 use crate::lsp::LspConfig;
 use crate::memory::MemoryConfig;
 use crate::plan::PlanConfig;
+use crate::session_memory::SessionMemoryConfig;
 use crate::shell::ShellConfig;
 use crate::subagent::SubagentConfig;
 use aion_types::llm::ThinkingConfig;
@@ -104,6 +105,11 @@ pub struct ConfigFile {
     /// Persistent memory settings. Only the user-level config is honored.
     #[serde(default)]
     pub memory: MemoryConfig,
+
+    /// Background session-memory extraction and compaction settings. Only the
+    /// user-level config is honored.
+    #[serde(default)]
+    pub session_memory: SessionMemoryConfig,
 
     #[serde(default)]
     pub plan: PlanConfig,
@@ -379,6 +385,8 @@ pub struct Config {
     pub compact: CompactConfig,
     /// Persistent memory settings (including query-based recall).
     pub memory: MemoryConfig,
+    /// Background session-memory extraction and compaction settings.
+    pub session_memory: SessionMemoryConfig,
     pub plan: PlanConfig,
     pub subagent: SubagentConfig,
     /// Custom user-defined sub-agent profiles (empty unless the user-level
@@ -550,6 +558,7 @@ impl Config {
             session: merged.session,
             compact: merged.compact,
             memory: merged.memory.clamped(),
+            session_memory: merged.session_memory.clamped(),
             plan: merged.plan,
             subagent: merged.subagent.clamped(),
             agents: merged.agents,
@@ -940,6 +949,15 @@ pub(crate) fn merge_config_files(global: ConfigFile, project: ConfigFile) -> Con
     }
     let memory = global.memory;
 
+    // Session memory: only the user-level config may configure it.
+    if project.session_memory != SessionMemoryConfig::default() {
+        tracing::warn!(
+            target: "aion_config",
+            "[session_memory] settings in the project config are ignored; configure them in the user-level config"
+        );
+    }
+    let session_memory = global.session_memory;
+
     // Persistent memory settings (`[memory.recall]`).
     let logging = LoggingConfig::merge(global.logging, project.logging);
 
@@ -957,6 +975,7 @@ pub(crate) fn merge_config_files(global: ConfigFile, project: ConfigFile) -> Con
         session,
         compact,
         memory,
+        session_memory,
         plan,
         subagent,
         agents,
@@ -1232,6 +1251,26 @@ allow_list = ["Read", "Grep", "Glob"]
 # max_total_chars = 8000         # 500-20000
 # timeout_ms = 5000              # 500-30000
 # max_calls_per_session = 12     # 0-50 (0 = unlimited)
+
+# Background session-memory extraction + compaction notes (user-level config
+# only). Disabled by default: when enabled = true a lightweight background
+# side-query periodically maintains session notes that compaction can use as
+# its input instead of the full history.
+# [session_memory]
+# enabled = false
+# use_for_compaction = true
+# update_every_tool_calls = 8            # 1-50
+# min_new_messages = 4                   # 1-50
+# max_transcript_chars = 24000           # 2000-80000
+# max_tool_result_chars = 1500           # 200-4000
+# target_note_chars = 4000               # 500-8000
+# max_note_chars = 6000                  # 1000-12000
+# extract_timeout_ms = 60000             # 5000-180000
+# max_updates_per_session = 20           # 0-100 (0 = unlimited)
+# compact_keep_recent_tokens = 12000     # 1000-60000
+# compact_keep_recent_max_tokens = 20000 # 2000-120000
+# min_keep_text_messages = 2             # 0-20
+# max_uncovered_messages = 40            # 0-200
 
 # File state cache (dedup repeated reads, staleness detection)
 # [file_cache]

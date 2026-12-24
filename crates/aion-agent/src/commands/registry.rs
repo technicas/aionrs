@@ -35,6 +35,10 @@ pub struct CommandContext<'a> {
     pub(crate) prompt_usage: &'a PromptUsage,
     pub(crate) context_tools: &'a [ToolDef],
     pub(crate) dynamic_system_tokens: u64,
+    /// Session-memory settings for the notes-based compaction path.
+    pub(crate) session_memory_config: &'a aion_config::session_memory::SessionMemoryConfig,
+    /// Snapshot of the session notes when available.
+    pub(crate) session_notes: Option<crate::session_memory::SessionNotes>,
 }
 
 /// A slash command that can be executed in the REPL.

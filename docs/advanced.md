@@ -829,6 +829,30 @@ micro_keep_recent = 5       # Keep N most recent tool results
 # autocompact_threshold_pct = 50  # Override: trigger at N% of context_window
 ```
 
+### Session Notes (SessionMemory, opt-in)
+
+Off by default (`[session_memory] enabled = false`, user-level config only). When enabled, every `update_every_tool_calls` tool calls (default 8; also requires at least `min_new_messages` new messages, no extraction already in flight, and fewer than `max_updates_per_session` calls) a lightweight background side-query condenses the new transcript into rolling session notes and writes them to `<session_dir>/session_memory.json` next to the session `state.json`. Notes are never injected into the main conversation or counted in usage totals.
+
+When compaction runs (autocompact or `/compact`) and the notes are fresh (the cursor is at most `max_uncovered_messages` behind the history), the summary request is built from the notes plus a recent conversation tail (selected by `compact_keep_recent_tokens` / `compact_keep_recent_max_tokens` / `min_keep_text_messages`) instead of the full history. Any problem — notes missing/stale, too-short tail, or a notes-based summary failure — falls back to the normal full-history compaction; notes-path failures do not trip the autocompact circuit breaker. After a successful compaction the notes are cleared and reset. `CompactMetadata.notes_used` records which path was used, and the Info line ends with `(session notes)` when the notes path succeeded. Sub-agents and forks do not extract notes.
+
+```toml
+[session_memory]
+enabled = false                        # opt-in (default: false)
+use_for_compaction = true              # use fresh notes for autocompact and /compact
+update_every_tool_calls = 8            # 1-50
+min_new_messages = 4                   # 1-50
+max_transcript_chars = 24000           # 2000-80000
+max_tool_result_chars = 1500           # 200-4000
+target_note_chars = 4000               # 500-8000
+max_note_chars = 6000                  # 1000-12000
+extract_timeout_ms = 60000             # 5000-180000
+max_updates_per_session = 20           # 0-100 (0 = unlimited)
+compact_keep_recent_tokens = 12000     # 1000-60000
+compact_keep_recent_max_tokens = 20000 # 2000-120000
+min_keep_text_messages = 2             # 0-20
+max_uncovered_messages = 40            # 0-200
+```
+
 ---
 
 ## File State Cache

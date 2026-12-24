@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::cache_diagnostics::{CacheBreakDetector, CacheDiagnostic, CacheStats};
 use crate::cancel::CancelFlag;
 use crate::commands::{CommandContext, CommandRegistry, CommandResult, SlashCommand, default_registry};
-use crate::compact::auto::{CompactError, autocompact, extract_compact_metadata, should_autocompact};
+use crate::compact::auto::{
+    CompactError, autocompact, autocompact_with_notes, compact_failure_reason, extract_compact_metadata,
+    should_autocompact,
+};
 use crate::compact::emergency::is_at_emergency_limit;
 use crate::compact::estimate::{estimate_tokens_from_tool_image, estimate_tokens_from_tool_result};
 use crate::compact::micro::{microcompact, should_microcompact};
@@ -27,6 +30,7 @@ use crate::plan::prompt::plan_mode_instructions;
 use crate::plan::state::PlanState;
 use crate::plan::tools::EXIT_PLAN_MODE_TOOL_NAME;
 use crate::session::{Session, SessionManager};
+use crate::session_memory::{self, PolledUpdate, SessionMemoryFile, SessionMemoryRuntime};
 use crate::stream::StreamOutcome;
 use crate::subagent::SubagentNotifier;
 use crate::subagent::approval::SubagentApprovalHandle;
@@ -232,6 +236,8 @@ pub struct AgentEngine {
     cache_detector: CacheBreakDetector,
     /// Query-based memory recall: config, memory directory, and session state.
     memory_recall: MemoryRecallContext,
+    /// Background session-memory notes: config and runtime state.
+    session_memory: SessionMemoryRuntime,
     /// Slash command registry used before normal model execution.
     commands: CommandRegistry,
 }
@@ -354,6 +360,10 @@ impl AgentEngine {
                 memory_dir: config.memory_dir.clone(),
                 state: MemoryRecallState::default(),
             },
+            session_memory: SessionMemoryRuntime {
+                config: config.session_memory.clone(),
+                state: Default::default(),
+            },
             commands: default_registry(),
         };
         engine.refresh_local_context_estimate();
@@ -470,9 +480,14 @@ impl AgentEngine {
                 memory_dir: config.memory_dir.clone(),
                 state: MemoryRecallState::default(),
             },
+            session_memory: SessionMemoryRuntime {
+                config: config.session_memory.clone(),
+                state: Default::default(),
+            },
             commands: default_registry(),
         };
         engine.memory_recall.state.rebuild_from_messages(&engine.messages);
+        engine.load_session_memory_from_disk();
         if engine.context_state.context_usage == 0 {
             engine.refresh_local_context_estimate();
         }
@@ -730,6 +745,163 @@ impl AgentEngine {
         }
     }
 
+    fn session_memory_path(&self) -> Option<PathBuf> {
+        let manager = self.session_manager.as_ref()?;
+        let session = self.current_session.as_ref()?;
+        Some(manager.session_memory_path(&session.id))
+    }
+
+    fn load_session_memory_from_disk(&mut self) {
+        if !self.session_memory.config.enabled {
+            return;
+        }
+        let Some(path) = self.session_memory_path() else {
+            return;
+        };
+        match session_memory::load_session_memory_file(&path) {
+            Ok(Some(file)) => {
+                if file.covered_through <= self.messages.len() {
+                    let covered = file.covered_through;
+                    let notes_chars = file.notes.chars().count();
+                    self.session_memory.state.apply_loaded(file, self.messages.len());
+                    info!(
+                        target: "aion_agent",
+                        notes_chars,
+                        covered_through = covered,
+                        "session memory loaded"
+                    );
+                } else {
+                    debug!(
+                        target: "aion_agent",
+                        covered_through = file.covered_through,
+                        history_messages = self.messages.len(),
+                        "session memory stale cursor ignored"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => warn!(target: "aion_agent", reason, "session memory load failed"),
+        }
+    }
+
+    fn reset_session_memory_after_compaction(&mut self, messages_len: usize) {
+        if !self.session_memory.config.enabled {
+            return;
+        }
+        self.session_memory.state.reset_after_compaction(messages_len);
+        if let Some(path) = self.session_memory_path()
+            && let Err(reason) = session_memory::clear_session_memory_file(&path)
+        {
+            warn!(target: "aion_agent", reason, "session memory persist failed");
+        }
+        info!(
+            target: "aion_agent",
+            covered_through = messages_len,
+            "session memory reset after compaction"
+        );
+    }
+
+    /// Collect a finished background notes extraction (non-blocking) and
+    /// persist it when it succeeded.
+    fn poll_session_memory_update(&mut self) {
+        if !self.session_memory.config.enabled || self.session_memory.state.in_flight.is_none() {
+            return;
+        }
+        let Some(path) = self.session_memory_path() else {
+            self.session_memory.state.cancel_in_flight();
+            return;
+        };
+        match session_memory::poll_extract(&mut self.session_memory.state) {
+            PolledUpdate::Pending => {}
+            PolledUpdate::Updated {
+                parsed,
+                duration_ms,
+                covered_through,
+                tool_calls_at_update,
+            } => {
+                let file = SessionMemoryFile {
+                    version: session_memory::SESSION_MEMORY_VERSION,
+                    updated_at: Utc::now(),
+                    covered_through,
+                    tool_calls_at_update,
+                    notes: parsed.text.clone(),
+                };
+                if let Err(reason) = session_memory::persist_session_memory_file(&path, &file) {
+                    warn!(target: "aion_agent", reason, "session memory persist failed");
+                }
+                self.session_memory.state.notes = parsed.text.clone();
+                self.session_memory.state.covered_through = covered_through;
+                let updates_used = self.session_memory.state.updates_used;
+                session_memory::log_updated(duration_ms, &parsed, covered_through, updates_used);
+            }
+            PolledUpdate::Failed { reason, duration_ms } => {
+                session_memory::log_failed(reason, duration_ms);
+            }
+        }
+    }
+
+    /// Schedule a background notes extraction when the gates allow it.
+    fn maybe_schedule_session_memory_update(&mut self) {
+        if !self.session_memory.config.enabled {
+            return;
+        }
+        let new_messages = self
+            .messages
+            .len()
+            .saturating_sub(self.session_memory.state.covered_through);
+        if let Some(reason) = session_memory::update_skip_reason(
+            &self.session_memory.config,
+            self.session_memory.state.in_flight.is_some(),
+            self.session_memory.state.tool_calls_since_update,
+            new_messages,
+            self.session_memory.state.updates_used,
+            self.is_cancelled(),
+        ) {
+            session_memory::log_skipped(reason);
+            return;
+        }
+        if self.session_memory_path().is_none() {
+            session_memory::log_skipped("no_session");
+            return;
+        }
+        let covered = self.session_memory.state.covered_through.min(self.messages.len());
+        let transcript = session_memory::render_delta_transcript(
+            &self.messages,
+            covered,
+            self.session_memory.config.max_transcript_chars,
+            self.session_memory.config.max_tool_result_chars,
+        );
+        if transcript.trim().is_empty() {
+            session_memory::log_skipped("empty_delta");
+            return;
+        }
+        let config = self.session_memory.config.clone();
+        let request =
+            session_memory::build_extract_request(&self.model, &self.session_memory.state.notes, &transcript, &config);
+        let covered_through = self.messages.len();
+        let tool_calls_total = self.session_memory.state.tool_calls_total;
+        self.session_memory.state.updates_used = self.session_memory.state.updates_used.saturating_add(1);
+        self.session_memory.state.tool_calls_since_update = 0;
+        let in_flight = session_memory::spawn_extract(
+            Arc::clone(&self.provider),
+            request,
+            config.extract_timeout_ms,
+            config.max_note_chars,
+            covered_through,
+            tool_calls_total,
+        );
+        self.session_memory.state.in_flight = Some(in_flight);
+        info!(
+            target: "aion_agent",
+            tool_calls_total,
+            covered_through,
+            delta_messages = covered_through.saturating_sub(covered),
+            delta_chars = transcript.chars().count(),
+            updates_used = self.session_memory.state.updates_used,
+            "session memory update scheduled"
+        );
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancel_flag.as_ref().is_some_and(|flag| flag.is_cancelled())
     }
@@ -795,6 +967,10 @@ impl AgentEngine {
             msg_id = %msg_id,
         );
         let result = self.run_inner(content_blocks, msg_id).instrument(span).await;
+        if matches!(result, Err(AgentError::Interrupted)) {
+            self.session_memory.state.cancel_in_flight();
+        }
+        self.poll_session_memory_update();
         self.emit_turn_end_hooks(&result).await;
         result
     }
@@ -1184,6 +1360,11 @@ impl AgentEngine {
 
             // Save session after each tool round.
             self.save_session();
+            if self.session_memory.config.enabled {
+                self.session_memory.state.record_tool_calls(tool_calls.len());
+            }
+            self.poll_session_memory_update();
+            self.maybe_schedule_session_memory_update();
 
             match guard_action {
                 TurnGuardAction::Continue | TurnGuardAction::Warn(_) => {}
@@ -1556,6 +1737,9 @@ impl AgentEngine {
             tools_disabled = kind.disable_tools(),
         );
         async {
+            // Collect a finished session-notes update before compaction checks,
+            // so a fresh notes file can be used by the upcoming summary call.
+            self.poll_session_memory_update();
             // Run multi-level compaction before each API call.
             // On the first model turn context_tokens is 0 so neither
             // autocompact nor emergency will fire.
@@ -1895,27 +2079,87 @@ impl AgentEngine {
             let provider = Arc::clone(&self.provider);
             let mut compact_messages = self.messages.clone();
             project_image_input(&mut compact_messages, self.compat.image_input(), &self.model);
-            match autocompact(
-                provider.as_ref(),
-                &compact_messages,
-                &self.model,
-                &self.compact_config,
-                &mut self.compact_state,
-            )
-            .await
-            {
+            let notes_view = self.session_memory.state.notes_view();
+            let notes_input =
+                session_memory::select_notes_input(&self.session_memory.config, notes_view.as_ref(), &compact_messages);
+            let mut notes_used = false;
+            let result = match notes_input {
+                Ok((notes, tail)) => {
+                    info!(
+                        target: "aion_agent",
+                        notes_chars = notes.chars().count(),
+                        tail_messages = tail.messages.len(),
+                        tail_start = tail.start,
+                        tail_tokens = tail.tokens,
+                        history_messages = compact_messages.len(),
+                        "autocompact using session notes"
+                    );
+                    let mut tail_messages = tail.messages;
+                    project_image_input(&mut tail_messages, self.compat.image_input(), &self.model);
+                    match autocompact_with_notes(
+                        provider.as_ref(),
+                        &notes,
+                        &tail_messages,
+                        &compact_messages,
+                        &self.model,
+                        &self.compact_config,
+                        &mut self.compact_state,
+                    )
+                    .await
+                    {
+                        Ok(result) => {
+                            notes_used = true;
+                            Ok(result)
+                        }
+                        Err(error) => {
+                            warn!(
+                                target: "aion_agent",
+                                reason = compact_failure_reason(&error),
+                                "autocompact session notes fallback"
+                            );
+                            autocompact(
+                                provider.as_ref(),
+                                &compact_messages,
+                                &self.model,
+                                &self.compact_config,
+                                &mut self.compact_state,
+                            )
+                            .await
+                        }
+                    }
+                }
+                Err(reason) => {
+                    info!(
+                        target: "aion_agent",
+                        reason,
+                        "autocompact session notes fallback"
+                    );
+                    autocompact(
+                        provider.as_ref(),
+                        &compact_messages,
+                        &self.model,
+                        &self.compact_config,
+                        &mut self.compact_state,
+                    )
+                    .await
+                }
+            };
+            match result {
                 Ok(result) => {
                     let messages_summarized = result.messages_summarized;
                     let before_tokens = result.pre_compact_tokens;
+                    let notes_suffix = if notes_used { " (session notes)" } else { "" };
                     self.output.emit_info(&format!(
-                        "Autocompact: summarized {} messages ({} tokens → compact)",
-                        messages_summarized, before_tokens
+                        "Autocompact: summarized {} messages ({} tokens → compact){}",
+                        messages_summarized, before_tokens, notes_suffix
                     ));
                     self.messages = result.messages;
                     self.memory_recall.state.rebuild_from_messages(&self.messages);
                     self.context_state.record_compact();
                     self.refresh_local_context_estimate();
                     self.save_session();
+                    let messages_len = self.messages.len();
+                    self.reset_session_memory_after_compaction(messages_len);
                     compacted = true;
                     let after_tokens = self.context_state.context_usage;
                     self.run_post_compact_hooks(
@@ -2175,6 +2419,10 @@ impl AgentEngine {
                     )
                     .await;
                 }
+                if command.name == "compact" || command.name == "clear" {
+                    let messages_len = self.messages.len();
+                    self.reset_session_memory_after_compaction(messages_len);
+                }
                 info!(
                     command = command.display_name,
                     "Slash command executed and context persisted"
@@ -2208,6 +2456,7 @@ impl AgentEngine {
         // Use a raw pointer to break the borrow conflict — safe because
         // the command is not modified during execution.
         let cmd_ptr = cmd as *const dyn SlashCommand;
+        let session_notes = self.session_memory.state.notes_view();
 
         let mut ctx = CommandContext {
             messages: &mut self.messages,
@@ -2221,6 +2470,8 @@ impl AgentEngine {
             prompt_usage: &self.prompt_usage,
             context_tools: &context_tools,
             dynamic_system_tokens,
+            session_memory_config: &self.session_memory.config,
+            session_notes,
         };
 
         // SAFETY: cmd_ptr points to a command inside self.commands which is only
