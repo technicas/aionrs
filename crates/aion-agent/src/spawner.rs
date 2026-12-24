@@ -401,21 +401,33 @@ impl AgentSpawner {
         config.system_prompt = Some(snapshot.system_prompt.clone());
         config.model = snapshot.model.clone();
         config.max_turns = Some(sub_config.max_turns);
-        config.max_tokens = Some(sub_config.max_tokens);
+        // Inherit the parent's runtime generation parameters so the fork's
+        // requests match the parent snapshot; fall back to the task limit when
+        // the parent has no explicit max_tokens.
+        config.max_tokens = snapshot.max_tokens.or(Some(sub_config.max_tokens));
+        config.thinking = snapshot.thinking.clone();
+        config.compat = snapshot.compat.clone();
         config.session.enabled = false;
         let approval = self.resolve_child_approval(&sub_config.name);
         self.apply_child_approval_to_config(&approval, &mut config);
+        tracing::info!(
+            target: "aion_agent",
+            name = %sub_config.name,
+            inherited_messages = snapshot.messages.len(),
+            parent_context_usage = snapshot.parent_context_usage,
+            "building fork sub-agent engine"
+        );
 
         let mut tools = snapshot.tools.clone();
         // The parent's ExecCommand instance is bound to the parent background
         // task manager; replace it with a foreground-only instance that keeps
-        // the same schema/description. If the parent registry has no
-        // ExecCommand, the fork must not gain one either.
+        // the same schema/description and explicit-approval flag. If the parent
+        // registry has no ExecCommand, the fork must not gain one either.
         if tools.get("ExecCommand").is_some() {
-            tools.insert_or_replace(Box::new(ExecCommandTool::new_with_env(
-                self.cwd.clone(),
-                self.runtime_env.clone(),
-            )));
+            tools.insert_or_replace(Box::new(
+                ExecCommandTool::new_with_env(self.cwd.clone(), self.runtime_env.clone())
+                    .with_explicit_approval(self.base_config.tools.exec_command_requires_explicit_approval),
+            ));
         }
         // The shared SpawnTool holds the parent SubagentManager and fork slot.
         // Replace it with a restricted guard instance: identical definition

@@ -179,6 +179,10 @@ pub(crate) enum ToolCallDenialReason {
     /// definition is still advertised (to keep the parent request prefix
     /// identical), but the call must not run.
     ForkRestricted,
+    /// Denied because plan mode is active and only read-only info tools are
+    /// available while planning. Tool definitions are filtered in plan mode,
+    /// so this is a defense-in-depth guard against unadvertised calls.
+    PlanModeRestricted,
 }
 
 /// A tool call rejected before execution.
@@ -267,6 +271,19 @@ pub(crate) fn merge_tool_results(
                         "rejected tool call for forked sub-agent"
                     );
                     fork_restricted_message(denied_name)
+                }
+                ToolCallDenialReason::PlanModeRestricted => {
+                    tracing::warn!(
+                        target: "aion_agent",
+                        event = "agent.tool_call.plan_mode_restricted",
+                        tool_call_id = %id,
+                        tool = %denied_name,
+                        "rejected non-read-only tool call in plan mode"
+                    );
+                    format!(
+                        "Tool '{denied_name}' is not available in plan mode. Exit plan mode (submit your plan with \
+                         ExitPlanMode) before using it, or use a read-only tool while planning."
+                    )
                 }
             };
 

@@ -4972,6 +4972,7 @@ mod subagent_notification_tests {
 
 #[cfg(test)]
 mod fork_engine_tests {
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, RwLock};
 
@@ -4986,8 +4987,8 @@ mod fork_engine_tests {
     use aion_tools::background::BackgroundTaskManager;
     use aion_tools::exec_command::ExecCommandTool;
     use aion_tools::registry::ToolRegistry;
-    use aion_types::llm::{LlmEvent, LlmRequest};
-    use aion_types::message::{ContentBlock, Message, Role, StopReason};
+    use aion_types::llm::{LlmEvent, LlmRequest, ThinkingConfig};
+    use aion_types::message::{ContentBlock, ImageInputCapability, Message, Role, StopReason};
     use aion_types::tool::ToolResult;
 
     use super::super::AgentEngine;
@@ -4995,7 +4996,7 @@ mod fork_engine_tests {
     use crate::output::null_sink::NullSink;
     use crate::spawn_tool::SpawnTool;
     use crate::spawner::{AgentSpawner, SubAgentConfig};
-    use crate::subagent::fork::{FORK_PREAMBLE, ForkSnapshot, fork_denied_tools};
+    use crate::subagent::fork::{FORK_DENIED_TOOLS, FORK_PREAMBLE, ForkSnapshot, fork_denied_tools};
     use crate::tool_policy::ToolPolicy;
     use crate::turn::TurnKind;
 
@@ -5399,6 +5400,10 @@ mod fork_engine_tests {
         let fork_request = &fork_provider.requests()[0];
 
         assert_eq!(fork_request.model, parent_request.model);
+        assert_eq!(
+            fork_request.max_tokens, parent_request.max_tokens,
+            "fork request max_tokens must match the parent snapshot"
+        );
         assert_eq!(fork_request.system, parent_request.system);
         assert_eq!(
             def_signature(&fork_request.tools),
@@ -5565,5 +5570,539 @@ mod fork_engine_tests {
             probe_weak.upgrade().is_none(),
             "snapshot tool registry must be released after the parent engine drops"
         );
+    }
+
+    #[derive(Default)]
+    struct LogFields {
+        events: Mutex<Vec<HashMap<String, String>>>,
+    }
+
+    #[derive(Default)]
+    struct FieldCollector {
+        fields: HashMap<String, String>,
+    }
+
+    impl tracing::field::Visit for FieldCollector {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.fields.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.fields.insert(
+                field.name().to_string(),
+                format!("{value:?}").trim_matches('"').to_string(),
+            );
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.fields.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    impl tracing::Subscriber for LogFields {
+        fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = FieldCollector::default();
+            event.record(&mut collector);
+            self.events.lock().unwrap().push(collector.fields);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    async fn build_fork_engine_consumes_snapshot_generation_fields() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.max_tokens = Some(2048);
+        config.thinking = None;
+        let mut parent = build_engine(
+            CapturingProvider::new(),
+            config.clone(),
+            ToolRegistry::new(),
+            workspace.path(),
+        );
+        parent.set_tool_policy(ToolPolicy::Unrestricted);
+        let slot: Arc<RwLock<Option<ForkSnapshot>>> = Arc::new(RwLock::new(None));
+        parent.set_fork_snapshot_slot(Arc::clone(&slot));
+        parent.publish_fork_snapshot();
+        let mut snapshot = slot.read().unwrap().clone().unwrap();
+
+        // Parent runtime generation parameters that differ from the spawner's
+        // base config.
+        snapshot.max_tokens = Some(4096);
+        snapshot.thinking = Some(ThinkingConfig::Enabled { budget_tokens: 2048 });
+        snapshot.compat.image_input = Some(ImageInputCapability::Unsupported);
+        snapshot.parent_context_usage = 4321;
+
+        let logs = Arc::new(LogFields::default());
+        let guard = tracing::subscriber::set_default(logs.clone());
+        let fork_provider = CapturingProvider::new();
+        let mut spawner_config = config;
+        spawner_config.thinking = Some(ThinkingConfig::Disabled);
+        spawner_config.compat.image_input = Some(ImageInputCapability::Supported);
+        let spawner = AgentSpawner::new(
+            fork_provider.clone(),
+            spawner_config,
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        let mut fork =
+            spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        drop(guard);
+
+        assert_eq!(
+            fork.compat().image_input,
+            Some(ImageInputCapability::Unsupported),
+            "fork engine must use the snapshot compat"
+        );
+        {
+            let events = logs.events.lock().unwrap();
+            let build_log = events
+                .iter()
+                .find(|fields| {
+                    fields
+                        .get("message")
+                        .is_some_and(|message| message == "building fork sub-agent engine")
+                })
+                .expect("fork build must log parent_context_usage");
+            assert_eq!(build_log.get("parent_context_usage").map(String::as_str), Some("4321"));
+        }
+
+        fork.run(&snapshot.first_user_message("do fork work"), "fork-msg")
+            .await
+            .unwrap();
+        let request = &fork_provider.requests()[0];
+        assert_eq!(
+            request.max_tokens,
+            Some(4096),
+            "snapshot max_tokens wins over base config and task default"
+        );
+        match &request.thinking {
+            Some(ThinkingConfig::Enabled { budget_tokens }) => assert_eq!(*budget_tokens, 2048),
+            other => panic!("fork must inherit snapshot thinking, got {other:?}"),
+        }
+
+        // Without a parent max_tokens the task limit applies.
+        snapshot.max_tokens = None;
+        let fallback_provider = CapturingProvider::new();
+        let spawner = AgentSpawner::new(
+            fallback_provider.clone(),
+            test_config(),
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        let mut fork =
+            spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        fork.run(&snapshot.first_user_message("do fork work"), "fork-msg-2")
+            .await
+            .unwrap();
+        assert_eq!(fallback_provider.requests()[0].max_tokens, Some(1024));
+    }
+
+    #[tokio::test]
+    async fn fork_exec_command_instance_preserves_explicit_approval() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.tools.exec_command_requires_explicit_approval = true;
+        let mut tools = ToolRegistry::new();
+        tools.register(Box::new(
+            ExecCommandTool::new_with_background_tasks(
+                workspace.path().to_path_buf(),
+                Vec::new(),
+                Arc::new(BackgroundTaskManager::with_temp_dir()),
+            )
+            .with_explicit_approval(true),
+        ));
+        let mut parent = build_engine(CapturingProvider::new(), config.clone(), tools, workspace.path());
+        parent.set_tool_policy(ToolPolicy::Unrestricted);
+        let slot: Arc<RwLock<Option<ForkSnapshot>>> = Arc::new(RwLock::new(None));
+        parent.set_fork_snapshot_slot(Arc::clone(&slot));
+        parent.publish_fork_snapshot();
+        let snapshot = slot.read().unwrap().clone().unwrap();
+
+        let spawner = AgentSpawner::new(
+            CapturingProvider::new(),
+            config,
+            workspace.path().to_path_buf(),
+            ToolPolicy::Unrestricted,
+        );
+        let fork = spawner.build_fork_engine(&fork_task(), &snapshot, Arc::new(CancelFlag::new()), Arc::new(NullSink));
+        let parent_exec = parent.tools.get("ExecCommand").expect("parent ExecCommand");
+        let fork_exec = fork.tools.get("ExecCommand").expect("fork ExecCommand");
+        assert!(parent_exec.requires_explicit_approval());
+        assert!(
+            fork_exec.requires_explicit_approval(),
+            "fork ExecCommand replacement must keep explicit approval semantics"
+        );
+        assert_eq!(fork_exec.description(), parent_exec.description());
+        assert_eq!(fork_exec.input_schema(), parent_exec.input_schema());
+    }
+
+    #[tokio::test]
+    async fn fork_restricted_covers_all_denied_tools_and_exec_explicit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        let mut counters: HashMap<String, Arc<AtomicUsize>> = HashMap::new();
+        for &name in FORK_DENIED_TOOLS {
+            let (tool, calls) = stub(name, "stub", false);
+            tools.register(tool);
+            counters.insert(name.to_string(), calls);
+        }
+        let (exec, exec_calls) = stub("ExecCommand", "exec", false);
+        tools.register(exec);
+        counters.insert("ExecCommand".to_string(), exec_calls);
+        let allowed = [
+            "Read",
+            "Write",
+            "Edit",
+            "ApplyPatch",
+            "Grep",
+            "Glob",
+            "ViewImage",
+            "TaskCreate",
+            "TaskUpdate",
+            "TaskList",
+            "Skill",
+        ];
+        for &name in &allowed {
+            let (tool, calls) = stub(name, "stub", false);
+            tools.register(tool);
+            counters.insert(name.to_string(), calls);
+        }
+        let provider = CapturingProvider::new();
+        let mut engine = build_engine(provider, test_config(), tools, workspace.path());
+        engine.set_fork_denied_tools(fork_denied_tools(false));
+
+        let mut calls: Vec<ContentBlock> = FORK_DENIED_TOOLS
+            .iter()
+            .enumerate()
+            .map(|(index, name)| ContentBlock::ToolUse {
+                id: format!("denied_{index}"),
+                name: (*name).to_string(),
+                input: json!({}),
+                extra: None,
+            })
+            .collect();
+        calls.push(ContentBlock::ToolUse {
+            id: "exec_allowed".to_string(),
+            name: "ExecCommand".to_string(),
+            input: json!({}),
+            extra: None,
+        });
+        for (index, name) in allowed.iter().enumerate() {
+            calls.push(ContentBlock::ToolUse {
+                id: format!("allowed_{index}"),
+                name: (*name).to_string(),
+                input: json!({}),
+                extra: None,
+            });
+        }
+        let output = engine.execute_tool_round(&calls).await.unwrap();
+        assert_eq!(output.tool_results.len(), calls.len());
+        let result_at = |index: usize| -> (&str, bool) {
+            match &output.tool_results[index] {
+                ContentBlock::ToolResult { content, is_error, .. } => (content.as_str(), *is_error),
+                _ => panic!("expected tool result at {index}"),
+            }
+        };
+
+        for (index, name) in FORK_DENIED_TOOLS.iter().enumerate() {
+            let (content, is_error) = result_at(index);
+            assert!(is_error, "{name} must be rejected: {content}");
+            assert!(
+                content.contains("not available to forked sub-agents"),
+                "{name}: {content}"
+            );
+            assert_eq!(counters[*name].load(Ordering::SeqCst), 0, "{name} must not execute");
+        }
+        for name in [
+            "Spawn",
+            "ListAgents",
+            "SendMessage",
+            "WaitAgent",
+            "InterruptAgent",
+            "ResumeAgent",
+            "CloseAgent",
+        ] {
+            let index = FORK_DENIED_TOOLS.iter().position(|n| *n == name).unwrap();
+            let (content, _) = result_at(index);
+            assert!(
+                content.contains("cannot spawn or manage other sub-agents"),
+                "{name}: {content}"
+            );
+        }
+        for name in [
+            "TaskOutput",
+            "TaskStop",
+            "BashOutput",
+            "KillShell",
+            "ListBackgroundTasks",
+        ] {
+            let index = FORK_DENIED_TOOLS.iter().position(|n| *n == name).unwrap();
+            let (content, _) = result_at(index);
+            assert!(content.contains("cannot manage background tasks"), "{name}: {content}");
+        }
+        let ask_index = FORK_DENIED_TOOLS.iter().position(|n| *n == "AskUserQuestion").unwrap();
+        assert!(
+            result_at(ask_index)
+                .0
+                .contains("report what the parent needs to decide")
+        );
+        for name in ["EnterPlanMode", "ExitPlanMode"] {
+            let index = FORK_DENIED_TOOLS.iter().position(|n| *n == name).unwrap();
+            let (content, _) = result_at(index);
+            assert!(content.contains("plan mode is disabled for forks"), "{name}: {content}");
+        }
+
+        // ExecCommand is allowed in the default mode and in the same mixed batch.
+        let (exec_content, exec_is_error) = result_at(FORK_DENIED_TOOLS.len());
+        assert!(
+            !exec_is_error,
+            "ExecCommand must run when explicit approval is off: {exec_content}"
+        );
+        assert_eq!(counters["ExecCommand"].load(Ordering::SeqCst), 1);
+        for (offset, name) in allowed.iter().enumerate() {
+            let index = FORK_DENIED_TOOLS.len() + 1 + offset;
+            let (content, is_error) = result_at(index);
+            assert!(!is_error, "{name} must execute in a fork: {content}");
+            assert_eq!(counters[*name].load(Ordering::SeqCst), 1, "{name} execution count");
+        }
+
+        // With explicit approval enabled, ExecCommand joins the deny set.
+        engine.set_fork_denied_tools(fork_denied_tools(true));
+        let output = engine
+            .execute_tool_round(&[ContentBlock::ToolUse {
+                id: "exec_denied".to_string(),
+                name: "ExecCommand".to_string(),
+                input: json!({}),
+                extra: None,
+            }])
+            .await
+            .unwrap();
+        let ContentBlock::ToolResult { content, is_error, .. } = &output.tool_results[0] else {
+            panic!("expected ExecCommand result");
+        };
+        assert!(
+            *is_error,
+            "ExecCommand must be rejected with explicit approval on: {content}"
+        );
+        assert!(
+            content.contains("not available to forked sub-agents in this runtime"),
+            "{content}"
+        );
+        assert!(content.contains("do not run shell commands"), "{content}");
+        assert_eq!(
+            counters["ExecCommand"].load(Ordering::SeqCst),
+            1,
+            "denied ExecCommand must not execute"
+        );
+    }
+}
+
+#[cfg(test)]
+mod plan_mode_guard_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    use aion_config::config::{CliArgs, Config};
+    use aion_protocol::events::ToolCategory;
+    use aion_providers::{LlmProvider, ProviderError};
+    use aion_tools::Tool;
+    use aion_tools::registry::ToolRegistry;
+    use aion_types::llm::{LlmEvent, LlmRequest};
+    use aion_types::message::{ContentBlock, StopReason};
+    use aion_types::tool::ToolResult;
+
+    use super::super::AgentEngine;
+    use crate::output::null_sink::NullSink;
+
+    struct StubTool {
+        name: &'static str,
+        category: ToolCategory,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for StubTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "stub tool"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            true
+        }
+
+        async fn execute(&self, _input: Value) -> ToolResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ToolResult {
+                content: format!("{} ok", self.name),
+                is_error: false,
+            }
+        }
+
+        fn category(&self) -> ToolCategory {
+            self.category
+        }
+    }
+
+    fn stub(name: &'static str, category: ToolCategory) -> (Box<StubTool>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Box::new(StubTool {
+                name,
+                category,
+                calls: Arc::clone(&calls),
+            }),
+            calls,
+        )
+    }
+
+    struct TextProvider;
+
+    #[async_trait]
+    impl LlmProvider for TextProvider {
+        async fn stream(&self, _request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+            let (tx, rx) = mpsc::channel(4);
+            tx.try_send(LlmEvent::TextDelta("ok".to_string())).unwrap();
+            tx.try_send(LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: Default::default(),
+            })
+            .unwrap();
+            Ok(rx)
+        }
+    }
+
+    fn test_config() -> Config {
+        let mut config = Config::resolve(&CliArgs {
+            provider: Some("anthropic".to_string()),
+            api_key: Some("sk-test".to_string()),
+            base_url: None,
+            model: Some("parent-model".to_string()),
+            max_tokens: Some(4096),
+            thinking: None,
+            thinking_budget: None,
+            max_turns: Some(10),
+            max_tool_call_malformed_turns: Some(3),
+            max_tool_call_failure_turns: Some(3),
+            system_prompt: Some("PARENT SYSTEM PROMPT".to_string()),
+            profile: None,
+            auto_approve: true,
+            project_dir: None,
+        })
+        .expect("config");
+        config.session.enabled = false;
+        config.tools.auto_approve = true;
+        config
+    }
+
+    fn tool_use(id: &str, name: &str, input: Value) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: name.to_string(),
+            input,
+            extra: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_mode_rejects_spawn_and_other_exec_tools_at_execution_layer() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        let (spawn, spawn_calls) = stub("Spawn", ToolCategory::Exec);
+        let (write, write_calls) = stub("Write", ToolCategory::Exec);
+        let (read, read_calls) = stub("Read", ToolCategory::Info);
+        let (exit_plan, exit_calls) = stub("ExitPlanMode", ToolCategory::Info);
+        tools.register(spawn);
+        tools.register(write);
+        tools.register(read);
+        tools.register(exit_plan);
+        let mut engine = AgentEngine::new_with_provider_and_env(
+            Arc::new(TextProvider),
+            test_config(),
+            tools,
+            Arc::new(NullSink),
+            workspace.path().to_path_buf(),
+            Vec::new(),
+        );
+        engine.plan_state.is_active = true;
+
+        let calls = vec![
+            tool_use(
+                "c_spawn",
+                "Spawn",
+                json!({"tasks": [{"name": "forker", "prompt": "p", "subagent_type": "fork"}]}),
+            ),
+            tool_use("c_write", "Write", json!({})),
+            tool_use("c_read", "Read", json!({})),
+            tool_use("c_exit", "ExitPlanMode", json!({})),
+        ];
+        let output = engine.execute_tool_round(&calls).await.unwrap();
+        assert_eq!(output.tool_results.len(), 4);
+
+        for (index, name, counter) in [(0, "Spawn", &spawn_calls), (1, "Write", &write_calls)] {
+            let ContentBlock::ToolResult { content, is_error, .. } = &output.tool_results[index] else {
+                panic!("expected tool result for {name}");
+            };
+            assert!(*is_error, "{name} must be rejected in plan mode: {content}");
+            assert!(content.contains("not available in plan mode"), "{name}: {content}");
+            assert!(content.contains("Exit plan mode"), "{name}: {content}");
+            assert_eq!(counter.load(Ordering::SeqCst), 0, "{name} must not execute");
+        }
+
+        let ContentBlock::ToolResult { content, is_error, .. } = &output.tool_results[2] else {
+            panic!("expected Read result");
+        };
+        assert!(!*is_error, "Info tools stay available in plan mode: {content}");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+
+        let ContentBlock::ToolResult { content, is_error, .. } = &output.tool_results[3] else {
+            panic!("expected ExitPlanMode result");
+        };
+        assert!(!*is_error, "ExitPlanMode must stay available in plan mode: {content}");
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 0);
+
+        // Leaving plan mode restores normal execution for the same tools.
+        engine.plan_state.is_active = false;
+        let output = engine
+            .execute_tool_round(&[tool_use("c_spawn_again", "Spawn", json!({}))])
+            .await
+            .unwrap();
+        let ContentBlock::ToolResult { is_error, .. } = &output.tool_results[0] else {
+            panic!("expected Spawn result");
+        };
+        assert!(!*is_error, "Spawn runs again after leaving plan mode");
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 1);
     }
 }

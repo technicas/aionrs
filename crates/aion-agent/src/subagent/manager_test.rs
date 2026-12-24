@@ -1245,6 +1245,7 @@ async fn entry_and_snapshot_keep_agent_type() {
 #[cfg(test)]
 mod fork_manager_tests {
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -1255,7 +1256,9 @@ mod fork_manager_tests {
     use aion_protocol::events::{SubagentStatus, ToolCategory};
     use aion_tools::Tool;
     use aion_tools::background::BackgroundTaskManager;
+    use aion_tools::exec_command::ExecCommandTool;
     use aion_tools::registry::ToolRegistry;
+    use aion_tools::task_board::{TaskBoard, TaskCreateTool, TaskListTool, TaskStatus, TaskUpdateTool};
     use aion_types::message::{ContentBlock, Message, Role};
     use aion_types::tool::ToolResult;
 
@@ -1375,6 +1378,10 @@ mod fork_manager_tests {
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].agent_type.as_deref(), Some("fork"));
         assert_eq!(snapshots[0].name, "forker");
+        assert_eq!(
+            snapshots[0].prompt_preview, "do fork work",
+            "the entry prompt preview keeps the raw task prompt"
+        );
 
         let waited = fx
             .manager
@@ -1667,5 +1674,203 @@ mod fork_manager_tests {
                 .any(|update| update.subagent_id == id && update.status == SubagentStatus::Closed),
             "closing a fork must emit a closed update"
         );
+    }
+
+    #[tokio::test]
+    async fn fork_entry_prompt_preview_keeps_raw_task_prompt_not_preamble() {
+        let fx = fixture(vec![Script::Text("ok".to_string())], test_config());
+        let mut config = fork_config("forker");
+        config.prompt =
+            "  summarise   the current\nwork item   without losing details and then propose the next step in the plan  "
+                .to_string();
+        let snapshot = fork_snapshot(ToolRegistry::new(), inherited_history());
+        let snapshots = fx
+            .manager
+            .start_background_batch(vec![config], Some("call_preview".to_string()), Some(snapshot))
+            .unwrap();
+        let expected: String =
+            "summarise the current work item without losing details and then propose the next step in the plan"
+                .chars()
+                .take(80)
+                .collect();
+        assert_eq!(snapshots[0].prompt_preview, expected);
+        assert!(
+            !snapshots[0]
+                .prompt_preview
+                .contains("You are a forked background sub-agent")
+        );
+        assert_eq!(snapshots[0].agent_type.as_deref(), Some("fork"));
+
+        let waited = fx
+            .manager
+            .wait(Some(vec![snapshots[0].id.clone()]), false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(waited[0].status, SubagentStatus::Completed);
+        let first = fx.provider.requests()[0].all_text();
+        assert!(
+            first.contains(FORK_PREAMBLE),
+            "provider input carries the fork preamble: {first}"
+        );
+        assert!(
+            first.contains("summarise   the current\nwork item   without losing details"),
+            "provider input keeps the raw task prompt: {first}"
+        );
+        fx.manager.close_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn fork_child_foreground_exec_runs_and_background_exec_is_unavailable() {
+        let echo = if cfg!(windows) {
+            "Write-Output fork_exec_marker"
+        } else {
+            "printf 'fork_exec_marker\\n'"
+        };
+        let fx = fixture(
+            vec![
+                Script::ToolUse {
+                    id: "c_exec_fg".to_string(),
+                    name: "ExecCommand".to_string(),
+                    input: json!({"cmd": echo}),
+                },
+                Script::ToolUse {
+                    id: "c_exec_bg".to_string(),
+                    name: "ExecCommand".to_string(),
+                    input: json!({"cmd": echo, "run_in_background": true}),
+                },
+                Script::Text("exec done".to_string()),
+            ],
+            test_config(),
+        );
+        let work = tempfile::tempdir().unwrap();
+        let parent_background = Arc::new(BackgroundTaskManager::with_temp_dir());
+        let mut tools = ToolRegistry::new();
+        tools.register(Box::new(ExecCommandTool::new_with_background_tasks(
+            work.path().to_path_buf(),
+            Vec::new(),
+            Arc::clone(&parent_background),
+        )));
+        let snapshot = fork_snapshot(tools, inherited_history());
+        let snapshots = fx
+            .manager
+            .start_background_batch(vec![fork_config("forker")], None, Some(snapshot))
+            .unwrap();
+        let waited = fx
+            .manager
+            .wait(Some(vec![snapshots[0].id.clone()]), false, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(waited[0].status, SubagentStatus::Completed);
+        assert_eq!(waited[0].result_text.as_deref(), Some("exec done"));
+        let last_text = fx
+            .provider
+            .requests()
+            .last()
+            .map(|request| request.all_text())
+            .unwrap_or_default();
+        assert!(
+            last_text.contains("fork_exec_marker"),
+            "foreground ExecCommand must execute in a fork: {last_text}"
+        );
+        assert!(
+            last_text.contains("Background execution is not available in this session"),
+            "background ExecCommand must be unavailable in a fork: {last_text}"
+        );
+        assert!(
+            parent_background.list().is_empty(),
+            "fork exec must not reach the parent background task manager"
+        );
+        fx.manager.close_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn fork_children_share_task_board_with_parent_concurrently() {
+        let board = Arc::new(Mutex::new(TaskBoard::new()));
+        let parent_create = TaskCreateTool::new(Arc::clone(&board));
+        let created = parent_create.execute(json!({"subject": "parent task"})).await;
+        assert!(!created.is_error, "{}", created.content);
+        assert!(created.content.contains("t1"), "{}", created.content);
+
+        let fx = fixture(
+            vec![
+                Script::ToolUse {
+                    id: "c_create_a".to_string(),
+                    name: "TaskCreate".to_string(),
+                    input: json!({"subject": "fork task alpha", "owner": "forker"}),
+                },
+                Script::ToolUse {
+                    id: "c_update_t1".to_string(),
+                    name: "TaskUpdate".to_string(),
+                    input: json!({"task_id": "t1", "status": "in_progress"}),
+                },
+                Script::Text("child done".to_string()),
+                Script::ToolUse {
+                    id: "c_create_b".to_string(),
+                    name: "TaskCreate".to_string(),
+                    input: json!({"subject": "fork task beta", "owner": "forker"}),
+                },
+                Script::ToolUse {
+                    id: "c_update_t1_again".to_string(),
+                    name: "TaskUpdate".to_string(),
+                    input: json!({"task_id": "t1", "status": "in_progress"}),
+                },
+                Script::Text("child done".to_string()),
+            ],
+            test_config(),
+        );
+        let mut tools = ToolRegistry::new();
+        tools.register(Box::new(TaskCreateTool::new(Arc::clone(&board))));
+        tools.register(Box::new(TaskUpdateTool::new(Arc::clone(&board))));
+        tools.register(Box::new(TaskListTool::new(Arc::clone(&board))));
+        let snapshot = fork_snapshot(tools, inherited_history());
+        let snapshots = fx
+            .manager
+            .start_background_batch(
+                vec![fork_config("forker_a"), fork_config("forker_b")],
+                None,
+                Some(snapshot),
+            )
+            .unwrap();
+        let ids: Vec<String> = snapshots.iter().map(|snapshot| snapshot.id.clone()).collect();
+        let waited = fx
+            .manager
+            .wait(Some(ids), false, Duration::from_secs(10))
+            .await
+            .unwrap();
+        for entry in &waited {
+            assert_eq!(entry.status, SubagentStatus::Completed, "{entry:?}");
+        }
+
+        let parent_list = TaskListTool::new(Arc::clone(&board));
+        let listed = parent_list.execute(json!({})).await;
+        assert!(!listed.is_error, "{}", listed.content);
+        assert!(listed.content.contains("parent task"), "{}", listed.content);
+        assert!(listed.content.contains("fork task alpha"), "{}", listed.content);
+        assert!(listed.content.contains("fork task beta"), "{}", listed.content);
+        let alpha_id = {
+            let board = board.lock().unwrap();
+            assert_eq!(board.tasks().len(), 3, "parent + two fork-created tasks");
+            let t1 = board.tasks().iter().find(|task| task.id == "t1").expect("t1");
+            assert_eq!(
+                t1.status,
+                TaskStatus::InProgress,
+                "fork update reached the shared board"
+            );
+            board
+                .tasks()
+                .iter()
+                .find(|task| task.subject == "fork task alpha")
+                .expect("alpha task")
+                .id
+                .clone()
+        };
+
+        let parent_update = TaskUpdateTool::new(Arc::clone(&board));
+        let updated = parent_update
+            .execute(json!({"task_id": alpha_id, "status": "completed"}))
+            .await;
+        assert!(!updated.is_error, "{}", updated.content);
+        assert!(updated.content.contains("completed"), "{}", updated.content);
+        fx.manager.close_all_and_wait().await;
     }
 }

@@ -1290,7 +1290,7 @@ mod fork_spawner_tests {
         let request = &provider.requests()[0];
         assert_eq!(request.model, "snapshot-model");
         assert_eq!(request.system, "SNAPSHOT SYSTEM PROMPT");
-        assert_eq!(request.max_tokens, Some(1024));
+        assert_eq!(request.max_tokens, Some(4096), "fork inherits snapshot max_tokens");
         assert_eq!(request.messages[0].role, Role::User);
         let first_text = match &request.messages[0].content[0] {
             ContentBlock::Text { text } => text.as_str(),

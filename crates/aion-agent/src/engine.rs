@@ -1215,6 +1215,19 @@ impl AgentEngine {
                         reason: ToolCallDenialReason::ForkRestricted,
                     });
                 }
+                // Plan mode only advertises read-only info tools (minus
+                // EnterPlanMode). Reject anything else at execution time too,
+                // so an unadvertised call (e.g. Spawn/fork) cannot bypass the
+                // plan-mode boundary.
+                if self.plan_state.is_active
+                    && let Some(tool) = self.tools.get(name)
+                    && (tool.category() != ToolCategory::Info || name == "EnterPlanMode")
+                {
+                    return Some(DeniedToolCall {
+                        name: name.clone(),
+                        reason: ToolCallDenialReason::PlanModeRestricted,
+                    });
+                }
                 let capability_denied = self.tools.get(name).is_some_and(|tool| {
                     tool.requires_image_input_for(input) && !self.compat.image_input().supports_images()
                 });
