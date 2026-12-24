@@ -545,6 +545,43 @@ async fn turn_origin_is_consumed_once() {
 }
 
 #[tokio::test]
+async fn turn_origin_overwritten_to_user_before_run() {
+    let dir = memory_dir(&["feedback_x.md", "project_y.md", "project_z.md"]);
+    let provider = Arc::new(RecordingProvider::new(vec![
+        recall_turn(&["feedback_x.md"], 1_000),
+        reply_turn("Main", 100, 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut engine = build_engine(provider.clone(), dir.path(), ToolRegistry::new(), sink, true);
+
+    engine.set_next_turn_origin(TurnOrigin::System);
+    engine.set_next_turn_origin(TurnOrigin::User);
+    let result = engine
+        .run("Please check how our tests handle the database", "msg-1")
+        .await
+        .expect("run succeeds");
+    assert_eq!(result.text, "Main");
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the later User origin must overwrite the earlier System origin so recall runs"
+    );
+    assert!(requests[0].tools.is_empty(), "recall side-query must run");
+    let main_user = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .expect("main user message");
+    assert_eq!(main_user.content.len(), 2);
+    let ContentBlock::Text { text } = &main_user.content[0] else {
+        panic!("expected recalled block first");
+    };
+    assert!(text.starts_with("<recalled_memories>"), "{text}");
+}
+
+#[tokio::test]
 async fn turn_origin_is_cleared_on_command_turn() {
     let dir = memory_dir(&["feedback_x.md", "project_y.md", "project_z.md"]);
     let provider = Arc::new(RecordingProvider::new(vec![
